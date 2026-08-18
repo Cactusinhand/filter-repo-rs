@@ -427,6 +427,12 @@ mod tests {
 pub fn parse_args() -> Result<Options, FilterRepoError> {
     use std::env;
     let mut args: Vec<String> = env::args().skip(1).collect();
+    // Running without arguments would otherwise rewrite the current repository
+    // in place; show usage instead.
+    if args.is_empty() {
+        print_help(debug_mode_enabled(&args));
+        return Err(FilterRepoError::exit(0));
+    }
     let mut config_override = env::var("FILTER_REPO_RS_CONFIG").ok().map(PathBuf::from);
 
     let mut idx = 0;
