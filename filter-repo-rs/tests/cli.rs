@@ -693,6 +693,7 @@ fn windows_path_policy_flag_is_rejected() {
 fn cli_returns_exit_code_1_for_runtime_failures() {
     let temp = tempfile::tempdir().expect("create tempdir");
     let output = cli_command()
+        .arg("--dry-run")
         .current_dir(temp.path())
         .output()
         .expect("run filter-repo-rs in non-git directory");
