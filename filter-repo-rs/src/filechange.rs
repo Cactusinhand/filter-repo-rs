@@ -1,8 +1,8 @@
 use crate::opts::Options;
 use crate::pathutil::{
-    dequote_c_style_bytes, encode_path_for_fi_with_policy, glob_match_bytes, needs_c_style_quote,
-    PathCompatEvent, PathCompatPolicy,
+    dequote_c_style_bytes, encode_path_for_fi_with_policy, needs_c_style_quote, PathCompatEvent,
 };
+use crate::plan::PathPolicy;
 
 #[derive(Debug)]
 enum FileChange {
@@ -138,41 +138,6 @@ fn is_line_end(rest: &[u8]) -> bool {
     matches!(rest, b"\n" | b"\r\n" | b"\r")
 }
 
-fn path_matches(path: &[u8], opts: &Options) -> bool {
-    if !opts.paths.is_empty() && opts.paths.iter().any(|pref| path.starts_with(pref)) {
-        return true;
-    }
-    if !opts.path_globs.is_empty() && opts.path_globs.iter().any(|g| glob_match_bytes(g, path)) {
-        return true;
-    }
-    if !opts.path_regexes.is_empty() && opts.path_regexes.iter().any(|re| re.is_match(path)) {
-        return true;
-    }
-    false
-}
-
-fn should_keep(paths: &[&[u8]], opts: &Options) -> bool {
-    if opts.paths.is_empty() && opts.path_globs.is_empty() && opts.path_regexes.is_empty() {
-        return true;
-    }
-    let matched = paths.iter().copied().any(|p| path_matches(p, opts));
-    opts.invert_paths ^ matched
-}
-
-fn rewrite_path(mut path: Vec<u8>, opts: &Options) -> Vec<u8> {
-    if !opts.path_renames.is_empty() {
-        for (old, new_) in &opts.path_renames {
-            if path.starts_with(old) {
-                let mut tmp = new_.clone();
-                tmp.extend_from_slice(&path[old.len()..]);
-                path = tmp;
-            }
-        }
-    }
-    // Path renames are applied. Further sanitization and encoding is handled by `encode_path_for_fi`.
-    path
-}
-
 // Return Some(new_line) if the filechange should be kept (possibly rebuilt), None to drop.
 pub struct HandleFileChangeOutcome {
     pub line: Option<Vec<u8>>,
@@ -181,10 +146,10 @@ pub struct HandleFileChangeOutcome {
 
 fn encode_path_with_policy(
     path: &[u8],
-    opts: &Options,
+    policy: &PathPolicy,
     path_compat_events: &mut Vec<PathCompatEvent>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let (encoded, event) = encode_path_for_fi_with_policy(path, opts.path_compat_policy)?;
+    let (encoded, event) = encode_path_for_fi_with_policy(path, policy.path_compat_policy)?;
     if let Some(e) = event {
         path_compat_events.push(e);
     }
@@ -195,14 +160,8 @@ fn is_plain_fast_import_path(path: &[u8]) -> bool {
     !path.is_empty() && path.first() != Some(&b'"') && !needs_c_style_quote(path)
 }
 
-fn can_passthrough_file_change_line(line: &[u8], opts: &Options) -> bool {
-    if cfg!(windows)
-        || opts.path_compat_policy != PathCompatPolicy::Sanitize
-        || !opts.paths.is_empty()
-        || !opts.path_globs.is_empty()
-        || !opts.path_regexes.is_empty()
-        || !opts.path_renames.is_empty()
-    {
+fn can_passthrough_file_change_line(line: &[u8], policy: &PathPolicy) -> bool {
+    if cfg!(windows) || !policy.can_passthrough() {
         return false;
     }
 
@@ -255,11 +214,11 @@ fn can_passthrough_file_change_line(line: &[u8], opts: &Options) -> bool {
 }
 
 // Return Some(new_line) if the filechange should be kept (possibly rebuilt), None to drop.
-pub fn handle_file_change_line(
+pub(crate) fn handle_file_change_with_policy(
     line: &[u8],
-    opts: &Options,
+    policy: &PathPolicy,
 ) -> Result<HandleFileChangeOutcome, String> {
-    if can_passthrough_file_change_line(line, opts) {
+    if can_passthrough_file_change_line(line, policy) {
         return Ok(HandleFileChangeOutcome {
             line: Some(line.to_vec()),
             path_compat_events: Vec::new(),
@@ -278,10 +237,10 @@ pub fn handle_file_change_line(
 
     let keep = match &parsed {
         FileChange::DeleteAll => true,
-        FileChange::Modify { path, .. } => should_keep(&[path.as_slice()], opts),
-        FileChange::Delete { path } => should_keep(&[path.as_slice()], opts),
+        FileChange::Modify { path, .. } => policy.should_keep(&[path.as_slice()]),
+        FileChange::Delete { path } => policy.should_keep(&[path.as_slice()]),
         FileChange::Copy { src, dst } | FileChange::Rename { src, dst } => {
-            should_keep(&[src.as_slice(), dst.as_slice()], opts)
+            policy.should_keep(&[src.as_slice(), dst.as_slice()])
         }
     };
     if !keep {
@@ -298,8 +257,8 @@ pub fn handle_file_change_line(
             path_compat_events,
         }),
         FileChange::Modify { mode, id, path } => {
-            let new_path = rewrite_path(path, opts);
-            let enc = match encode_path_with_policy(&new_path, opts, &mut path_compat_events)? {
+            let new_path = policy.rewrite(path);
+            let enc = match encode_path_with_policy(&new_path, policy, &mut path_compat_events)? {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -322,8 +281,8 @@ pub fn handle_file_change_line(
             })
         }
         FileChange::Delete { path } => {
-            let new_path = rewrite_path(path, opts);
-            let enc = match encode_path_with_policy(&new_path, opts, &mut path_compat_events)? {
+            let new_path = policy.rewrite(path);
+            let enc = match encode_path_with_policy(&new_path, policy, &mut path_compat_events)? {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -342,9 +301,10 @@ pub fn handle_file_change_line(
             })
         }
         FileChange::Copy { src, dst } => {
-            let new_src = rewrite_path(src, opts);
-            let new_dst = rewrite_path(dst, opts);
-            let enc_src = match encode_path_with_policy(&new_src, opts, &mut path_compat_events)? {
+            let new_src = policy.rewrite(src);
+            let new_dst = policy.rewrite(dst);
+            let enc_src = match encode_path_with_policy(&new_src, policy, &mut path_compat_events)?
+            {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -353,7 +313,8 @@ pub fn handle_file_change_line(
                     });
                 }
             };
-            let enc_dst = match encode_path_with_policy(&new_dst, opts, &mut path_compat_events)? {
+            let enc_dst = match encode_path_with_policy(&new_dst, policy, &mut path_compat_events)?
+            {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -374,9 +335,10 @@ pub fn handle_file_change_line(
             })
         }
         FileChange::Rename { src, dst } => {
-            let new_src = rewrite_path(src, opts);
-            let new_dst = rewrite_path(dst, opts);
-            let enc_src = match encode_path_with_policy(&new_src, opts, &mut path_compat_events)? {
+            let new_src = policy.rewrite(src);
+            let new_dst = policy.rewrite(dst);
+            let enc_src = match encode_path_with_policy(&new_src, policy, &mut path_compat_events)?
+            {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -385,7 +347,8 @@ pub fn handle_file_change_line(
                     });
                 }
             };
-            let enc_dst = match encode_path_with_policy(&new_dst, opts, &mut path_compat_events)? {
+            let enc_dst = match encode_path_with_policy(&new_dst, policy, &mut path_compat_events)?
+            {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -408,6 +371,15 @@ pub fn handle_file_change_line(
     }
 }
 
+/// Compatibility wrapper for callers that still provide the legacy options DTO.
+#[doc(hidden)]
+pub fn handle_file_change_line(
+    line: &[u8],
+    opts: &Options,
+) -> Result<HandleFileChangeOutcome, String> {
+    handle_file_change_with_policy(line, &opts.path_policy())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,38 +389,38 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn passthrough_accepts_simple_modify_when_no_path_rules() {
-        let opts = Options::default();
+        let policy = Options::default().path_policy();
         assert!(can_passthrough_file_change_line(
             b"M 100644 :42 src/main.rs\n",
-            &opts
+            &policy
         ));
     }
 
     #[cfg(windows)]
     #[test]
     fn passthrough_disabled_on_windows_even_without_path_rules() {
-        let opts = Options::default();
+        let policy = Options::default().path_policy();
         assert!(!can_passthrough_file_change_line(
             b"M 100644 :42 src/main.rs\n",
-            &opts
+            &policy
         ));
     }
 
     #[test]
     fn passthrough_rejects_quoted_path() {
-        let opts = Options::default();
+        let policy = Options::default().path_policy();
         assert!(!can_passthrough_file_change_line(
             b"M 100644 :42 \"src/my module.rs\"\n",
-            &opts
+            &policy
         ));
     }
 
     #[test]
     fn passthrough_rejects_crlf_that_would_be_normalized() {
-        let opts = Options::default();
+        let policy = Options::default().path_policy();
         assert!(!can_passthrough_file_change_line(
             b"M 100644 :42 src/main.rs\r\n",
-            &opts
+            &policy
         ));
     }
 
@@ -458,9 +430,10 @@ mod tests {
             paths: vec![b"src/".to_vec()],
             ..Options::default()
         };
+        let policy = opts.path_policy();
         assert!(!can_passthrough_file_change_line(
             b"M 100644 :42 src/main.rs\n",
-            &opts
+            &policy
         ));
     }
 }

@@ -1,10 +1,12 @@
 pub mod analysis;
+mod application;
 mod backup;
 #[doc(hidden)]
 pub mod commit;
 #[doc(hidden)]
 pub mod detect;
 pub mod error;
+mod error_core;
 #[doc(hidden)]
 pub mod filechange;
 mod finalize;
@@ -17,6 +19,9 @@ mod migrate;
 pub mod opts;
 pub mod pathutil;
 mod pipes;
+mod plan;
+mod ports;
+mod preflight_error;
 pub mod sanity;
 mod stream;
 mod tag;
@@ -78,6 +83,7 @@ pub fn run(opts: &Options) -> FilterRepoResult<()> {
     match opts.mode {
         Mode::Filter => {
             validate_options(opts)?;
+            let plan = opts.to_rewrite_plan()?;
             crate::sanity::preflight(opts)?;
             if opts.backup {
                 if let Some(bundle_path) = crate::backup::create_backup(opts)? {
@@ -86,7 +92,10 @@ pub fn run(opts: &Options) -> FilterRepoResult<()> {
             }
             crate::migrate::fetch_all_refs_if_needed(opts)?;
             crate::migrate::migrate_origin_to_heads(opts)?;
-            stream::run(opts)
+            let backend = crate::application::LegacyRewriteBackend::new(opts);
+            let ports = crate::ports::RewritePorts::new(&backend);
+            let _result = crate::application::execute(plan, &ports)?;
+            Ok(())
         }
         Mode::Analyze => Ok(analysis::run(opts)?),
     }

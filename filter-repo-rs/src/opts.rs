@@ -10,6 +10,7 @@ use serde::Deserialize;
 use crate::error::FilterRepoError;
 use crate::gitutil::{self, GitCapabilities};
 use crate::pathutil::{normalize_cli_glob_str, normalize_cli_path_str, PathCompatPolicy};
+use crate::plan::{CleanupPolicy, OutputPolicy, PathPolicy, RefScope, RewritePlan, SafetyPolicy};
 
 /// Stage-3 toggle: set to `false` to error out instead of accepting legacy cleanup syntax.
 const LEGACY_CLEANUP_SYNTAX_ALLOWED: bool = true;
@@ -23,6 +24,16 @@ pub enum CleanupMode {
     None,
     Standard,
     Aggressive,
+}
+
+impl From<CleanupMode> for CleanupPolicy {
+    fn from(value: CleanupMode) -> Self {
+        match value {
+            CleanupMode::None => CleanupPolicy::None,
+            CleanupMode::Standard => CleanupPolicy::Standard,
+            CleanupMode::Aggressive => CleanupPolicy::Aggressive,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +301,50 @@ impl Default for Options {
 }
 
 impl Options {
+    pub(crate) fn path_policy(&self) -> PathPolicy {
+        PathPolicy {
+            paths: self.paths.clone(),
+            path_globs: self.path_globs.clone(),
+            path_regexes: self.path_regexes.clone(),
+            invert_paths: self.invert_paths,
+            path_renames: self.path_renames.clone(),
+            path_compat_policy: self.path_compat_policy,
+        }
+    }
+
+    pub(crate) fn to_rewrite_plan(&self) -> Result<RewritePlan, FilterRepoError> {
+        if self.mode != Mode::Filter || self.detect_secrets {
+            return Err(FilterRepoError::invalid_options(
+                "rewrite plan requires filter mode without secret detection",
+            ));
+        }
+
+        Ok(RewritePlan {
+            scope: RefScope {
+                refs: self.refs.clone(),
+                partial: self.partial,
+                sensitive: self.sensitive,
+                no_fetch: self.no_fetch,
+            },
+            path_policy: self.path_policy(),
+            safety_policy: SafetyPolicy {
+                force: self.force,
+                enforce_sanity: self.enforce_sanity,
+                dry_run: self.dry_run,
+                backup: self.backup,
+                backup_path: self.backup_path.clone(),
+                cleanup: self.cleanup.into(),
+            },
+            output_policy: OutputPolicy {
+                quiet: self.quiet,
+                write_report: self.write_report,
+                write_report_json: self.write_report_json,
+                debug_mode: self.debug_mode,
+                path_compat_policy: self.path_compat_policy,
+            },
+        })
+    }
+
     pub fn apply_git_capabilities(&mut self, caps: GitCapabilities) -> Result<(), FilterRepoError> {
         self.git_caps = caps;
 
@@ -421,6 +476,41 @@ mod tests {
             err_msg.contains("git >= 2.36.0"),
             "unexpected error: {err_msg}"
         );
+    }
+
+    #[test]
+    fn rewrite_plan_maps_path_and_safety_options() {
+        let opts = Options {
+            paths: vec![b"src/".to_vec()],
+            path_renames: vec![(b"src/".to_vec(), b"app/".to_vec())],
+            dry_run: true,
+            force: true,
+            ..Options::default()
+        };
+
+        let plan = opts.to_rewrite_plan().expect("build rewrite plan");
+        assert!(plan.path_policy.matches(b"src/lib.rs"));
+        assert_eq!(
+            plan.path_policy.rewrite(b"src/lib.rs".to_vec()),
+            b"app/lib.rs"
+        );
+        assert!(plan.safety_policy.dry_run);
+        assert!(plan.safety_policy.force);
+    }
+
+    #[test]
+    fn rewrite_plan_rejects_non_filter_commands() {
+        let analyze = Options {
+            mode: Mode::Analyze,
+            ..Options::default()
+        };
+        assert!(analyze.to_rewrite_plan().is_err());
+
+        let detect = Options {
+            detect_secrets: true,
+            ..Options::default()
+        };
+        assert!(detect.to_rewrite_plan().is_err());
     }
 }
 

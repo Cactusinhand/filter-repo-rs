@@ -17,6 +17,7 @@ use crate::message::blob_regex::RegexReplacer as BlobRegexReplacer;
 use crate::message::msg_regex::RegexReplacer as MsgRegexReplacer;
 use crate::message::{MessageReplacer, ShortHashMapper};
 use crate::opts::Options;
+use crate::plan::{RewriteResult, RewriteStatistics};
 
 const REPORT_SAMPLE_LIMIT: usize = 20;
 const SHA_HEX_LEN: usize = 40;
@@ -1487,8 +1488,9 @@ impl<'a> StreamProcessor<'a> {
         Ok(())
     }
 
-    fn process(&self) -> FilterRepoResult<()> {
+    fn process(&self) -> FilterRepoResult<RewriteResult> {
         let opts = self.opts;
+        let path_policy = opts.path_policy();
         let StreamIo {
             mut filt_file,
             mut orig_file_opt,
@@ -1888,6 +1890,7 @@ impl<'a> StreamProcessor<'a> {
                         let action = crate::commit::process_commit_line(
                             b"\n",
                             opts,
+                            &path_policy,
                             &mut fe_out,
                             orig_file_opt.as_mut().map(|w| w as &mut dyn Write),
                             &mut filt_file as &mut dyn Write,
@@ -1979,6 +1982,7 @@ impl<'a> StreamProcessor<'a> {
                         match crate::commit::process_commit_line(
                             processed_line.as_ref(),
                             opts,
+                            &path_policy,
                             &mut fe_out,
                             orig_file_opt.as_mut().map(|w| w as &mut dyn Write),
                             &mut filt_file as &mut dyn Write,
@@ -2074,11 +2078,17 @@ impl<'a> StreamProcessor<'a> {
             let _ = child.wait()?;
         }
 
-        Ok(())
+        Ok(RewriteResult {
+            statistics: RewriteStatistics {
+                commits_processed: total_commits,
+                blobs_processed: total_blobs,
+            },
+            warnings: Vec::new(),
+        })
     }
 }
 
-pub fn run(opts: &Options) -> FilterRepoResult<()> {
+pub fn run(opts: &Options) -> FilterRepoResult<RewriteResult> {
     StreamProcessor::new(opts)?.process()
 }
 

@@ -10,6 +10,7 @@ use crate::filechange;
 use crate::limits::parse_data_size_header;
 use crate::message::{msg_regex, MessageReplacer, ShortHashMapper};
 use crate::opts::Options;
+use crate::plan::PathPolicy;
 
 pub fn rename_commit_header_ref(
     line: &[u8],
@@ -122,9 +123,10 @@ pub fn start_commit(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn process_commit_line(
+pub(crate) fn process_commit_line(
     line: &[u8],
     opts: &Options,
+    path_policy: &PathPolicy,
     fe_out: &mut BufReader<ChildStdout>,
     orig_file: Option<&mut dyn Write>,
     filt_file: &mut dyn Write,
@@ -215,7 +217,8 @@ pub fn process_commit_line(
         || line.starts_with(b"R ")
         || line == b"deleteall\n"
     {
-        let outcome = filechange::handle_file_change_line(line, opts).map_err(io::Error::other)?;
+        let outcome = filechange::handle_file_change_with_policy(line, path_policy)
+            .map_err(io::Error::other)?;
         path_compat_events.extend(outcome.path_compat_events);
         if let Some(newline) = outcome.line {
             commit_buf.extend_from_slice(&newline);
