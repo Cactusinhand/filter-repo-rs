@@ -22,7 +22,7 @@ REM Windows：仅构建部分目标
 scripts\build-cross.bat x86_64-pc-windows-msvc
 ```
 
-## 支持范围
+## 本地交叉编译目标
 
 - Linux: x86_64, ARM64（glibc 与 musl 变体）
 - macOS: x86_64（Intel）、aarch64（Apple Silicon）
@@ -94,15 +94,54 @@ cross build --target aarch64-pc-windows-msvc --release -p filter-repo-rs
 - 非 Windows 目标的执行权限
 - 当前平台可运行目标的 `--help` 冒烟测试
 
-## CI 构建
+<a id="verify-downloads"></a>
 
-GitHub Actions 会在 push / PR / tag 场景下执行多平台构建，并上传对应产物。
-如需发布前自检，建议在本地先跑：
+## 验证预编译包 · Verify downloads
+
+Download `SHA256SUMS` and your archive from the [same release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0). Compare the entire SHA-256 value for that filename before unpacking. Stop if it differs.
+
+从同一发布页下载校验清单和对应压缩包，保存到同一目录。核对文件名和完整的 SHA-256 值，若不一致请停止安装。
+
+| Platform | Archive | Executable |
+| --- | --- | --- |
+| Linux x64 GNU | `filter-repo-rs-x86_64-unknown-linux-gnu.tar.gz` | `filter-repo-rs` |
+| macOS Apple Silicon | `filter-repo-rs-aarch64-apple-darwin.tar.gz` | `filter-repo-rs` |
+| Windows x64 MSVC | `filter-repo-rs.exe-x86_64-pc-windows-msvc.zip` | `filter-repo-rs.exe` |
+
+Linux / macOS
 
 ```sh
-./scripts/build-cross.sh
-./scripts/verify-build.sh
+# Set archive to the filename for your platform.
+archive=filter-repo-rs-aarch64-apple-darwin.tar.gz
+expected=$(awk -v name="$archive" '$2 == name {print $1}' SHA256SUMS)
+actual=$(shasum -a 256 "$archive" | awk '{print $1}')
+[ -n "$expected" ] && [ "$actual" = "$expected" ] || exit 1
+tar -xzf "$archive" filter-repo-rs
+git --version
+./filter-repo-rs --version
 ```
+
+On Linux, use `sha256sum "$archive"` in place of `shasum -a 256 "$archive"` if needed.
+
+Windows PowerShell
+
+```powershell
+$archive = 'filter-repo-rs.exe-x86_64-pc-windows-msvc.zip'
+$expected = Get-Content SHA256SUMS | ForEach-Object {
+    $hash, $name = $_ -split '\s+', 2
+    if ($name -eq $archive) { $hash }
+}
+if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $expected) { throw 'Checksum mismatch' }
+Expand-Archive -LiteralPath $archive -DestinationPath .\bin
+git --version
+.\bin\filter-repo-rs.exe --version
+```
+
+## CI 构建与发布
+
+普通分支的拉取请求和推送至 `main` 会触发 CI。手动在分支运行 `Release Binaries` 可预检三种原生构建，只生成工作流产物。发布前请确认 Cargo 版本、示例脚本的版本检查和 CHANGELOG 中的版本一致，并等待该提交的 CI 通过。
+
+推送 `v` 开头的版本标签会触发正式构建。三个平台均须构建成功且 CLI 版本与标签一致。发布作业检查压缩包成员，生成 `SHA256SUMS`，从 CHANGELOG 提取对应版本的说明，再创建 GitHub Release。crates.io 使用同一提交单独发布。
 
 ## Cargo 配置（摘录）
 

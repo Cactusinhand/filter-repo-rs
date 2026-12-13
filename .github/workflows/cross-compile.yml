@@ -6,123 +6,114 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-
-env:
-  CARGO_TERM_COLOR: always
+  contents: read
 
 jobs:
-  build-linux:
-    name: Build (linux host)
-    runs-on: ubuntu-latest
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build and package
-        shell: bash
-        run: |
-          set -e
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          cargo build --release -p filter-repo-rs
-          mkdir -p releases
-          src=target/release/filter-repo-rs
-          dest="releases/filter-repo-rs-${host}"
-          cp "$src" "$dest"
-          tar -czf "${dest}.tar.gz" -C releases "$(basename "$dest")"
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: linux-binaries
-          path: releases/*.tar.gz
-          retention-days: 30
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
 
-  build-macos:
-    name: Build (macOS host)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build and package
+      - name: Build and check the native CLI
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          set -e
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          cargo build --release -p filter-repo-rs
+          set -euo pipefail
+          git --version
+          test "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" = "$TARGET"
+          cargo build --release --locked -p filter-repo-rs
+          cli=target/release/filter-repo-rs
+          if [[ "$RUNNER_OS" == Windows ]]; then cli+=.exe; fi
+          version=$("$cli" --version | tr -d '\r')
+          echo "$version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$version" = "filter-repo-rs ${GITHUB_REF_NAME#v}"
+          fi
+          "$cli" --help > "$RUNNER_TEMP/help.txt"
+          grep -q -- '--preview-json' "$RUNNER_TEMP/help.txt"
           mkdir -p releases
-          src=target/release/filter-repo-rs
-          dest="releases/filter-repo-rs-${host}"
-          cp "$src" "$dest"
-          tar -czf "${dest}.tar.gz" -C releases "$(basename "$dest")"
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-binaries
-          path: releases/*.tar.gz
-          retention-days: 30
+      - name: Package Unix executable
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: tar -czf "releases/filter-repo-rs-$TARGET.tar.gz" -C target/release filter-repo-rs
 
-  build-windows:
-    name: Build (windows host)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build and package
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          $hostTriple = (rustc -vV | Select-String '^host:\s*(.+)$').Matches[0].Groups[1].Value
-          cargo build --release -p filter-repo-rs
-          New-Item -ItemType Directory -Force -Path releases | Out-Null
-          $src = "target\release\filter-repo-rs.exe"
-          $dest = "releases\filter-repo-rs.exe-$hostTriple"
-          Copy-Item $src $dest -Force
-          Compress-Archive -Path $dest -DestinationPath "$dest.zip" -Force
+          Compress-Archive -LiteralPath target/release/filter-repo-rs.exe -DestinationPath "releases/filter-repo-rs.exe-$env:TARGET.zip"
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: windows-binaries
-          path: releases\*.zip
+          name: binary-${{ matrix.target }}
+          path: releases/
+          if-no-files-found: error
           retention-days: 30
 
   create-release:
-    name: Create Release
-    needs: [build-linux, build-macos, build-windows]
-    if: ${{ always() && (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') }}
+    name: Publish verified archives
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          path: artifacts
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: release-assets
 
-      - name: Prepare release assets
+      - name: Verify archive members and write checksums
+        working-directory: release-assets
+        shell: bash
         run: |
-          mkdir -p release-assets
-          # Copy both .tar.gz and .zip from all artifacts; fix find precedence so both patterns are included
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" \) -print0 | xargs -0 -I {} cp {} release-assets/
-          ls -la release-assets || true
+          set -euo pipefail
+          linux=filter-repo-rs-x86_64-unknown-linux-gnu.tar.gz
+          mac=filter-repo-rs-aarch64-apple-darwin.tar.gz
+          windows=filter-repo-rs.exe-x86_64-pc-windows-msvc.zip
+          for archive in "$linux" "$mac"; do
+            test "$(tar -tzf "$archive")" = filter-repo-rs
+          done
+          test "$(unzip -Z1 "$windows")" = filter-repo-rs.exe
+          unzip -tq "$windows"
+          sha256sum "$linux" "$mac" "$windows" > SHA256SUMS
+          sha256sum --check SHA256SUMS
 
-      - name: Publish Release
-        uses: softprops/action-gh-release@v1
-        with:
-          files: release-assets/*
-          draft: false
-          generate_release_notes: true
+      - name: Publish release with changelog
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk -v version="[${GITHUB_REF_NAME#v}]" '
+            /^## / { if (found) exit; found = ($2 == version); next }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          grep -q '[^[:space:]]' release-notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "filter-repo-rs $GITHUB_REF_NAME" --notes-file release-notes.md \
+            release-assets/*.tar.gz release-assets/*.zip release-assets/SHA256SUMS
