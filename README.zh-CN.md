@@ -8,32 +8,66 @@
 
 | 😱 痛点                 | ✅ 一条命令                                             |
 | ----------------------- | ------------------------------------------------------- |
-| 密钥/Token 不小心提交了 | `filter-repo-rs --replace-text secrets.txt --sensitive` |
+| 密钥/Token 不小心提交了 | `filter-repo-rs --replace-text ../secrets.txt --sensitive` |
 | 需要检测历史中的潜在敏感信息 | `filter-repo-rs --detect-secrets --dry-run`         |
 | 仓库太大，clone 半天    | `filter-repo-rs --max-blob-size 10M`                    |
 | 想把子目录拆成独立仓库  | `filter-repo-rs --subdirectory-filter frontend`         |
 | 批量改 tag/branch 前缀  | `filter-repo-rs --tag-rename v1.:legacy/v1.`            |
-| 删除历史中的某个文件    | `filter-repo-rs --path docs/secret.md --invert-paths`   |
+| 删除历史中的指定文件    | `filter-repo-rs --path-regex '^docs/secret\.md$' --invert-paths` |
 | 统一作者/提交者身份信息 | `filter-repo-rs --mailmap .mailmap`                     |
 | 分析仓库健康度          | `filter-repo-rs --analyze`                              |
+
+## 在脚本中预演
+
+从 **1.1.0** 起，可以先检查哪些文件变更会命中，再决定是否改写。升级前请留意，1.0.5 的预演可能覆盖正式映射，报告旁也可能留有原始历史导出。请在一次性完整克隆中使用新版本。
+
+```sh
+# 把新构建放在 PATH 中，在独立克隆内执行
+filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
+```
+
+`--preview-json` 自动启用 `--dry-run`。stdout 只输出一个 JSON 对象，`schema_version` 为 1，诊断写入 stderr。脚本应先检查退出码。
+
+| 退出码 | `status` | 含义 |
+| --- | --- | --- |
+| 0 | `matched` | 至少一条原始文件变更命中选择器 |
+| 0 | `no_match` | 没有原始文件变更命中 |
+| 1 或 2 | `error` | 执行失败（1）或参数错误（2），请查看 `stage` 和 stderr |
+
+- `scope.refs` 是导出参数，`scope.effective_refs` 是本地导出流中实际出现的重命名前引用。预演不会拉取远端或迁移远端跟踪引用。`--refs REF` 和 `--ref REF` 每次接收一个值，可重复。显式指定引用会替换默认的 `--all` 并启用部分改写。如果脚本要求指定引用，**组装命令前先拒绝空列表**。完全省略引用参数会选择全部引用。
+- `counts.total` 按导出流中的文件变更计数，包含删除和跨提交的重复修改。复制或重命名记录任一路径命中就算一次。`counts.matched` 是反选前命中数，`counts.selected` 是反选后选中数，均在改名和 blob 过滤前统计。没有路径选择器时默认全部命中。这些数字不能预测多少提交 ID 会改变。`--analyze-json` 仍用于仓库分析。
+- `--path docs/secret.md` 按字节前缀匹配，也会选中 `docs/secret.md.bak`。精确选择单文件请用上表中的首尾锚定正则，选择目录请带上结尾的斜杠。
+
+例如，某仓库有 7 条文件变更，其中 6 条位于 `data/`。上面的命令返回 `matched`，`counts.matched` 为 6，反选后的 `counts.selected` 为 1。若目标路径不存在，反选仍会选中全部 7 条，脚本应先检查 `status` 再决定是否执行。
+
+### 在 main 上只保留最新的数据快照
+
+在当前源码目录构建脚本指定的 1.1.0 版本，再运行 [POSIX shell 示例](filter-repo-rs/examples/keep-latest-data.sh)。需要 Git 2.23 或更高版本，源仓库应可信，且 main 包含已跟踪的 `data/` 目录。
+
+```sh
+cargo build --release --locked
+sh filter-repo-rs/examples/keep-latest-data.sh "$PWD/target/release/filter-repo-rs" /path/to/source
+```
+
+脚本创建一次性完整克隆，预演并改写本地 `main`，再通过一次提交恢复整个受跟踪目录。它会检查根文件树哈希是否一致，以及 `data/` 是否只剩一次变更。stdout 给出预演结果，最终成败以脚本退出码为准。克隆路径在 stderr 中，可供检查。包括 `origin/main` 在内的其他引用仍保留旧历史。脚本不会推送。
 
 ## 快速示例
 
 ### 清除泄露的密钥
 
 ```sh
-# 1. 先备份（强烈推荐）
-filter-repo-rs --backup
-
-# 2. 编写替换规则 (secrets.txt)
+# 在一次性克隆外编写替换规则 (../secrets.txt)
 #    API_KEY_12345==>REDACTED
 #    regex:password\s*=\s*"[^"]+==>[REMOVED]
 
-# 3. 清洗所有历史
-filter-repo-rs --replace-text secrets.txt --sensitive --write-report
+# 先检查本地预演结果。敏感模式下正式改写会从 origin 拉取引用。
+filter-repo-rs --dry-run --replace-text ../secrets.txt --sensitive --write-report
+```
 
-# 4. 强制推送
-git push --force --all && git push --force --tags
+核对预演结果后，在一次性克隆里执行正式改写。备份包仍包含原始历史。
+
+```sh
+filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 ```
 
 ### 自动检测潜在敏感信息
@@ -48,9 +82,9 @@ filter-repo-rs --detect-secrets \
   --detect-pattern 'my_internal_token_[A-Za-z0-9_-]{16,}' \
   --dry-run
 
-# 输出文件: detected-secrets.txt
-# 审核检测结果后再执行正式清理:
-filter-repo-rs --replace-text detected-secrets.txt --sensitive --write-report
+# 检测模式即使带 --dry-run 也会写入可能含密钥的 detected-secrets.txt。
+# 请私下审核，并将文件移到克隆外再执行清理。
+filter-repo-rs --replace-text ../detected-secrets.txt --sensitive --write-report
 ```
 
 ### 仓库瘦身
@@ -102,23 +136,31 @@ filter-repo-rs --author-rewrite author.txt \
 | 参数             | 用途                     |
 | ---------------- | ------------------------ |
 | `--backup`       | 重写前创建带时间戳的备份 |
-| `--dry-run`      | 预演，不实际修改         |
-| `--write-report` | 生成变更审计报告         |
-| `--sensitive`    | 覆盖所有 refs（含远端）  |
-| `--path-compat-policy` | Windows 路径兼容策略（`sanitize|skip|error`） |
+| `--dry-run`      | 在本地预演过滤，保持引用、工作树和正式映射不变 |
+| `--preview-json` | 预演并向 stdout 输出选择器命中和范围 |
+| `--dump-streams` | 显式保存可能含敏感信息的原始和过滤后导出 |
+| `--write-report` / `--write-report-json` | 保存摘要统计及路径样本 |
+| `--sensitive`    | 正式改写前默认从 origin 拉取引用  |
+| `--path-compat-policy` | Windows 路径兼容策略（`sanitize`、`skip`、`error`） |
 | `--detect-secrets` | 检测可达历史中的潜在敏感信息 |
 
 ## 安装
 
-**环境要求：** Git、Rust 工具链 (stable)、Linux/macOS/Windows
+运行 CLI 需要 Git。预编译包支持 Linux x64 GNU、macOS Apple Silicon 和 Windows x64 MSVC。请在 [v1.1.0 发布页](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0) 下载对应的压缩包及 `SHA256SUMS`，解压前先[核对校验和](docs/CROSS-COMPILE-GUIDE.md#verify-downloads)。
+
+也可以使用稳定版 Rust 从 crates.io 安装。
 
 ```sh
-# 从 crates.io 安装（推荐）
-cargo install filter-repo-rs
+cargo install filter-repo-rs --version '=1.1.0' --locked
+git --version
+filter-repo-rs --version
+```
 
-# 或从源码构建
-cargo build -p filter-repo-rs --release
-# 产物位置: target/release/filter-repo-rs
+从当前源码目录构建时使用下列命令。
+
+```sh
+cargo build -p filter-repo-rs --release --locked
+./target/release/filter-repo-rs --version
 ```
 
 <details>
@@ -150,11 +192,11 @@ cross build --target x86_64-unknown-linux-gnu --release -p filter-repo-rs
 <summary>1. 清除文件内容中的敏感信息</summary>
 
 ```sh
-# secrets.txt - 支持字面值和正则
-SECRET_TOKEN==>REDACTED
-regex:(API|TOKEN|SECRET)[A-Za-z0-9_-]+==>REDACTED
+# ../secrets.txt - 支持字面值和正则
+# SECRET_TOKEN==>REDACTED
+# regex:(API|TOKEN|SECRET)[A-Za-z0-9_-]+==>REDACTED
 
-filter-repo-rs --replace-text secrets.txt --sensitive --write-report
+filter-repo-rs --replace-text ../secrets.txt --sensitive --write-report
 ```
 
 </details>
@@ -163,10 +205,10 @@ filter-repo-rs --replace-text secrets.txt --sensitive --write-report
 <summary>2. 清洗提交消息中的敏感信息</summary>
 
 ```sh
-# messages.txt
-password==>[removed]
+# ../messages.txt
+# password==>[removed]
 
-filter-repo-rs --replace-message messages.txt --write-report
+filter-repo-rs --replace-message ../messages.txt --write-report
 ```
 
 提示：若要删除 `Co-authored-by` 尾注，可在 `messages.txt` 中加入规则 `regex:(?m)^\s*Co-authored-by:.*$==>`。
@@ -242,7 +284,7 @@ filter-repo-rs --path-rename old/:new/
 
 ```sh
 # 单个文件
-filter-repo-rs --path secrets/production.env --invert-paths
+filter-repo-rs --path-regex '^secrets/production\.env$' --invert-paths
 
 # 按 glob 模式
 filter-repo-rs --path-glob "*.log" --invert-paths
@@ -275,21 +317,28 @@ warn_commit_msg_bytes = 4096
 ## 备份与恢复
 
 ```sh
-# 备份产物: .git/filter-repo/backup-YYYYMMDD-HHMMSS.bundle
-filter-repo-rs --backup
+# --backup 会接着执行正式改写。只需备份时请使用 Git。
+git bundle create ../backup.bundle --all
 
 # 恢复
-git clone /path/to/backup.bundle restored-repo
+git clone ../backup.bundle restored-repo
 ```
 
 ## 产物
 
-运行后查看 `.git/filter-repo/`：
+每个任务请用独立完整克隆。多个 worktree 共享 Git 元数据，全量改写也可能调整 `--source` 中的引用。普通全量改写会移除 `origin`，部分改写可能留下可达的旧历史。CLI 不会自动推送。
+
+正式改写保留安全检查。旧标记需要人工确认时，关闭或重定向 stdin 会快速失败。遇到 Python git-filter-repo 的标记格式，请检查上次改写或使用新克隆。必需步骤失败会返回非零，引用或工作树可能已部分改变。请停止后续任务并检查当前克隆，工具不会自动回滚。
+
+正式改写使用 `.git/filter-repo/`。过滤预演的可选报告位于 `.git/filter-repo/preview/`，已有正式文件保持不变。
 
 - `commit-map` — 旧提交 → 新提交映射
 - `ref-map` — 旧引用 → 新引用映射
-- `report.txt` — 变更摘要（需 `--write-report`）
+- `already_ran` — 正式改写成功后写入的标记
+- `report.txt` 或 `report.json` — 可选摘要及路径样本
 - `windows-path-report.txt` — Windows 路径兼容详情（当发生 sanitize/skip 时自动生成）
+
+**请妥善保管这些文件。** 只有显式传入 `--dump-streams` 才会在相应目录下写入 `debug/fast-export.original` 和 `debug/fast-export.filtered`。两者都可能含密钥及被删除的内容。备份、旧版本导出和检测草稿也可能保留原始数据，Git 垃圾回收不会删除它们。分享前请逐个检查文件。
 
 ## 限制
 

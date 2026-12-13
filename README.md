@@ -8,32 +8,66 @@
 
 | 😱 Your Problem                          | ✅ One Command                                          |
 | ---------------------------------------- | ------------------------------------------------------- |
-| Leaked API keys/tokens in history        | `filter-repo-rs --replace-text secrets.txt --sensitive` |
+| Leaked API keys/tokens in history        | `filter-repo-rs --replace-text ../secrets.txt --sensitive` |
 | Need to detect potential secrets in history | `filter-repo-rs --detect-secrets --dry-run`          |
 | Repo too large, clone takes forever      | `filter-repo-rs --max-blob-size 10M`                    |
 | Need to extract subdirectory as new repo | `filter-repo-rs --subdirectory-filter frontend`         |
 | Bulk rename tags/branches                | `filter-repo-rs --tag-rename v1.:legacy/v1.`            |
-| Remove specific file from all history    | `filter-repo-rs --path docs/secret.md --invert-paths`   |
+| Remove one exact path from history       | `filter-repo-rs --path-regex '^docs/secret\.md$' --invert-paths` |
 | Normalize author/committer identities    | `filter-repo-rs --mailmap .mailmap`                     |
 | Analyze repo health                      | `filter-repo-rs --analyze`                              |
+
+## Preview a rewrite in a script
+
+**Available since 1.1.0.** Check which file changes match before deciding whether to rewrite. In 1.0.5, a dry run could overwrite rewrite maps and reports could leave raw history on disk. Use the new version in a disposable full clone.
+
+```sh
+# Run in an independent clone, with the new binary on PATH.
+filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
+```
+
+`--preview-json` implies `--dry-run`. It prints one JSON object (schema version 1) to stdout, with diagnostics on stderr. Check the exit code first.
+
+| Exit | `status` | Meaning |
+| --- | --- | --- |
+| 0 | `matched` | At least one original file change matched the selectors. |
+| 0 | `no_match` | No original file change matched. |
+| 1 or 2 | `error` | Execution failed (1) or arguments were rejected (2). Check `stage` and stderr. |
+
+- `scope.refs` lists export arguments. `scope.effective_refs` lists refs observed in the local export before renaming. Preview skips fetching and remote-tracking ref migration. Repeat `--refs REF` or `--ref REF` once per revision. Explicit refs replace the default `--all` and imply partial mode. If your script requires refs, reject an empty list **before** building the command. Omitting every ref flag selects all refs.
+- `counts.total` counts file changes in the export, including deletions and repeated changes across commits. A copy or rename record counts once if either path matches. `counts.matched` is measured before inversion, `counts.selected` after inversion, both before renaming and blob filtering. With no path selectors all changes count as matches. These counts do not predict changed commit IDs. `--analyze-json` still reports repository health.
+- `--path docs/secret.md` uses a byte prefix and also matches `docs/secret.md.bak`. Use the anchored regex above for a single file. Use a trailing slash for a directory.
+
+For example, if 6 of 7 file changes are under `data/`, the command above reports `matched` with `counts.matched = 6` and `counts.selected = 1`. If the directory is absent, inversion selects all 7 changes. Check `status` before starting a rewrite.
+
+### Keep only the latest data snapshot on main
+
+Build the pinned 1.1.0 executable from this checkout, then run the [POSIX shell example](filter-repo-rs/examples/keep-latest-data.sh) with Git 2.23+ and a trusted repository containing a tracked `data/` tree.
+
+```sh
+cargo build --release --locked
+sh filter-repo-rs/examples/keep-latest-data.sh "$PWD/target/release/filter-repo-rs" /path/to/source
+```
+
+The script creates a full disposable clone, previews and rewrites local `main`, then restores the entire tracked directory in one commit. It verifies the root tree ID and a single remaining `data/` change. Stdout contains the preview. Check the script's final exit status and inspect the clone printed on stderr. Other refs, including `origin/main`, retain the old history. Nothing is pushed.
 
 ## Quick Examples
 
 ### Remove Leaked Secrets
 
 ```sh
-# 1. Backup first (strongly recommended)
-filter-repo-rs --backup
-
-# 2. Create replacement rules (secrets.txt)
+# Prepare replacement rules outside the disposable clone (../secrets.txt).
 #    API_KEY_12345==>REDACTED
 #    regex:password\s*=\s*"[^"]+==>[REMOVED]
 
-# 3. Clean all history
-filter-repo-rs --replace-text secrets.txt --sensitive --write-report
+# Review the local preview first. The real run fetches origin in sensitive mode.
+filter-repo-rs --dry-run --replace-text ../secrets.txt --sensitive --write-report
+```
 
-# 4. Force push
-git push --force --all && git push --force --tags
+After reviewing the results, run the rewrite in the disposable clone. The backup bundle retains the original history.
+
+```sh
+filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 ```
 
 ### Detect Potential Secrets Automatically
@@ -48,9 +82,9 @@ filter-repo-rs --detect-secrets \
   --detect-pattern 'my_internal_token_[A-Za-z0-9_-]{16,}' \
   --dry-run
 
-# Output file: detected-secrets.txt
-# Review detected entries, then run an actual cleanup:
-filter-repo-rs --replace-text detected-secrets.txt --sensitive --write-report
+# Detection writes detected-secrets.txt even with --dry-run. It may contain secrets.
+# Review it privately and move it outside the clone before rewriting.
+filter-repo-rs --replace-text ../detected-secrets.txt --sensitive --write-report
 ```
 
 ### Slim Down Bloated Repo
@@ -102,23 +136,31 @@ Note: `--mailmap` takes precedence. If `--mailmap` is provided, `--author-rewrit
 | Flag             | Purpose                                    |
 | ---------------- | ------------------------------------------ |
 | `--backup`       | Create timestamped bundle before rewriting |
-| `--dry-run`      | Preview changes without modifying anything |
-| `--write-report` | Generate audit report of all changes       |
-| `--sensitive`    | Cover all refs including remotes           |
-| `--path-compat-policy` | Windows path compatibility mode (`sanitize|skip|error`) |
+| `--dry-run`      | Preview local filtering without changing refs, the working tree or rewrite maps |
+| `--preview-json` | Preview selector matches and scope on stdout |
+| `--dump-streams` | Explicitly save potentially sensitive original and filtered streams |
+| `--write-report` / `--write-report-json` | Save summary statistics and sample paths |
+| `--sensitive`    | Fetch refs from origin before rewriting unless disabled           |
+| `--path-compat-policy` | Windows path compatibility mode (`sanitize`, `skip`, `error`) |
 | `--detect-secrets` | Detect potential secrets in reachable history |
 
 ## Installation
 
-**Requirements:** Git on PATH, Rust toolchain (stable), Linux/macOS/Windows
+The CLI requires Git on PATH. Download the archive for Linux x64 GNU, macOS Apple Silicon or Windows x64 MSVC and `SHA256SUMS` from the [v1.1.0 release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0). [Verify the checksum](docs/CROSS-COMPILE-GUIDE.md#verify-downloads) before extracting.
+
+Alternatively, install from crates.io with stable Rust.
 
 ```sh
-# Install from crates.io (recommended)
-cargo install filter-repo-rs
+cargo install filter-repo-rs --version '=1.1.0' --locked
+git --version
+filter-repo-rs --version
+```
 
-# Or build from source
-cargo build -p filter-repo-rs --release
-# Binary at: target/release/filter-repo-rs
+To build from a checkout, run the following at the workspace root.
+
+```sh
+cargo build -p filter-repo-rs --release --locked
+./target/release/filter-repo-rs --version
 ```
 
 <details>
@@ -150,11 +192,11 @@ cross build --target x86_64-unknown-linux-gnu --release -p filter-repo-rs
 <summary>1. Remove secrets from file contents</summary>
 
 ```sh
-# secrets.txt - supports literal and regex
-SECRET_TOKEN==>REDACTED
-regex:(API|TOKEN|SECRET)[A-Za-z0-9_-]+==>REDACTED
+# ../secrets.txt - supports literal and regex
+# SECRET_TOKEN==>REDACTED
+# regex:(API|TOKEN|SECRET)[A-Za-z0-9_-]+==>REDACTED
 
-filter-repo-rs --replace-text secrets.txt --sensitive --write-report
+filter-repo-rs --replace-text ../secrets.txt --sensitive --write-report
 ```
 
 </details>
@@ -163,10 +205,10 @@ filter-repo-rs --replace-text secrets.txt --sensitive --write-report
 <summary>2. Clean sensitive commit messages</summary>
 
 ```sh
-# messages.txt
-password==>[removed]
+# ../messages.txt
+# password==>[removed]
 
-filter-repo-rs --replace-message messages.txt --write-report
+filter-repo-rs --replace-message ../messages.txt --write-report
 ```
 
 Tip: To remove `Co-authored-by` trailers, add rule `regex:(?m)^\s*Co-authored-by:.*$==>` in `messages.txt`.
@@ -242,7 +284,7 @@ filter-repo-rs --path-rename old/:new/
 
 ```sh
 # Single file
-filter-repo-rs --path secrets/production.env --invert-paths
+filter-repo-rs --path-regex '^secrets/production\.env$' --invert-paths
 
 # By glob pattern
 filter-repo-rs --path-glob "*.log" --invert-paths
@@ -275,21 +317,28 @@ warn_commit_msg_bytes = 4096
 ## Backup & Recovery
 
 ```sh
-# Backup creates: .git/filter-repo/backup-YYYYMMDD-HHMMSS.bundle
-filter-repo-rs --backup
+# --backup runs as part of a real rewrite. For a standalone backup use Git.
+git bundle create ../backup.bundle --all
 
 # Restore
-git clone /path/to/backup.bundle restored-repo
+git clone ../backup.bundle restored-repo
 ```
 
 ## Artifacts
 
-After running, check `.git/filter-repo/`:
+Use a separate complete clone per job. Worktrees share Git metadata, and `--source` can be modified by full rewrites. A normal full rewrite removes `origin`. A partial rewrite can leave old history reachable. The CLI never pushes automatically.
+
+Real rewrites retain safety checks. When an old marker requires confirmation, redirected or closed stdin fails promptly. Python git-filter-repo's marker format requires a fresh clone or investigation. A failed required step returns nonzero and can leave refs or the worktree partially updated. Stop the job and inspect the clone before continuing. There is no automatic rollback.
+
+Real runs use `.git/filter-repo/`. Filter previews write optional reports under `.git/filter-repo/preview/` and leave existing rewrite files untouched.
 
 - `commit-map` — old → new commit mapping
 - `ref-map` — old → new reference mapping
-- `report.txt` — change summary (with `--write-report`)
+- `already_ran` — marker written after a successful rewrite
+- `report.txt` or `report.json` — optional summary with sample paths
 - `windows-path-report.txt` — Windows path compatibility details (written automatically when paths are sanitized/skipped)
+
+**Keep these files private.** Only `--dump-streams` enables `debug/fast-export.original` and `debug/fast-export.filtered` under the corresponding directory. Both can contain secrets, including removed content. Backups, older exports and detection drafts may also contain original data. Git garbage collection does not remove them. Review individual files before sharing.
 
 ## Limitations
 

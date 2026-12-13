@@ -1,33 +1,38 @@
 # filter-repo-rs
 
-Fast, safe Git history rewriting in Rust — remove secrets, slim repos, restructure paths.
+Rewrite Git history to remove files, replace sensitive text, or move a directory to the repository root. Preview the scope before running a rewrite.
 
-> 🦀 A Rust implementation inspired by [git-filter-repo](https://github.com/newren/git-filter-repo).
+## Install
 
-## Documentation
+Use stable Rust and have Git on PATH.
 
-- [Full Documentation](https://github.com/Cactusinhand/filter-repo-rs)
-- [中文文档](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.zh-CN.md)
-
-## Installation
-
-```bash
-cargo install filter-repo-rs
+```sh
+cargo install filter-repo-rs --version '=1.1.0' --locked
+git --version
+filter-repo-rs --version
 ```
 
-## Quick Start
+## Preview the history of one branch
 
-```bash
-# Analyze repository
-filter-repo-rs --analyze
+Run in an independent full clone. This example counts changes under `data/` in local `main` and shows how many changes would remain selected after inversion.
 
-# Remove secrets from history
-filter-repo-rs --replace-text secrets.txt --sensitive
-
-# Slim down large files
-filter-repo-rs --max-blob-size 10M
+```sh
+filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 ```
+
+Read the exit status first. On success, stdout contains one JSON object with `status` set to `matched` or `no_match`. On failure, check `stage` and stderr. `counts.matched` counts original file changes before inversion. `counts.selected` counts changes after inversion. Neither predicts how many commit IDs will change.
+
+Repeat `--refs` for each revision. Omitting the flag selects all refs. Path matching uses byte prefixes. For an exact file use `--path-regex '^docs/secret\.md$'`.
+
+## Rewrite safely
+
+- Start each job in a new clone. A normal full rewrite removes `origin`. Partial rewrites may leave other refs pointing to old history.
+- Filter previews leave rewrite maps and markers untouched. Optional reports use `.git/filter-repo/preview/`.
+- Only `--dump-streams` writes raw debug exports. They can contain removed data. Inspect reports, old exports, backups and detection drafts before sharing.
+- Stop on any failure. Some refs may already have changed. There is no automatic rollback or push.
+
+[Full guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/README.md) · [中文文档](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/README.zh-CN.md) · [Keep the latest data snapshot](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/filter-repo-rs/examples/keep-latest-data.sh) · [Release notes](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0)
 
 ## License
 
-MIT
+MIT. Inspired by [git-filter-repo](https://github.com/newren/git-filter-repo).

@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-13
+
+Preview path filters in scripts before rewriting Git history. Run this in an independent clone to see how many changes on local `main` touch `data/` and how many pass the inverted filter.
+
+```sh
+filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
+```
+
+### Added
+
+- `--preview-json` implies a dry run and emits one versioned JSON object on stdout. Both `matched` and `no_match` exit 0. Failures return `error` with a stage and a nonzero exit code. Counts measure file changes before and after inversion.
+- A [POSIX shell example](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/filter-repo-rs/examples/keep-latest-data.sh) keeps only the latest tracked data snapshot on local main and verifies the root tree without pushing.
+
+### Fixed
+
+- Filter previews preserve the previous rewrite's maps and marker. Requested preview reports go under `.git/filter-repo/preview/`.
+- Explicit `--ref` and `--refs` values replace the implicit `--all`. Repeat the flag for each revision. A missing or invalid revision fails before rewriting.
+- Required Git failures stop subsequent steps and report possible partial changes. A pruned tip can retain its branch or lightweight tag through the surviving parent.
+- Noninteractive jobs fail promptly when confirmation is required. Incompatible Python markers receive a diagnostic without overwriting them.
+
+### Upgrade notes
+
+- Raw exports now require `--dump-streams` and live in a separate `debug/` directory. Protect existing dumps, backups and detection drafts. They may still contain removed data.
+- `--path` retains byte-prefix matching. Use `--path-regex '^docs/secret\.md$'` for an exact file. `--analyze-json` continues to report repository health.
+- Rust callers constructing `Options` explicitly should add `preview_json` and `dump_streams` or use `..Default::default()`. The internal commit-line parser is now private.
+- Download the archive for your platform and verify it against `SHA256SUMS`. Archive members are now named `filter-repo-rs` or `filter-repo-rs.exe`. Git must be available on PATH.
+
+[English guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/README.md) · [中文指南](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/README.zh-CN.md) · [Compare changes](https://github.com/Cactusinhand/filter-repo-rs/compare/v1.0.5...v1.1.0)
+
 ## [1.0.5] - 2026-06-28
 
 ### 🚀 Features
