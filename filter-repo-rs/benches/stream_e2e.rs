@@ -104,14 +104,31 @@ fn build_fixture(n_commits: usize, files_per: usize) -> Fixture {
         }
         run_git(work_path, &["add", "-A"]);
         let msg = format!("commit {}", commit_idx);
-        run_git(work_path, &["commit", "-m", &msg, "--allow-empty"]);
+        // Keep background maintenance out of synthetic fixture creation.
+        run_git(
+            work_path,
+            &[
+                "-c",
+                "maintenance.auto=false",
+                "commit",
+                "-m",
+                &msg,
+                "--allow-empty",
+            ],
+        );
     }
 
-    // Clone to bare (this is the template we clone from per-iteration)
+    // Build a packed template independent of the temporary source object store.
     let bare = TempDir::new().expect("create bare dir");
     run_git(
         work_path,
-        &["clone", "--bare", ".", bare.path().to_str().unwrap()],
+        &[
+            "clone",
+            "--no-local",
+            "--bare",
+            ".",
+            bare.path().to_str().unwrap(),
+        ],
     );
 
     // Copy the rules file into bare dir for later use
@@ -124,14 +141,10 @@ fn build_fixture(n_commits: usize, files_per: usize) -> Fixture {
 fn clone_fixture(fixture: &Fixture) -> TempDir {
     let dest = TempDir::new().expect("create clone dir");
     // Clone bare → working copy
-    Command::new("git")
-        .args([
-            "clone",
-            fixture.bare_dir.path().to_str().unwrap(),
-            dest.path().to_str().unwrap(),
-        ])
-        .output()
-        .expect("git clone");
+    run_git(
+        fixture.bare_dir.path(),
+        &["clone", ".", dest.path().to_str().unwrap()],
+    );
     dest
 }
 

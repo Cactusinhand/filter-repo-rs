@@ -4,6 +4,29 @@ use std::process::{Command, Stdio};
 
 use crate::opts::Options;
 
+/// fast-export may treat a misspelled revision as a path if a file has that
+/// name, even with a final `--`. Validate the revision list without walking it.
+pub(crate) fn validate_refs(opts: &Options) -> io::Result<()> {
+    if opts.refs == ["--all"] {
+        return Ok(());
+    }
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&opts.source)
+        .args(["rev-list", "--max-count=0"])
+        .args(&opts.refs)
+        .arg("--")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(
+            "ref validation failed: check that each --ref/--refs revision exists locally",
+        ));
+    }
+    Ok(())
+}
+
 pub fn build_fast_export_cmd(opts: &Options) -> io::Result<Command> {
     // Test override: if provided in opts, read a prebuilt stream from that file
     if let Some(stream_path) = &opts.fe_stream_override {
@@ -98,11 +121,7 @@ pub fn build_fast_export_cmd(opts: &Options) -> io::Result<Command> {
         ));
     }
     cmd.stdout(Stdio::piped());
-    cmd.stderr(if opts.quiet {
-        Stdio::null()
-    } else {
-        Stdio::inherit()
-    });
+    cmd.stderr(Stdio::null());
     Ok(cmd)
 }
 
@@ -123,7 +142,8 @@ pub fn build_fast_import_cmd(opts: &Options, target_git_dir: &Path) -> Command {
     cmd.arg(format!("--export-marks={}", marks_path.to_string_lossy()));
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::inherit());
+    // A raw importer diagnostic can quote the failing line of history.
+    cmd.stderr(Stdio::null());
     cmd
 }
 

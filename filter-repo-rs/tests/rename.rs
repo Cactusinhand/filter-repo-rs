@@ -42,6 +42,7 @@ fn tag_rename_handles_annotated_and_lightweight_together() {
 
     run_tool_expect_success(&repo, |o| {
         o.debug_mode = true;
+        o.dump_streams = true;
         o.no_data = true;
         o.tag_rename = Some((b"v".to_vec(), b"release-".to_vec()));
     });
@@ -87,7 +88,7 @@ fn tag_rename_handles_annotated_and_lightweight_together() {
     let filtered_path = repo
         .join(".git")
         .join("filter-repo")
-        .join("fast-export.filtered");
+        .join("debug/fast-export.filtered");
     let filtered = std::fs::read_to_string(filtered_path).expect("read filtered stream");
     assert!(
         filtered.contains("tag release-ann"),

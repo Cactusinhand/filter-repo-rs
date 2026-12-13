@@ -36,13 +36,14 @@ fn merge_parents_dedup_when_side_branch_pruned() {
     );
 
     run_tool_expect_success(&repo, |opts| {
+        opts.dump_streams = true;
         opts.paths.push(b"keep.txt".to_vec());
     });
 
     let filtered_path = repo
         .join(".git")
         .join("filter-repo")
-        .join("fast-export.filtered");
+        .join("debug/fast-export.filtered");
 
     let import_repo = mktemp("fr_rs_merge_import");
     fs::create_dir_all(&import_repo).expect("create import repo directory");

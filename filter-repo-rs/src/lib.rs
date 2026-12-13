@@ -1,5 +1,6 @@
 pub mod analysis;
 mod application;
+mod artifacts;
 mod backup;
 #[doc(hidden)]
 pub mod commit;
@@ -22,6 +23,7 @@ mod pipes;
 mod plan;
 mod ports;
 mod preflight_error;
+mod preview;
 pub mod sanity;
 mod stream;
 mod tag;
@@ -36,6 +38,11 @@ pub use stream::{
 };
 
 fn validate_options(opts: &Options) -> FilterRepoResult<()> {
+    if opts.refs.is_empty() || opts.refs.iter().any(|r| !opts::valid_ref_argument(r)) {
+        return Err(FilterRepoError::invalid_options(
+            "expected at least one non-empty ref or --all",
+        ));
+    }
     if !opts.detect_secrets && !opts.detect_patterns.is_empty() {
         return Err(FilterRepoError::invalid_options(
             "--detect-pattern requires --detect-secrets",
@@ -76,6 +83,11 @@ fn validate_options(opts: &Options) -> FilterRepoResult<()> {
 }
 
 pub fn run(opts: &Options) -> FilterRepoResult<()> {
+    if opts.preview_json && (!opts.dry_run || opts.detect_secrets || opts.mode != Mode::Filter) {
+        return Err(FilterRepoError::invalid_options(
+            "selector preview requires dry-run filter mode",
+        ));
+    }
     if opts.detect_secrets {
         return detect::run(opts);
     }
@@ -85,16 +97,48 @@ pub fn run(opts: &Options) -> FilterRepoResult<()> {
             validate_options(opts)?;
             let plan = opts.to_rewrite_plan()?;
             crate::sanity::preflight(opts)?;
+            crate::pipes::validate_refs(opts)?;
             if opts.backup {
                 if let Some(bundle_path) = crate::backup::create_backup(opts)? {
                     println!("Backup bundle saved to {}", bundle_path.display());
                 }
             }
-            crate::migrate::fetch_all_refs_if_needed(opts)?;
-            crate::migrate::migrate_origin_to_heads(opts)?;
             let backend = crate::application::LegacyRewriteBackend::new(opts);
             let ports = crate::ports::RewritePorts::new(&backend);
-            let _result = crate::application::execute(plan, &ports)?;
+            if opts.dry_run {
+                let result = crate::application::execute(plan, &ports)?;
+                if let Some(preview) = result.preview {
+                    println!(
+                        "{}",
+                        preview.report(opts, result.statistics.commits_processed)
+                    );
+                } else if !opts.quiet {
+                    eprintln!(
+                        "Preview complete ({} commits). No history written.",
+                        result.statistics.commits_processed
+                    );
+                }
+                return Ok(());
+            }
+
+            // From ref migration onward, failures may leave a partially updated clone.
+            let rewrite = || -> FilterRepoResult<()> {
+                crate::migrate::fetch_all_refs_if_needed(opts)?;
+                crate::migrate::migrate_origin_to_heads(opts)?;
+                crate::application::execute(plan, &ports)?;
+                sanity::AlreadyRanChecker::new(&opts.target)
+                    .and_then(|checker| checker.mark_as_ran())
+                    .map_err(|e| {
+                        std::io::Error::other(format!("writing already_ran failed: {e}"))
+                    })?;
+                Ok(())
+            };
+            rewrite().map_err(|err| std::io::Error::other(format!(
+                "{err}\nThe repository may be partially rewritten. Inspect refs and the working tree before continuing."
+            )))?;
+            if !opts.quiet {
+                eprintln!("New history written ({}).", env!("CARGO_PKG_VERSION"));
+            }
             Ok(())
         }
         Mode::Analyze => Ok(analysis::run(opts)?),

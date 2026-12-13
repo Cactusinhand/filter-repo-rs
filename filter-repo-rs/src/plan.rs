@@ -38,6 +38,8 @@ pub(crate) struct OutputPolicy {
     pub quiet: bool,
     pub write_report: bool,
     pub write_report_json: bool,
+    pub dump_streams: bool,
+    pub preview_json: bool,
     pub debug_mode: bool,
     pub path_compat_policy: PathCompatPolicy,
 }
@@ -64,11 +66,13 @@ impl PathPolicy {
                 && self.path_regexes.iter().any(|regex| regex.is_match(path)))
     }
 
+    pub(crate) fn has_selectors(&self) -> bool {
+        !self.paths.is_empty() || !self.path_globs.is_empty() || !self.path_regexes.is_empty()
+    }
+
     pub(crate) fn should_keep(&self, paths: &[&[u8]]) -> bool {
-        if self.paths.is_empty() && self.path_globs.is_empty() && self.path_regexes.is_empty() {
-            return true;
-        }
-        self.invert_paths ^ paths.iter().copied().any(|path| self.matches(path))
+        !self.has_selectors()
+            || (self.invert_paths ^ paths.iter().copied().any(|path| self.matches(path)))
     }
 
     pub(crate) fn rewrite(&self, mut path: Vec<u8>) -> Vec<u8> {
@@ -108,6 +112,7 @@ pub(crate) struct RewriteStatistics {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RewriteResult {
     pub statistics: RewriteStatistics,
+    pub preview: Option<crate::preview::Preview>,
     pub warnings: Vec<String>,
 }
 
@@ -160,6 +165,8 @@ mod tests {
                 quiet: false,
                 write_report: false,
                 write_report_json: false,
+                dump_streams: false,
+                preview_json: false,
                 debug_mode: false,
                 path_compat_policy: PathCompatPolicy::default(),
             },

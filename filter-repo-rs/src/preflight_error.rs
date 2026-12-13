@@ -368,20 +368,15 @@ impl fmt::Display for SanityCheckError {
             SanityCheckError::AlreadyRan {
                 ran_file,
                 age_hours,
-                user_confirmed,
+                ..
             } => {
                 writeln!(f, "Filter-repo-rs has already been run on this repository.")?;
                 writeln!(f, "Found marker file: {}", ran_file.display())?;
                 writeln!(f, "Last run was {} hours ago.", age_hours)?;
-                if !user_confirmed {
-                    write!(
-                        f,
-                        "Use {} to bypass this check or confirm continuation when prompted.",
-                        highlight_flag("--force")
-                    )
-                } else {
-                    write!(f, "User declined to continue with existing state.")
-                }
+                write!(
+                    f,
+                    "Continuation requires confirmation in an interactive terminal (stdin and stderr). Review the previous rewrite or use a fresh clone."
+                )
             }
             SanityCheckError::SensitiveDataIncompatible { option, suggestion } => {
                 writeln!(

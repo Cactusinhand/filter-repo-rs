@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,25 +20,25 @@ pub struct AlreadyRanChecker {
 impl AlreadyRanChecker {
     pub fn new(repo_path: &Path) -> io::Result<Self> {
         let git_dir = gitutil::git_dir(repo_path)?;
-        let tmp_dir = git_dir.join("filter-repo");
-        let ran_file = tmp_dir.join("already_ran");
-        if !tmp_dir.exists() {
-            fs::create_dir_all(&tmp_dir)?;
-        }
+        let ran_file = git_dir.join("filter-repo").join("already_ran");
         Ok(AlreadyRanChecker { ran_file })
     }
 
     pub fn check_already_ran(&self) -> io::Result<AlreadyRanState> {
-        if !self.ran_file.exists() {
-            return Ok(AlreadyRanState::NotRan);
-        }
-        let timestamp_str = fs::read_to_string(&self.ran_file)?;
-        let timestamp: u64 = timestamp_str.trim().parse().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid timestamp in already_ran file",
-            )
-        })?;
+        let marker = match fs::read(&self.ran_file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(AlreadyRanState::NotRan),
+            Err(e) => return Err(e),
+        };
+        let timestamp = std::str::from_utf8(&marker)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid already_ran marker. Expected a Unix timestamp. Python git-filter-repo uses a different marker format. Inspect the previous rewrite or use a fresh clone.",
+                )
+            })?;
         let current_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| io::Error::other("System time before Unix epoch"))?
@@ -57,6 +57,9 @@ impl AlreadyRanChecker {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| io::Error::other("System time before Unix epoch"))?
             .as_secs();
+        if let Some(dir) = self.ran_file.parent() {
+            fs::create_dir_all(dir)?;
+        }
         fs::write(&self.ran_file, current_time.to_string())
     }
 
@@ -68,13 +71,17 @@ impl AlreadyRanChecker {
     }
 
     pub fn prompt_user_for_old_run(&self, age_hours: u64) -> io::Result<bool> {
-        println!(
+        // Never interpret a pipeline's data as permission to rewrite history.
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return Ok(false);
+        }
+        eprintln!(
             "Filter-repo-rs was previously run on this repository {} hours ago.",
             age_hours
         );
-        println!("The repository may be in an intermediate state.");
-        print!("Do you want to continue with the existing state? [y/N]: ");
-        io::stdout().flush()?;
+        eprintln!("The repository may be in an intermediate state.");
+        eprint!("Do you want to continue with the existing state? [y/N]: ");
+        io::stderr().flush()?;
         let mut input = String::new();
         io::stdin().read_line(&mut input)?;
         let response = input.trim().to_lowercase();
@@ -86,30 +93,19 @@ impl AlreadyRanChecker {
     }
 }
 
-pub fn check_already_ran_detection(repo_path: &Path, force: bool) -> Result<(), SanityCheckError> {
-    if force {
-        return Ok(());
-    }
+pub(super) fn check_already_ran_detection(
+    repo_path: &Path,
+    dry_run: bool,
+) -> Result<(), SanityCheckError> {
     let checker = AlreadyRanChecker::new(repo_path)?;
-    let state = checker.check_already_ran()?;
-    match state {
-        AlreadyRanState::NotRan => {
-            checker.mark_as_ran()?;
-            Ok(())
-        }
-        AlreadyRanState::RecentRan => Ok(()),
-        AlreadyRanState::OldRan { age_hours } => {
-            let user_confirmed = checker.prompt_user_for_old_run(age_hours)?;
-            if user_confirmed {
-                checker.mark_as_ran()?;
-                Ok(())
-            } else {
-                Err(SanityCheckError::AlreadyRan {
-                    ran_file: checker.ran_file.clone(),
-                    age_hours,
-                    user_confirmed: false,
-                })
-            }
+    if let AlreadyRanState::OldRan { age_hours } = checker.check_already_ran()? {
+        if !dry_run && !checker.prompt_user_for_old_run(age_hours)? {
+            return Err(SanityCheckError::AlreadyRan {
+                ran_file: checker.ran_file,
+                age_hours,
+                user_confirmed: false,
+            });
         }
     }
+    Ok(())
 }

@@ -275,7 +275,16 @@ pub(crate) fn process_commit_line(
                 let canonical = resolve_canonical_mark(parent_mark, alias_map);
                 if emitted_marks.contains(&canonical) {
                     alias_map.insert(old_mark, canonical);
-                    let alias = build_alias(old_mark, canonical);
+                    let mut alias = build_alias(old_mark, canonical);
+                    // An alias resolves subsequent mark references but doesn't
+                    // move the ref named by a pruned commit. That commit may be
+                    // the only instruction for a branch or lightweight tag.
+                    if let Some(header) = commit_buf.strip_prefix(b"commit ") {
+                        let name = header.split(|&b| b == b'\n').next().unwrap_or_default();
+                        alias.extend_from_slice(b"reset ");
+                        alias.extend_from_slice(name);
+                        write!(&mut alias, "\nfrom :{canonical}\n\n")?;
+                    }
                     filt_file.write_all(&alias)?;
                     if let Some(ref mut fi) = fi_in {
                         if let Err(e) = fi.write_all(&alias) {

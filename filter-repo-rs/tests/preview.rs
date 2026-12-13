@@ -1,0 +1,415 @@
+//! Exercise the public CLI in independent local clones, including the real importer.
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn cli(repo: &Path, args: &[&str], expected: i32) -> Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_filter-repo-rs"))
+        .current_dir(repo)
+        .env_remove("FRRS_DEBUG")
+        .env_remove("FILTER_REPO_RS_CONFIG")
+        .stdin(Stdio::null())
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(expected), "{args:?}: {out:?}");
+    out
+}
+
+fn commit(repo: &Path, subject: &str) {
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", subject]);
+}
+
+fn fixture() -> TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("seed");
+    fs::create_dir(&src).unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(&src, &["config", "user.name", "Preview"]);
+    git(&src, &["config", "user.email", "test@example.invalid"]);
+    fs::create_dir(src.join("docs")).unwrap();
+    fs::write(src.join("keep"), "keep").unwrap();
+    fs::write(src.join("docs/name"), "fixture-private-content").unwrap();
+    fs::write(src.join("docs/name.bak"), "history only").unwrap();
+    commit(&src, "fixture-private-subject");
+    git(&src, &["branch", "control"]);
+    fs::write(src.join("docs/name"), "v2").unwrap();
+    fs::remove_file(src.join("docs/name.bak")).unwrap();
+    commit(&src, "second version");
+    git(&src, &["tag", "old-tag"]);
+    git(&src, &["checkout", "-qb", "topic"]);
+    fs::write(src.join("topic only"), "other branch").unwrap();
+    commit(&src, "topic file");
+    git(&src, &["checkout", "-q", "main"]);
+    fs::write(src.join("keep"), "descendant").unwrap();
+    commit(&src, "descendant");
+    git(root.path(), &["clone", "--no-local", "-q", "seed", "clone"]);
+    root
+}
+
+fn snapshot(repo: &Path) -> (String, String, String, Vec<u8>, Vec<u8>, Vec<u8>) {
+    (
+        git(repo, &["show-ref", "--head"]),
+        git(repo, &["symbolic-ref", "HEAD"]),
+        git(repo, &["status", "--porcelain", "--untracked-files=all"]),
+        fs::read(repo.join(".git/config")).unwrap(),
+        fs::read(repo.join("docs/name")).unwrap(),
+        fs::read(repo.join("keep")).unwrap(),
+    )
+}
+
+fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| {
+            (
+                entry.file_name().into_string().unwrap(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn repeated_previews_never_publish_rewrite_artifacts() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    let meta = repo.join(".git/filter-repo");
+    let before = snapshot(&repo);
+    cli(&repo, &["--dry-run", "--backup", "--cleanup"], 0);
+    assert!(!meta.exists());
+    let args = [
+        "--dry-run",
+        "--tag-rename",
+        "old-:new-",
+        "--write-report",
+        "--write-report-json",
+    ];
+    for _ in 0..2 {
+        let out = cli(&repo, &args, 0);
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("New history written"));
+        assert_eq!(snapshot(&repo), before);
+        assert!(files(&meta).is_empty());
+        assert_eq!(files(&meta.join("preview")).len(), 2);
+        let report: Value =
+            serde_json::from_slice(&fs::read(meta.join("preview/report.json")).unwrap()).unwrap();
+        assert_eq!(report["statistics"]["refs_rewritten"], 0);
+    }
+
+    cli(
+        &repo,
+        &[
+            "--tag-rename",
+            "old-:new-",
+            "--write-report",
+            "--write-report-json",
+            "--path",
+            "docs/",
+            "--invert-paths",
+        ],
+        0,
+    );
+    let real = files(&meta);
+    assert_eq!(
+        git(&repo, &["rev-parse", "new-tag"]),
+        git(&repo, &["rev-parse", "control"])
+    );
+    assert_eq!(git(&repo, &["tag"]).trim(), "new-tag");
+    for key in [
+        "already_ran",
+        "commit-map",
+        "ref-map",
+        "target-marks",
+        "report.txt",
+        "report.json",
+    ] {
+        assert!(!real[key].is_empty(), "{key}");
+    }
+    assert_eq!(real.len(), 6);
+    let refs = git(&repo, &["show-ref", "--head"]);
+    assert!(git(&repo, &["remote"]).is_empty());
+    for _ in 0..2 {
+        cli(&repo, &args, 0);
+        assert_eq!(files(&meta), real);
+        assert_eq!(git(&repo, &["show-ref", "--head"]), refs);
+    }
+    assert_ne!(
+        files(&meta.join("preview"))["report.json"],
+        real["report.json"]
+    );
+}
+
+#[test]
+fn raw_streams_require_separate_explicit_permission() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    let meta = repo.join(".git/filter-repo");
+    fs::write(
+        root.path().join("rules"),
+        "fixture-private-content==>redacted\n",
+    )
+    .unwrap();
+    let args = [
+        "--debug-mode",
+        "--replace-text",
+        "../rules",
+        "--write-report",
+        "--write-report-json",
+    ];
+    let mut preview = args.to_vec();
+    preview.push("--dry-run");
+    cli(&repo, &preview, 0);
+    assert!(!meta.join("preview/debug").exists());
+    preview.push("--dump-streams");
+    let dump = cli(&repo, &preview, 0);
+    assert!(String::from_utf8_lossy(&dump.stderr).contains("sensitive"));
+    let streams = files(&meta.join("preview/debug"));
+    assert!(String::from_utf8_lossy(&streams["fast-export.original"])
+        .contains("fixture-private-content"));
+    assert!(!String::from_utf8_lossy(&streams["fast-export.filtered"])
+        .contains("fixture-private-content"));
+    let out = cli(&repo, &args, 0);
+    assert!(!meta.join("debug").exists());
+    assert_eq!(files(&meta.join("preview/debug")), streams);
+    for data in files(&meta)
+        .values()
+        .chain(files(&meta.join("preview")).values())
+        .chain([&out.stdout, &out.stderr])
+    {
+        assert!(!String::from_utf8_lossy(data).contains("fixture-private"));
+    }
+}
+
+fn preview(repo: &Path, args: &[&str]) -> Value {
+    let mut flags = vec!["--preview-json", "--debug-mode"];
+    flags.extend_from_slice(args);
+    let out = cli(repo, &flags, 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["count_unit"], "file_change");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("fixture-private"));
+    report
+}
+
+#[test]
+fn path_matches_are_scoped_to_exported_history_before_inversion_and_renames() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    let before = snapshot(&repo);
+    let main = "refs/heads/main";
+    let topic = "refs/remotes/origin/topic";
+    let all = preview(&repo, &["--path", "topic only"]);
+    assert_eq!(all["status"], "matched");
+    assert_eq!(all["scope"]["refs"], json!(["--all"]));
+    assert_eq!(all["scope"]["partial"], false);
+    assert!(all["scope"]["effective_refs"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(topic)));
+    let miss = preview(&repo, &["--refs", main, "--path", "topic only"]);
+    assert_eq!(miss["status"], "no_match");
+    assert_eq!(miss["counts"]["matched"], 0);
+
+    let report = preview(
+        &repo,
+        &[
+            "--ref",
+            main,
+            "--refs",
+            topic,
+            "--path",
+            "docs/name",
+            "--invert-paths",
+        ],
+    );
+    assert_eq!(report["scope"]["effective_refs"], json!([main, topic]));
+    assert_eq!(report["scope"]["refs"], json!([main, topic]));
+    assert_eq!(report["scope"]["partial"], true);
+    assert_eq!(report["selectors"]["path_rule"], "byte_prefix");
+    assert_eq!(report["selectors"]["invert_paths"], true);
+    // Two modifications to name and an add + delete of the historical .bak.
+    assert_eq!(
+        report["counts"],
+        json!({"total":7, "matched":4, "selected":3})
+    );
+    assert_eq!(report["commits_processed"], 4);
+    let exact = preview(
+        &repo,
+        &[
+            "--refs",
+            main,
+            "--path-regex",
+            "^docs/name$",
+            "--path-rename",
+            "docs/:new/",
+        ],
+    );
+    assert_eq!(exact["counts"]["matched"], 2);
+    assert_eq!(
+        exact["selectors"]["path_renames"],
+        json!([["docs/", "new/"]])
+    );
+    let history = preview(&repo, &["--refs", main, "--path-glob", "docs/*.bak"]);
+    assert_eq!(history["counts"]["matched"], 2);
+    assert_eq!(snapshot(&repo), before);
+    assert!(!repo.join(".git/filter-repo").exists());
+}
+
+#[test]
+fn real_rewrite_restricts_both_refs_and_preserves_historical_same_prefix_file() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    git(&repo, &["branch", "topic", "origin/topic"]);
+    let control = git(&repo, &["rev-parse", "origin/control"]);
+    let main = "refs/heads/main";
+    let topic = "refs/heads/topic";
+    let args = [
+        "--refs",
+        main,
+        "--ref",
+        topic,
+        "--path-regex",
+        "^docs/name$",
+        "--invert-paths",
+    ];
+    let report = preview(&repo, &args);
+    assert_eq!(report["scope"]["effective_refs"], json!([main, topic]));
+    cli(&repo, &args, 0);
+    for name in [main, topic] {
+        assert!(git(&repo, &["rev-list", name, "--", "docs/name"]).is_empty());
+        assert_eq!(
+            git(&repo, &["rev-list", "--count", name, "--", "docs/name.bak"]).trim(),
+            "2"
+        );
+    }
+    assert_eq!(git(&repo, &["rev-parse", "origin/control"]), control);
+    assert_eq!(
+        git(&repo, &["show", "origin/control:docs/name"]),
+        "fixture-private-content"
+    );
+}
+
+#[test]
+fn malformed_scope_is_an_error_never_a_fallback_or_a_miss() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    let before = snapshot(&repo);
+    for args in [
+        &["--refs"][..],
+        &["--refs", "--dry-run"],
+        &["--ref", ""],
+        &["--refs", " "],
+        &["--path", "--dry-run"],
+        &["--refs", "main", "topic"],
+        &["--analyze-json"],
+        &["--detect-secrets"],
+    ] {
+        let mut flags = vec!["--preview-json"];
+        flags.extend_from_slice(args);
+        let out = cli(&repo, &flags, 2);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report,
+            json!({"schema_version":1,"status":"error","stage":"arguments"})
+        );
+    }
+    for arg in ["no-such-ref", "keep"] {
+        let out = cli(&repo, &["--preview-json", "--ref", arg], 1);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["status"], "error");
+        assert_eq!(report["stage"], "preview");
+    }
+    cli(&repo, &["--refs", "--preview-json"], 2);
+    cli(&repo, &["--path", "--dry-run"], 2);
+    assert_eq!(snapshot(&repo), before);
+    assert!(!repo.join(".git/filter-repo").exists());
+}
+
+#[test]
+fn invalid_rules_never_echo_sensitive_patterns_or_open_streams() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    let rule = "fixture-private-value[";
+    fs::write(
+        root.path().join("bad-rules"),
+        format!("# private\nregex:{rule}==>x\n"),
+    )
+    .unwrap();
+    for arg in ["--replace-text", "--replace-message", "--path-regex"] {
+        let (value, exit) = if arg == "--path-regex" {
+            (rule, 2)
+        } else {
+            ("../bad-rules", 1)
+        };
+        let out = cli(
+            &repo,
+            &["--preview-json", "--dump-streams", arg, value],
+            exit,
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["status"],
+            "error"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(arg));
+        assert!(!stderr.contains("fixture-private"));
+        assert!(!repo.join(".git/filter-repo").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_preview_directory_cannot_redirect_reports_into_real_metadata() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    let meta = repo.join(".git/filter-repo");
+    fs::create_dir(&meta).unwrap();
+    fs::write(meta.join("report.txt"), "previous").unwrap();
+    std::os::unix::fs::symlink(".", meta.join("preview")).unwrap();
+    let out = cli(&repo, &["--preview-json", "--write-report"], 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["status"],
+        "error"
+    );
+    assert_eq!(fs::read(meta.join("report.txt")).unwrap(), b"previous");
+}
+
+#[test]
+fn an_empty_library_ref_list_fails_without_writing() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    let opts = filter_repo_rs::Options {
+        refs: vec![],
+        source: repo.clone(),
+        target: repo.clone(),
+        ..Default::default()
+    };
+    let before = snapshot(&repo);
+    assert!(filter_repo_rs::run(&opts)
+        .unwrap_err()
+        .to_string()
+        .contains("non-empty ref"));
+    assert_eq!(snapshot(&repo), before);
+    assert!(!repo.join(".git/filter-repo").exists());
+}

@@ -363,7 +363,7 @@ pub mod blob_regex {
         pub fn from_file(path: &std::path::Path) -> io::Result<Option<Self>> {
             let content = std::fs::read(path)?;
             let mut rules: Vec<(Regex, Vec<u8>, bool)> = Vec::new();
-            for raw in content.split(|&b| b == b'\n') {
+            for (index, raw) in content.split(|&b| b == b'\n').enumerate() {
                 if raw.is_empty() {
                     continue;
                 }
@@ -386,10 +386,10 @@ pub mod blob_regex {
                         .size_limit(REGEX_SIZE_LIMIT)
                         .dfa_size_limit(DFA_SIZE_LIMIT)
                         .build()
-                        .map_err(|e| {
+                        .map_err(|_| {
                             io::Error::new(
                                 io::ErrorKind::InvalidInput,
-                                format!("invalid regex pattern: {e}"),
+                                format!("invalid regex pattern on line {}", index + 1),
                             )
                         })?;
                     let has_dollar = rep.contains(&b'$');
@@ -429,10 +429,10 @@ pub mod blob_regex {
                         .size_limit(REGEX_SIZE_LIMIT)
                         .dfa_size_limit(DFA_SIZE_LIMIT)
                         .build()
-                        .map_err(|e| {
+                        .map_err(|_| {
                             io::Error::new(
                                 io::ErrorKind::InvalidInput,
-                                format!("invalid glob-derived regex: {e}"),
+                                format!("invalid glob-derived regex on line {}", index + 1),
                             )
                         })?;
                     // For glob-derived rules, treat '$' literally in replacement (no capture groups)
@@ -508,7 +508,7 @@ pub mod msg_regex {
         pub fn from_file(path: &std::path::Path) -> io::Result<Option<Self>> {
             let content = std::fs::read(path)?;
             let mut rules: Vec<(Regex, Vec<u8>, bool)> = Vec::new();
-            for raw in content.split(|&b| b == b'\n') {
+            for (index, raw) in content.split(|&b| b == b'\n').enumerate() {
                 if raw.is_empty() {
                     continue;
                 }
@@ -531,10 +531,10 @@ pub mod msg_regex {
                         .size_limit(REGEX_SIZE_LIMIT)
                         .dfa_size_limit(DFA_SIZE_LIMIT)
                         .build()
-                        .map_err(|e| {
+                        .map_err(|_| {
                             io::Error::new(
                                 io::ErrorKind::InvalidInput,
-                                format!("invalid regex pattern: {e}"),
+                                format!("invalid regex pattern on line {}", index + 1),
                             )
                         })?;
                     let has_dollar = rep.contains(&b'$');

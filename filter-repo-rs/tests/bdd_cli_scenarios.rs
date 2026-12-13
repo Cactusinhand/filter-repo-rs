@@ -336,5 +336,7 @@ fn given_write_report_enabled_when_run_then_report_and_map_artifacts_are_emitted
     let debug_dir = repo.join(".git").join("filter-repo");
     assert!(debug_dir.join("report.txt").exists());
     assert!(debug_dir.join("commit-map").exists());
-    assert!(debug_dir.join("fast-export.filtered").exists());
+    assert!(!debug_dir.join("fast-export.filtered").exists());
+    assert!(!debug_dir.join("fast-export.original").exists());
+    assert!(!debug_dir.join("debug").exists());
 }

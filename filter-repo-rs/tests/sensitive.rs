@@ -15,7 +15,10 @@ fn dry_run_does_not_modify_refs_or_remote() {
     assert_eq!(head_before.trim(), head_after.trim());
     let (_c2, remotes, _e2) = run_git(&repo, &["remote"]);
     assert!(remotes.contains("origin"));
-    let report = repo.join(".git").join("filter-repo").join("report.txt");
+    let report = repo
+        .join(".git")
+        .join("filter-repo/preview")
+        .join("report.txt");
     assert!(report.exists());
 }
 
@@ -109,17 +112,15 @@ fn sensitive_mode_keeps_origin_remote() {
 }
 
 #[test]
-fn nonsensitive_origin_cleanup_failure_does_not_fail_run() {
+fn nonsensitive_origin_cleanup_failure_reports_partial_rewrite() {
     let repo = init_repo();
     assert_eq!(run_git(&repo, &["remote", "add", "origin", "."]).0, 0);
     std::fs::create_dir(repo.join(".git").join("config.lock"))
         .expect("create directory to block git config.lock file creation");
 
-    let result = run_tool(&repo, |_o| {});
-    assert!(
-        result.is_ok(),
-        "origin cleanup failure should not fail full rewrite: {result:?}"
-    );
+    let error = run_tool(&repo, |_o| {}).unwrap_err().to_string();
+    assert!(error.contains("git remote rm origin"), "{error}");
+    assert!(error.contains("partially rewritten"), "{error}");
 
     let (_code, remotes, _stderr) = run_git(&repo, &["remote"]);
     assert!(

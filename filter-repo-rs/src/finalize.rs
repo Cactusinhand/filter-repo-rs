@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use colored::*;
 use serde::Serialize;
 
-use crate::error::{FilterRepoError, Result};
+use crate::artifacts::create_file;
+use crate::error::Result;
 use crate::gitutil;
 use crate::migrate;
 use crate::opts::Options;
@@ -136,329 +136,202 @@ pub fn flush_lightweight_tag_resets(
 }
 
 pub fn finalize(
-    ctx: FinalizeContext<'_>,
+    mut ctx: FinalizeContext<'_>,
     filt_file: &mut dyn Write,
     mut fi_in: Option<Box<dyn Write>>,
     fe: &mut Child,
     fi: Option<&mut Child>,
     report: Option<ReportData>,
 ) -> Result<()> {
-    let FinalizeContext {
-        opts,
-        debug_dir,
-        ref_renames,
-        commit_pairs,
-        buffered_tag_resets,
-        annotated_tag_refs,
-        updated_branch_refs,
-        mut branch_reset_targets,
-        mut import_broken,
-        allow_flush_tag_resets,
-    } = ctx;
-    // Emit buffered lightweight tag resets if any remain (ideally flushed before 'done')
-    if allow_flush_tag_resets {
-        let mut buffered = buffered_tag_resets;
-        if !buffered.is_empty() {
-            if let Some(ref mut fi) = fi_in {
-                flush_lightweight_tag_resets(
-                    &mut buffered,
-                    &annotated_tag_refs,
-                    filt_file,
-                    Some(fi.as_mut()),
-                    &mut import_broken,
-                )?;
-            } else {
-                flush_lightweight_tag_resets(
-                    &mut buffered,
-                    &annotated_tag_refs,
-                    filt_file,
-                    None,
-                    &mut import_broken,
-                )?;
-            }
-        }
-    }
-    if let Some(stdin) = fi_in.take() {
-        drop(stdin);
+    let opts = ctx.opts;
+    if ctx.allow_flush_tag_resets {
+        flush_lightweight_tag_resets(
+            &mut ctx.buffered_tag_resets,
+            &ctx.annotated_tag_refs,
+            filt_file,
+            fi_in.as_mut().map(|w| w.as_mut() as &mut dyn Write),
+            &mut ctx.import_broken,
+        )?;
     }
 
-    // Handle process termination and propagate errors
-    if import_broken {
+    // Explicitly flush before closing stdin. A BufWriter drop discards errors.
+    let flushed = fi_in.map(|mut stdin| stdin.flush()).transpose();
+    if ctx.import_broken || flushed.is_err() {
         let _ = fe.kill();
     }
-    let fe_status = fe.wait()?;
-    if !fe_status.success() {
-        return Err(FilterRepoError::Io(io::Error::other(format!(
-            "fast-export failed: {}",
-            fe_status
-        ))));
+    let export_status = fe.wait();
+    let import_status = fi.map(Child::wait).transpose();
+    let export_status = export_status.map_err(|e| stage_error("waiting for fast-export", e))?;
+    let import_status = import_status.map_err(|e| stage_error("waiting for fast-import", e))?;
+    if !export_status.success() && !ctx.import_broken && flushed.is_ok() {
+        return Err(io::Error::other(format!("fast-export failed: {export_status}")).into());
     }
-    if let Some(child) = fi {
-        let fi_status = child.wait()?;
-        if !fi_status.success() {
-            return Err(FilterRepoError::Io(io::Error::other(format!(
-                "fast-import failed: {}",
-                fi_status
-            ))));
+    if let Some(status) = import_status {
+        if !status.success() {
+            return Err(io::Error::other(format!("fast-import failed: {status}")).into());
         }
     }
+    flushed.map_err(|e| stage_error("flushing fast-import", e))?;
+    if ctx.import_broken {
+        return Err(io::Error::other("fast-import failed: broken pipe").into());
+    }
+    filt_file
+        .flush()
+        .map_err(|e| stage_error("flushing debug stream", e))?;
 
-    // Ensure the filtered stream is flushed before any reads from it (e.g., commit-map fallback)
-    let _ = filt_file.flush();
-
-    let refs: Vec<(Vec<u8>, Vec<u8>)> = ref_renames.into_iter().collect();
-    if !refs.is_empty() {
-        let mut f = File::create(debug_dir.join("ref-map"))?;
-        for (old, new_) in &refs {
-            f.write_all(old)?;
-            f.write_all(b" ")?;
-            f.write_all(new_)?;
-            f.write_all(b"\n")?;
-        }
+    if opts.dry_run {
+        write_reports(opts, ctx.debug_dir, report.as_ref())
+            .map_err(|e| stage_error("writing preview report", e))?;
+        return Ok(());
     }
 
-    // Load exported marks so we can resolve mark references to object ids
-    let marks_path = debug_dir.join("target-marks");
-    let mut mark_to_id: HashMap<u32, Vec<u8>> = HashMap::new();
-    if let Ok(marks) = File::open(&marks_path) {
-        let mut rdr = BufReader::new(marks);
-        let mut buf = String::new();
-        while rdr.read_line(&mut buf).unwrap_or(0) > 0 {
-            let line = buf.trim_end();
-            let mut it = line.split_whitespace();
-            if let (Some(mark_s), Some(id_s)) = (it.next(), it.next()) {
-                if let Some(mark_num) = mark_s.strip_prefix(":").and_then(|s| s.parse::<u32>().ok())
-                {
-                    mark_to_id.insert(mark_num, id_s.as_bytes().to_vec());
-                }
-            }
-            buf.clear();
-        }
-    }
-
-    // Reuses the pre-update ref snapshot to derive the post-update ref set for
-    // HEAD finalization, avoiding a second `for-each-ref` scan when the updates
-    // all applied. None => fall back to a fresh query (dry-run or update failure).
-    let mut refs_after_cache: Option<HashMap<String, String>> = None;
-    if !opts.dry_run {
-        let mut resolved_updates: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        for (refname, target) in branch_reset_targets.drain(..) {
-            if let Some(oid) = resolve_reset_target(&target, &mark_to_id, opts)? {
-                resolved_updates.insert(refname, oid);
-            }
-        }
-        let mut update_payload: Vec<u8> = Vec::new();
-        let mut deleted_ref_names: Vec<String> = Vec::new();
-        let repo_refs_before = gitutil::get_all_refs(&opts.target)?;
-        for (refname, oid) in &resolved_updates {
-            let ref_str = String::from_utf8_lossy(refname);
-            let oid_str = String::from_utf8_lossy(oid);
-            update_payload
-                .extend_from_slice(format!("update {} {}\n", ref_str, oid_str).as_bytes());
-        }
-        for (old, new_) in &refs {
-            if old == new_ {
-                continue;
-            }
-            let old_ref = String::from_utf8_lossy(old).to_string();
-            let mut matches: Vec<&String> = repo_refs_before
-                .keys()
-                .filter(|name| name.starts_with(&old_ref))
-                .collect();
-            matches.sort();
-            let resolved_name = matches.into_iter().next().cloned();
-            let delete_old = resolved_name
-                .as_ref()
-                .map(|name| name == &old_ref)
-                .unwrap_or(false);
-            if delete_old {
-                update_payload.extend_from_slice(b"delete ");
-                update_payload.extend_from_slice(old);
-                update_payload.push(b'\n');
-                deleted_ref_names.push(old_ref.clone());
-            } else if let Some(refname) = resolved_name {
-                eprintln!(
-                    "warning: not deleting {} because repository resolves to {}",
-                    old_ref, refname,
-                );
-            } else {
-                eprintln!(
-                    "warning: not deleting {} because it does not exist",
-                    old_ref,
-                );
-            }
-        }
-        let mut ref_update_ok = true;
-        if !update_payload.is_empty() {
-            let mut child = Command::new("git")
-                .arg("-C")
-                .arg(&opts.target)
-                .arg("update-ref")
-                .arg("--no-deref")
-                .arg("--stdin")
-                .stdin(Stdio::piped())
-                .spawn()
-                .map_err(|e| io::Error::other(format!("failed to run git update-ref: {e}")))?;
-            if let Some(mut sin) = child.stdin.take() {
-                sin.write_all(&update_payload)?;
-            }
-            let status = child.wait()?;
-            if !status.success() {
-                ref_update_ok = false;
-                eprintln!(
-                    "warning: {} failed: {}",
-                    "git update-ref".cyan().bold(),
-                    status
-                );
-            }
-        }
-        // When every update/delete applied, the post-update ref set is exactly
-        // before + updated - deleted, so HEAD finalization can skip a second
-        // for-each-ref scan. On any failure we leave the cache empty and re-query.
-        if ref_update_ok {
-            refs_after_cache = Some(derive_refs_after(
-                &repo_refs_before,
-                &resolved_updates,
-                &deleted_ref_names,
-            ));
-        }
-    }
-
-    // Write commit-map (old -> new) using exported marks. If in-memory pairs empty,
-    // fall back to scanning the filtered stream for commit mark/original-oid pairs.
-    let mut pairs = commit_pairs;
-    if pairs.is_empty() {
-        let filtered = debug_dir.join("fast-export.filtered");
-        if let Ok(fh) = File::open(&filtered) {
-            let mut rdr = BufReader::new(fh);
-            let mut line = Vec::with_capacity(256);
-            let mut in_commit = false;
-            let mut cur_mark: Option<u32> = None;
-            let mut cur_old: Option<Vec<u8>> = None;
-            loop {
-                line.clear();
-                let n = rdr.read_until(b'\n', &mut line)?;
-                if n == 0 {
-                    break;
-                }
-                if line.starts_with(b"commit ") {
-                    in_commit = true;
-                    cur_mark = None;
-                    cur_old = None;
-                    continue;
-                }
-                if !in_commit {
-                    continue;
-                }
-                if line.starts_with(b"mark :") {
-                    // parse mark
-                    let mut num: u32 = 0;
-                    let mut seen = false;
-                    for &b in line[b"mark :".len()..].iter() {
-                        if b.is_ascii_digit() {
-                            seen = true;
-                            num = num.saturating_mul(10).saturating_add((b - b'0') as u32);
-                        } else {
-                            break;
-                        }
-                    }
-                    if seen {
-                        cur_mark = Some(num);
-                    }
-                    continue;
-                }
-                if line.starts_with(b"original-oid ") {
-                    let mut v = line[b"original-oid ".len()..].to_vec();
-                    if let Some(last) = v.last() {
-                        if *last == b'\n' {
-                            v.pop();
-                        }
-                    }
-                    cur_old = Some(v);
-                    continue;
-                }
-                if line.starts_with(b"data ") {
-                    // skip payload
-                    let size_bytes = &line[b"data ".len()..];
-                    let n: usize = std::str::from_utf8(size_bytes)
-                        .ok()
-                        .map(|s| s.trim())
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                    let mut buf = vec![0u8; n];
-                    rdr.read_exact(&mut buf)?;
-                    continue;
-                }
-                if line == b"\n" {
-                    if let (Some(m), Some(old)) = (cur_mark.take(), cur_old.take()) {
-                        pairs.push((old, Some(m)));
-                    }
-                    in_commit = false;
-                    continue;
-                }
-            }
-        }
-    }
-
-    // Always create commit-map (even if empty) for user tooling parity
+    let marks = read_marks(ctx.debug_dir).map_err(|e| stage_error("reading target-marks", e))?;
+    if ctx
+        .commit_pairs
+        .iter()
+        .filter_map(|(_, mark)| *mark)
+        .any(|mark| !marks.contains_key(&mark))
     {
-        let mut f = File::create(debug_dir.join("commit-map"))?;
-        for (old, mark) in pairs {
-            match mark {
-                Some(m) => {
-                    if let Some(newid) = mark_to_id.get(&m) {
-                        f.write_all(&old)?;
-                        f.write_all(b" ")?;
-                        f.write_all(newid)?;
-                        f.write_all(b"\n")?;
-                    }
-                }
-                None => {
-                    f.write_all(&old)?;
-                    f.write_all(b" 0000000000000000000000000000000000000000\n")?;
-                }
-            }
-        }
+        return Err(io::Error::other("target-marks validation failed: missing commit mark").into());
     }
+    let refs_after = apply_ref_updates(&ctx, &marks).map_err(|e| stage_error("ref update", e))?;
+    finalize_head(&ctx, &refs_after).map_err(|e| stage_error("HEAD update", e))?;
+    write_maps(&ctx, &marks).map_err(|e| stage_error("writing rewrite maps", e))?;
 
-    // Optional reset --hard on target
-    if !opts.dry_run && opts.reset {
+    // Resolve HEAD before resetting so a renamed branch is checked out correctly.
+    if opts.reset && !gitutil::is_bare_repository(&opts.target)? {
         let mut reset = Command::new("git");
         reset.arg("-C").arg(&opts.target).arg("reset");
         if opts.quiet {
             reset.arg("--quiet");
         }
-        reset.arg("--hard");
-        let status = reset.status()?;
-        if !status.success() {
-            eprintln!(
-                "warning: {} failed: {}",
-                "git reset --hard".cyan().bold(),
-                status
-            );
+        run_required(reset.arg("--hard"), "git reset --hard")?;
+    }
+    write_reports(opts, ctx.debug_dir, report.as_ref())
+        .map_err(|e| stage_error("writing rewrite report", e))?;
+    migrate::remove_origin_remote_if_applicable(opts)?;
+    match opts.cleanup {
+        crate::opts::CleanupMode::None => {}
+        crate::opts::CleanupMode::Standard => run_repo_cleanup(&opts.target, false)?,
+        crate::opts::CleanupMode::Aggressive => run_repo_cleanup(&opts.target, true)?,
+    }
+    Ok(())
+}
+
+fn stage_error(stage: &str, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{stage} failed: {err}"))
+}
+
+fn run_required(command: &mut Command, stage: &str) -> io::Result<()> {
+    // In particular, reset --hard normally prints the new commit subject.
+    let status = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| stage_error(stage, e))?;
+    if !status.success() {
+        return Err(io::Error::other(format!("{stage} failed: {status}")));
+    }
+    Ok(())
+}
+
+fn read_marks(debug_dir: &Path) -> io::Result<HashMap<u32, Vec<u8>>> {
+    let mut marks = HashMap::new();
+    let mut reader = BufReader::new(File::open(debug_dir.join("target-marks"))?);
+    let mut line = String::new();
+    while reader.read_line(&mut line)? > 0 {
+        let (mark, oid) = line
+            .trim_end()
+            .split_once(' ')
+            .ok_or_else(|| io::Error::other("invalid target mark record"))?;
+        let number = mark
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(|| io::Error::other("invalid target mark number"))?;
+        if !matches!(oid.len(), 40 | 64) || !oid.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            return Err(io::Error::other("invalid target object ID"));
+        }
+        marks.insert(number, oid.as_bytes().to_vec());
+        line.clear();
+    }
+    Ok(marks)
+}
+
+fn apply_ref_updates(
+    ctx: &FinalizeContext<'_>,
+    marks: &HashMap<u32, Vec<u8>>,
+) -> io::Result<HashMap<String, String>> {
+    let mut updates = BTreeMap::new();
+    for (refname, target) in &ctx.branch_reset_targets {
+        let oid = resolve_reset_target(target, marks, ctx.opts)?;
+        updates.insert(refname.clone(), oid);
+    }
+    let before = gitutil::get_all_refs(&ctx.opts.target)?;
+    let mut payload = Vec::new();
+    let mut deleted = Vec::new();
+    for (refname, oid) in &updates {
+        payload.extend_from_slice(b"update ");
+        payload.extend_from_slice(refname);
+        payload.push(b' ');
+        payload.extend_from_slice(oid);
+        payload.push(b'\n');
+    }
+    for (old, new) in &ctx.ref_renames {
+        // The original ref can be absent when importing to another repository.
+        let old_ref = String::from_utf8_lossy(old);
+        if old == new || !before.contains_key(old_ref.as_ref()) {
+            continue;
+        }
+        if !before.contains_key(String::from_utf8_lossy(new).as_ref()) && !updates.contains_key(new)
+        {
+            return Err(io::Error::other(
+                "ref rename failed: missing replacement ref",
+            ));
+        }
+        payload.extend_from_slice(b"delete ");
+        payload.extend_from_slice(old);
+        payload.push(b'\n');
+        deleted.push(old_ref.into_owned());
+    }
+    migrate::update_refs(&ctx.opts.target, &payload)?;
+    // Only derive the next snapshot after Git confirms the entire batch.
+    Ok(derive_refs_after(&before, &updates, &deleted))
+}
+
+fn write_maps(ctx: &FinalizeContext<'_>, marks: &HashMap<u32, Vec<u8>>) -> io::Result<()> {
+    if !ctx.ref_renames.is_empty() {
+        let mut f = create_file(ctx.debug_dir.join("ref-map"))?;
+        for (old, new) in &ctx.ref_renames {
+            f.write_all(old)?;
+            f.write_all(b" ")?;
+            f.write_all(new)?;
+            f.write_all(b"\n")?;
         }
     }
 
-    // Optional post-import cleanup
-    if !opts.dry_run {
-        match opts.cleanup {
-            crate::opts::CleanupMode::None => {}
-            crate::opts::CleanupMode::Standard => {
-                run_repo_cleanup(&opts.target, false);
-            }
-            crate::opts::CleanupMode::Aggressive => {
-                run_repo_cleanup(&opts.target, true);
-            }
+    // Only current stream pairs are authoritative. A debug export may be stale.
+    let mut f = create_file(ctx.debug_dir.join("commit-map"))?;
+    for (old, mark) in &ctx.commit_pairs {
+        f.write_all(old)?;
+        f.write_all(b" ")?;
+        if let Some(m) = mark {
+            f.write_all(&marks[m])?;
+        } else {
+            f.write_all(b"0000000000000000000000000000000000000000")?;
         }
+        f.write_all(b"\n")?;
     }
+    Ok(())
+}
 
+fn write_reports(opts: &Options, debug_dir: &Path, report: Option<&ReportData>) -> io::Result<()> {
     // Always emit windows path compatibility report when policy had hits.
-    if let Some(ref r) = report {
+    if let Some(r) = report {
         if let Some(ref wp) = r.windows_path {
             let total_hits = wp.summary.sanitized + wp.summary.skipped;
             if total_hits > 0 {
                 let path_report = debug_dir.join("windows-path-report.txt");
-                let mut f = File::create(&path_report)?;
+                let mut f = create_file(&path_report)?;
                 writeln!(f, "=== Windows Path Compatibility Report ===")?;
                 writeln!(f, "Policy: {}", wp.summary.policy)?;
                 writeln!(f, "Sanitized: {}", wp.summary.sanitized)?;
@@ -478,7 +351,7 @@ pub fn finalize(
                     }
                 }
                 eprintln!(
-                    "warning: path compatibility policy '{}' adjusted history (sanitized: {}, skipped: {}); details: {}",
+                    "warning: path compatibility policy '{}' (sanitized: {}, skipped: {}); details: {}",
                     wp.summary.policy,
                     wp.summary.sanitized,
                     wp.summary.skipped,
@@ -492,8 +365,11 @@ pub fn finalize(
     if opts.write_report || opts.write_report_json {
         // Write text report
         if opts.write_report {
-            let mut f = File::create(debug_dir.join("report.txt"))?;
-            if let Some(ref r) = report {
+            let mut f = create_file(debug_dir.join("report.txt"))?;
+            if let Some(r) = report {
+                if opts.dry_run {
+                    writeln!(f, "Preview (dry run). No history written.")?;
+                }
                 writeln!(f, "=== Summary ===")?;
                 writeln!(
                     f,
@@ -566,122 +442,81 @@ pub fn finalize(
         // Write JSON report
         if opts.write_report_json {
             let json_path = debug_dir.join("report.json");
-            let mut f = File::create(json_path)?;
-            if let Some(ref r) = report {
-                let json = serde_json::to_string_pretty(r).map_err(|e| {
-                    FilterRepoError::Io(io::Error::other(format!("JSON serialization failed: {e}")))
-                })?;
+            let mut f = create_file(json_path)?;
+            if let Some(r) = report {
+                let json = serde_json::to_string_pretty(r)
+                    .map_err(|e| io::Error::other(format!("JSON serialization failed: {e}")))?;
                 f.write_all(json.as_bytes())?;
             } else {
                 let empty = serde_json::to_string_pretty(&serde_json::json!({
                     "error": "No report data collected"
                 }))
-                .map_err(|e| {
-                    FilterRepoError::Io(io::Error::other(format!("JSON serialization failed: {e}")))
-                })?;
+                .map_err(|e| io::Error::other(format!("JSON serialization failed: {e}")))?;
                 f.write_all(empty.as_bytes())?;
             }
         }
     }
 
-    // Finalize HEAD: if HEAD points to a non-existent branch, try to remap;
-    // if detached or missing, prefer first updated branch or first existing branch.
-    // Get HEAD symbolic ref (if any)
-    let head_ref = Command::new("git")
-        .arg("-C")
-        .arg(&opts.target)
-        .arg("symbolic-ref")
-        .arg("-q")
-        .arg("HEAD")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()?;
-    if !opts.dry_run {
-        let repo_refs_after = match refs_after_cache {
-            Some(after) => after,
-            None => gitutil::get_all_refs(&opts.target)?,
-        };
-        if head_ref.status.success() {
-            let head = String::from_utf8_lossy(&head_ref.stdout).trim().to_string();
-            if !repo_refs_after.contains_key(&head) {
-                let mut updated_head: Option<String> = None;
-                if let Some((ref old, ref new_)) = opts.branch_rename {
-                    if let Some(tail) = head.strip_prefix("refs/heads/") {
-                        let tail_b = tail.as_bytes();
-                        if tail_b.starts_with(&old[..]) {
-                            let mut new_full = Vec::with_capacity(
-                                "refs/heads/".len()
-                                    + new_.len()
-                                    + (tail_b.len().saturating_sub(old.len())),
-                            );
-                            new_full.extend_from_slice(b"refs/heads/");
-                            new_full.extend_from_slice(new_);
-                            new_full.extend_from_slice(&tail_b[old.len()..]);
-                            let new_str = String::from_utf8_lossy(&new_full).to_string();
-                            if repo_refs_after.contains_key(&new_str) {
-                                updated_head = Some(new_str);
-                            }
-                        }
-                    }
-                }
-                let fallback = updated_head
-                    .or_else(|| {
-                        updated_branch_refs
-                            .iter()
-                            .next()
-                            .map(|b| String::from_utf8_lossy(b).to_string())
-                    })
-                    .or_else(|| {
-                        let mut branches: Vec<&String> = repo_refs_after
-                            .keys()
-                            .filter(|name| name.starts_with("refs/heads/"))
-                            .collect();
-                        branches.sort();
-                        branches.into_iter().next().cloned()
-                    });
-                if let Some(refstr) = fallback.filter(|s| !s.is_empty()) {
-                    let status = Command::new("git")
-                        .arg("-C")
-                        .arg(&opts.target)
-                        .arg("symbolic-ref")
-                        .arg("HEAD")
-                        .arg(&refstr)
-                        .status()?;
-                    if !status.success() {
-                        eprintln!("warning: failed to update HEAD to {}: {}", refstr, status);
-                    }
-                }
-            }
-        } else if let Some(first) = updated_branch_refs.iter().next() {
-            let refstr = String::from_utf8_lossy(first).to_string();
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(&opts.target)
-                .arg("symbolic-ref")
-                .arg("HEAD")
-                .arg(&refstr)
-                .status()?;
-            if !status.success() {
-                eprintln!("warning: failed to update HEAD to {}: {}", refstr, status);
-            }
-        }
-    }
+    Ok(())
+}
 
-    if !opts.quiet {
-        eprintln!(
-            "New history written ({}). Debug files in {:?}",
-            env!("CARGO_PKG_VERSION"),
-            debug_dir
-        );
-    }
-    // Post-run remote cleanup (non-sensitive parity): remove origin
-    if let Err(e) = migrate::remove_origin_remote_if_applicable(opts) {
-        eprintln!("warning: failed to remove origin remote: {}", e);
+fn finalize_head(ctx: &FinalizeContext<'_>, refs: &HashMap<String, String>) -> io::Result<()> {
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&ctx.opts.target)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()?;
+    let replacement = match head.status.code() {
+        Some(0) => {
+            let current = String::from_utf8_lossy(&head.stdout);
+            if refs.contains_key(current.trim()) {
+                return Ok(());
+            }
+            ctx.ref_renames
+                .iter()
+                .find(|(old, _)| old.as_slice() == current.trim().as_bytes())
+                .map(|(_, new)| String::from_utf8_lossy(new).into_owned())
+        }
+        Some(1) => None, // Detached HEAD, not a Git failure.
+        _ => {
+            return Err(io::Error::other(format!(
+                "git symbolic-ref failed: {}",
+                head.status
+            )))
+        }
+    };
+    let fallback = replacement
+        .filter(|name| refs.contains_key(name))
+        .or_else(|| {
+            ctx.updated_branch_refs
+                .iter()
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .find(|name| refs.contains_key(name))
+        })
+        .or_else(|| {
+            // A detached checkout with no rewritten branches must stay detached.
+            if !head.status.success() {
+                return None;
+            }
+            refs.keys()
+                .filter(|name| name.starts_with("refs/heads/"))
+                .min()
+                .cloned()
+        });
+    if let Some(branch) = fallback {
+        run_required(
+            Command::new("git").arg("-C").arg(&ctx.opts.target).args([
+                "symbolic-ref",
+                "HEAD",
+                &branch,
+            ]),
+            "git symbolic-ref HEAD",
+        )?;
     }
     Ok(())
 }
 
-fn run_repo_cleanup(target: &Path, aggressive: bool) {
+fn run_repo_cleanup(target: &Path, aggressive: bool) -> io::Result<()> {
     let mut reflog = Command::new("git");
     reflog
         .arg("-C")
@@ -693,21 +528,7 @@ fn run_repo_cleanup(target: &Path, aggressive: bool) {
         reflog.arg("--expire-unreachable=now");
     }
     reflog.arg("--all");
-    match reflog.status() {
-        Ok(status) if !status.success() => {
-            eprintln!(
-                "warning: {} failed: {}",
-                "git reflog expire".cyan().bold(),
-                status
-            );
-        }
-        Err(e) => eprintln!(
-            "warning: failed to execute {}: {}",
-            "git reflog expire".cyan().bold(),
-            e
-        ),
-        _ => {}
-    }
+    run_required(&mut reflog, "git reflog expire")?;
 
     let mut gc = Command::new("git");
     gc.arg("-C")
@@ -718,83 +539,41 @@ fn run_repo_cleanup(target: &Path, aggressive: bool) {
     if aggressive {
         gc.arg("--aggressive");
     }
-    match gc.status() {
-        Ok(status) if !status.success() => {
-            eprintln!("warning: {} failed: {}", "git gc".cyan().bold(), status);
-        }
-        Err(e) => eprintln!(
-            "warning: failed to execute {}: {}",
-            "git gc".cyan().bold(),
-            e
-        ),
-        _ => {}
-    }
+    run_required(&mut gc, "git gc")
 }
 
 fn resolve_reset_target(
     target: &[u8],
     mark_to_id: &HashMap<u32, Vec<u8>>,
     opts: &Options,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<Vec<u8>> {
     if target.is_empty() {
-        return Ok(None);
+        return Err(io::Error::other("empty ref update target"));
     }
-    if target[0] == b':' {
-        let mut num: u32 = 0;
-        let mut seen = false;
-        for &b in &target[1..] {
-            if b.is_ascii_digit() {
-                seen = true;
-                num = num.saturating_mul(10).saturating_add((b - b'0') as u32);
-            } else {
-                break;
-            }
-        }
-        if seen {
-            if let Some(oid) = mark_to_id.get(&num) {
-                return Ok(Some(oid.clone()));
-            }
-            eprintln!(
-                "warning: mark :{} not found in target marks; skipping ref update",
-                num
-            );
-            return Ok(None);
-        }
+    if let Some(mark) = target.strip_prefix(b":") {
+        return std::str::from_utf8(mark)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .and_then(|number| mark_to_id.get(&number).cloned())
+            .ok_or_else(|| io::Error::other("missing target mark for ref update"));
     }
-    let is_hex = target.len() == 40 && target.iter().all(|b| b.is_ascii_hexdigit());
-    if is_hex {
-        let mut out = target.to_vec();
-        for b in &mut out {
-            if (b'A'..=b'F').contains(b) {
-                *b += 32;
-            }
-        }
-        return Ok(Some(out));
-    }
-    let spec = String::from_utf8_lossy(target).to_string();
-    if spec.is_empty() {
-        return Ok(None);
+    if matches!(target.len(), 40 | 64) && target.iter().all(u8::is_ascii_hexdigit) {
+        return Ok(target.to_ascii_lowercase());
     }
     let output = Command::new("git")
         .arg("-C")
         .arg(&opts.target)
-        .arg("rev-parse")
-        .arg("--verify")
-        .arg(&spec)
+        .args(["rev-parse", "--verify"])
+        .arg(String::from_utf8_lossy(target).as_ref())
         .output()
-        .map_err(|e| io::Error::other(format!("failed to run git rev-parse: {e}")))?;
-    if output.status.success() {
-        let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if oid.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(oid.into_bytes()));
+        .map_err(|e| stage_error("git rev-parse", e))?;
+    let oid = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() || oid.trim().is_empty() {
+        return Err(io::Error::other(
+            "git rev-parse could not resolve ref update target",
+        ));
     }
-    eprintln!(
-        "warning: could not resolve '{}' for ref update: {}",
-        spec, output.status,
-    );
-    Ok(None)
+    Ok(oid.trim().as_bytes().to_vec())
 }
 
 /// Derive the post-update ref set from the pre-update snapshot plus the applied
@@ -989,18 +768,15 @@ mod tests {
         let mark_map =
             HashMap::from([(7_u32, b"1234567890abcdef1234567890abcdef12345678".to_vec())]);
 
-        let empty = resolve_reset_target(b"", &mark_map, &opts).expect("empty should resolve");
-        assert!(empty.is_none());
+        assert!(resolve_reset_target(b"", &mark_map, &opts).is_err());
 
         let by_mark = resolve_reset_target(b":7", &mark_map, &opts).expect("mark should resolve");
         assert_eq!(
             by_mark,
-            Some(b"1234567890abcdef1234567890abcdef12345678".to_vec())
+            b"1234567890abcdef1234567890abcdef12345678".to_vec()
         );
 
-        let missing_mark =
-            resolve_reset_target(b":999", &mark_map, &opts).expect("missing mark should resolve");
-        assert!(missing_mark.is_none());
+        assert!(resolve_reset_target(b":999", &mark_map, &opts).is_err());
 
         let by_hex = resolve_reset_target(
             b"ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD",
@@ -1008,10 +784,7 @@ mod tests {
             &opts,
         )
         .expect("hex target should resolve");
-        assert_eq!(
-            by_hex,
-            Some(b"abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_vec())
-        );
+        assert_eq!(by_hex, b"abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_vec());
     }
 
     #[test]
@@ -1026,41 +799,34 @@ mod tests {
         let head = git_output(repo.path(), &["rev-parse", "HEAD"])
             .trim()
             .to_string();
-        let resolved = resolve_reset_target(b"HEAD", &mark_map, &opts)
-            .expect("HEAD should resolve")
-            .expect("HEAD should produce oid");
+        let resolved =
+            resolve_reset_target(b"HEAD", &mark_map, &opts).expect("HEAD should produce oid");
         assert_eq!(String::from_utf8_lossy(&resolved), head);
 
-        let missing = resolve_reset_target(b"refs/heads/does-not-exist", &mark_map, &opts)
-            .expect("missing ref should return None");
-        assert!(missing.is_none());
+        assert!(resolve_reset_target(b"refs/heads/does-not-exist", &mark_map, &opts).is_err());
     }
 
     #[test]
-    fn run_repo_cleanup_tolerates_non_repo_and_repo_paths() {
+    fn run_repo_cleanup_propagates_git_errors() {
         let non_repo = tempfile::tempdir().expect("create tempdir");
-        run_repo_cleanup(non_repo.path(), false);
-        run_repo_cleanup(non_repo.path(), true);
+        assert!(run_repo_cleanup(non_repo.path(), false).is_err());
+        assert!(run_repo_cleanup(non_repo.path(), true).is_err());
 
         let repo = init_repo();
-        run_repo_cleanup(repo.path(), false);
-        run_repo_cleanup(repo.path(), true);
+        run_repo_cleanup(repo.path(), false).unwrap();
+        run_repo_cleanup(repo.path(), true).unwrap();
     }
 
     #[test]
-    fn finalize_writes_maps_and_reports_in_dry_run_mode() {
+    fn finalize_writes_only_reports_in_dry_run_mode() {
         let repo = init_repo();
-        let debug_dir = tempfile::tempdir().expect("create debug dir");
+        let debug_dir = repo.path().join(".git/filter-repo");
+        std::fs::create_dir_all(&debug_dir).unwrap();
 
         let old1 = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_vec();
         let old2 = b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_vec();
-        let new1 = b"1111111111111111111111111111111111111111".to_vec();
-        std::fs::write(
-            debug_dir.path().join("target-marks"),
-            format!(":1 {}\n", String::from_utf8_lossy(&new1)),
-        )
-        .expect("write target marks");
-
+        std::fs::write(debug_dir.join("target-marks"), "intentionally invalid")
+            .expect("write target marks");
         let opts = Options {
             source: repo.path().to_path_buf(),
             target: repo.path().to_path_buf(),
@@ -1103,7 +869,7 @@ mod tests {
         finalize(
             FinalizeContext {
                 opts: &opts,
-                debug_dir: debug_dir.path(),
+                debug_dir: &debug_dir,
                 ref_renames: BTreeSet::from([(
                     b"refs/heads/old".to_vec(),
                     b"refs/heads/new".to_vec(),
@@ -1124,25 +890,17 @@ mod tests {
         )
         .expect("finalize should succeed");
 
-        let commit_map =
-            std::fs::read_to_string(debug_dir.path().join("commit-map")).expect("read commit-map");
-        assert!(commit_map.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-        assert!(commit_map.contains("1111111111111111111111111111111111111111"));
-        assert!(commit_map.contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
-        assert!(commit_map.contains("0000000000000000000000000000000000000000"));
-
-        let ref_map =
-            std::fs::read_to_string(debug_dir.path().join("ref-map")).expect("read ref-map");
-        assert!(ref_map.contains("refs/heads/old refs/heads/new"));
+        assert!(!debug_dir.join("commit-map").exists());
+        assert!(!debug_dir.join("ref-map").exists());
 
         let report_txt =
-            std::fs::read_to_string(debug_dir.path().join("report.txt")).expect("read report.txt");
+            std::fs::read_to_string(debug_dir.join("report.txt")).expect("read report.txt");
         assert!(report_txt.contains("=== Summary ==="));
         assert!(report_txt.contains("Blobs stripped by size: 2"));
         assert!(report_txt.contains("=== Sample paths (modified) ==="));
 
-        let report_json = std::fs::read_to_string(debug_dir.path().join("report.json"))
-            .expect("read report.json");
+        let report_json =
+            std::fs::read_to_string(debug_dir.join("report.json")).expect("read report.json");
         assert!(report_json.contains("\"blobs_stripped_by_size\": 2"));
         assert!(report_json.contains("\"samples\""));
         assert!(report_json.contains("\"modified\""));
@@ -1152,22 +910,20 @@ mod tests {
     }
 
     #[test]
-    fn finalize_falls_back_to_filtered_stream_when_commit_pairs_missing() {
+    fn finalize_ignores_stale_filtered_stream_when_commit_pairs_empty() {
         let repo = init_repo();
-        let debug_dir = tempfile::tempdir().expect("create debug dir");
+        let debug_dir = repo.path().join(".git/filter-repo");
+        std::fs::create_dir_all(&debug_dir).unwrap();
 
         let old = "cccccccccccccccccccccccccccccccccccccccc";
         let new_id = "2222222222222222222222222222222222222222";
-        std::fs::write(
-            debug_dir.path().join("target-marks"),
-            format!(":7 {new_id}\n"),
-        )
-        .expect("write target marks");
+        std::fs::write(debug_dir.join("target-marks"), format!(":7 {new_id}\n"))
+            .expect("write target marks");
 
         let filtered_stream =
             format!("commit refs/heads/main\nmark :7\noriginal-oid {old}\ndata 5\nhello\n\n");
         std::fs::write(
-            debug_dir.path().join("fast-export.filtered"),
+            debug_dir.join("fast-export.filtered"),
             filtered_stream.as_bytes(),
         )
         .expect("write filtered stream");
@@ -1175,7 +931,7 @@ mod tests {
         let opts = Options {
             source: repo.path().to_path_buf(),
             target: repo.path().to_path_buf(),
-            dry_run: true,
+            dry_run: false,
             quiet: true,
             ..Default::default()
         };
@@ -1189,7 +945,7 @@ mod tests {
         finalize(
             FinalizeContext {
                 opts: &opts,
-                debug_dir: debug_dir.path(),
+                debug_dir: &debug_dir,
                 ref_renames: BTreeSet::new(),
                 commit_pairs: Vec::new(),
                 buffered_tag_resets: Vec::new(),
@@ -1208,10 +964,7 @@ mod tests {
         .expect("finalize should succeed");
 
         let commit_map =
-            std::fs::read_to_string(debug_dir.path().join("commit-map")).expect("read commit-map");
-        assert!(
-            commit_map.contains(&format!("{old} {new_id}")),
-            "fallback parser should build commit map from filtered stream: {commit_map}"
-        );
+            std::fs::read_to_string(debug_dir.join("commit-map")).expect("read commit-map");
+        assert!(commit_map.is_empty());
     }
 }

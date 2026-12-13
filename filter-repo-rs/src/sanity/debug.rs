@@ -145,44 +145,37 @@ impl DebugOutputManager {
             return;
         }
         let elapsed = self.start_time.elapsed();
-        println!(
+        eprintln!(
             "[DEBUG] [{:>8.2}ms] Context created for repository: {}",
             elapsed.as_secs_f64() * 1000.0,
             context.repo_path.display()
         );
-        println!(
+        eprintln!(
             "[DEBUG] [{:>8.2}ms]   Repository type: {}",
             elapsed.as_secs_f64() * 1000.0,
             if context.is_bare { "bare" } else { "non-bare" }
         );
-        println!(
+        eprintln!(
             "[DEBUG] [{:>8.2}ms]   References found: {}",
             elapsed.as_secs_f64() * 1000.0,
             context.refs.len()
         );
         if !context.replace_refs.is_empty() {
-            println!(
+            eprintln!(
                 "[DEBUG] [{:>8.2}ms]   Replace references: {}",
                 elapsed.as_secs_f64() * 1000.0,
                 context.replace_refs.len()
             );
         }
-        println!(
+        eprintln!(
             "[DEBUG] [{:>8.2}ms]   Case-insensitive filesystem: {}",
             elapsed.as_secs_f64() * 1000.0,
             context.config.ignore_case
         );
         if context.config.precompose_unicode {
-            println!(
+            eprintln!(
                 "[DEBUG] [{:>8.2}ms]   Unicode precomposition enabled",
                 elapsed.as_secs_f64() * 1000.0
-            );
-        }
-        if let Some(ref remote_url) = context.config.origin_url {
-            println!(
-                "[DEBUG] [{:>8.2}ms]   Remote origin URL: {}",
-                elapsed.as_secs_f64() * 1000.0,
-                remote_url
             );
         }
     }
@@ -197,42 +190,19 @@ impl DebugOutputManager {
             return;
         }
         let elapsed = self.start_time.elapsed();
-        let command_str = format!("git {}", args.join(" "));
-        match result {
-            Ok(output) => {
-                let output_preview = if output.len() > 100 {
-                    format!("{}... ({} chars)", &output[..97], output.len())
-                } else {
-                    output.clone()
-                };
-                println!(
-                    "[DEBUG] [{:>8.2}ms] Git command succeeded in {:>6.2}ms: {}",
-                    elapsed.as_secs_f64() * 1000.0,
-                    duration.as_secs_f64() * 1000.0,
-                    command_str
-                );
-                if !output.trim().is_empty() {
-                    println!(
-                        "[DEBUG] [{:>8.2}ms]   Output: {}",
-                        elapsed.as_secs_f64() * 1000.0,
-                        output_preview
-                    );
-                }
-            }
-            Err(e) => {
-                println!(
-                    "[DEBUG] [{:>8.2}ms] Git command failed in {:>6.2}ms: {}",
-                    elapsed.as_secs_f64() * 1000.0,
-                    duration.as_secs_f64() * 1000.0,
-                    command_str
-                );
-                println!(
-                    "[DEBUG] [{:>8.2}ms]   Error: {}",
-                    elapsed.as_secs_f64() * 1000.0,
-                    e
-                );
-            }
-        }
+        // Command output and arguments may contain paths or credentials.
+        let status = if result.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        eprintln!(
+            "[DEBUG] [{:>8.2}ms] Git command {} in {:>6.2}ms: git {}",
+            elapsed.as_secs_f64() * 1000.0,
+            status,
+            duration.as_secs_f64() * 1000.0,
+            args.first().unwrap_or(&""),
+        );
     }
 
     pub fn log_sanity_check(&self, check_name: &str, result: &Result<(), SanityCheckError>) {
@@ -242,68 +212,68 @@ impl DebugOutputManager {
         let elapsed = self.start_time.elapsed();
         match result {
             Ok(()) => {
-                println!(
+                eprintln!(
                     "[DEBUG] [{:>8.2}ms] Sanity check PASSED: {}",
                     elapsed.as_secs_f64() * 1000.0,
                     check_name
                 );
                 match check_name {
-                    "git_dir_structure" => println!(
+                    "git_dir_structure" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: Git directory structure is valid",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "reference_conflicts" => println!(
+                    "reference_conflicts" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: No reference name conflicts detected",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "reflog_entries" => println!(
+                    "reflog_entries" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: Repository appears fresh (acceptable reflog entries)",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "unpushed_changes" => println!(
+                    "unpushed_changes" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: All local branches match their remote counterparts",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "freshly_packed" => println!(
+                    "freshly_packed" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: Repository is freshly packed with acceptable object count",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "remote_configuration" => println!(
+                    "remote_configuration" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: Remote configuration is valid",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "stash_presence" => println!(
+                    "stash_presence" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: No stashed changes found",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "working_tree_cleanliness" => println!(
+                    "working_tree_cleanliness" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: Working tree is clean",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "untracked_files" => println!(
+                    "untracked_files" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: No untracked files found",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "worktree_count" => println!(
+                    "worktree_count" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: Single worktree detected",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "already_ran_detection" => println!(
+                    "already_ran_detection" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: Already ran detection completed successfully",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    "sensitive_mode_validation" => println!(
+                    "sensitive_mode_validation" => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: Sensitive mode options are compatible",
                         elapsed.as_secs_f64() * 1000.0
                     ),
-                    _ => println!(
+                    _ => eprintln!(
                         "[DEBUG] [{:>8.2}ms]   Reason: Check completed successfully",
                         elapsed.as_secs_f64() * 1000.0
                     ),
                 }
             }
             Err(e) => {
-                println!(
+                eprintln!(
                     "[DEBUG] [{:>8.2}ms] Sanity check FAILED: {}",
                     elapsed.as_secs_f64() * 1000.0,
                     check_name
@@ -314,11 +284,11 @@ impl DebugOutputManager {
                         actual,
                         is_bare,
                     } => {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Reason: Git directory structure mismatch",
                             elapsed.as_secs_f64() * 1000.0
                         );
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Expected: {}, Found: {}, Bare: {}",
                             elapsed.as_secs_f64() * 1000.0,
                             expected,
@@ -330,11 +300,11 @@ impl DebugOutputManager {
                         conflict_type,
                         conflicts,
                     } => {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Reason: Reference name conflicts detected",
                             elapsed.as_secs_f64() * 1000.0
                         );
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Conflict type: {:?}, Count: {}",
                             elapsed.as_secs_f64() * 1000.0,
                             conflict_type,
@@ -344,22 +314,22 @@ impl DebugOutputManager {
                     SanityCheckError::ReflogTooManyEntries {
                         problematic_reflogs,
                     } => {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Reason: Repository not fresh (too many reflog entries)",
                             elapsed.as_secs_f64() * 1000.0
                         );
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Problematic reflogs: {}",
                             elapsed.as_secs_f64() * 1000.0,
                             problematic_reflogs.len()
                         );
                     }
                     SanityCheckError::UnpushedChanges { unpushed_branches } => {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Reason: Unpushed changes detected",
                             elapsed.as_secs_f64() * 1000.0
                         );
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Unpushed branches: {}",
                             elapsed.as_secs_f64() * 1000.0,
                             unpushed_branches.len()
@@ -370,11 +340,11 @@ impl DebugOutputManager {
                         loose_count,
                         replace_refs_count,
                     } => {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Reason: Repository not freshly packed",
                             elapsed.as_secs_f64() * 1000.0
                         );
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Packs: {}, Loose objects: {}, Replace refs: {}",
                             elapsed.as_secs_f64() * 1000.0,
                             packs,
@@ -386,11 +356,11 @@ impl DebugOutputManager {
                         staged_dirty,
                         unstaged_dirty,
                     } => {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Reason: Working tree not clean",
                             elapsed.as_secs_f64() * 1000.0
                         );
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Staged dirty: {}, Unstaged dirty: {}",
                             elapsed.as_secs_f64() * 1000.0,
                             staged_dirty,
@@ -398,40 +368,40 @@ impl DebugOutputManager {
                         );
                     }
                     SanityCheckError::UntrackedFiles { files } => {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Reason: Untracked files present",
                             elapsed.as_secs_f64() * 1000.0
                         );
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Untracked file count: {}",
                             elapsed.as_secs_f64() * 1000.0,
                             files.len()
                         );
                     }
                     SanityCheckError::AlreadyRan { age_hours, .. } => {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Reason: Already ran detection triggered",
                             elapsed.as_secs_f64() * 1000.0
                         );
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Age: {} hours",
                             elapsed.as_secs_f64() * 1000.0,
                             age_hours
                         );
                     }
                     SanityCheckError::SensitiveDataIncompatible { option, .. } => {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Reason: Sensitive mode incompatibility",
                             elapsed.as_secs_f64() * 1000.0
                         );
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Incompatible option: {}",
                             elapsed.as_secs_f64() * 1000.0,
                             option
                         );
                     }
                     _ => {
-                        println!(
+                        eprintln!(
                             "[DEBUG] [{:>8.2}ms]   Reason: {}",
                             elapsed.as_secs_f64() * 1000.0,
                             e
@@ -447,27 +417,27 @@ impl DebugOutputManager {
             return;
         }
         let elapsed = self.start_time.elapsed();
-        println!(
+        eprintln!(
             "[DEBUG] [{:>8.2}ms] ========================================",
             elapsed.as_secs_f64() * 1000.0
         );
-        println!(
+        eprintln!(
             "[DEBUG] [{:>8.2}ms] Preflight checks completed",
             elapsed.as_secs_f64() * 1000.0
         );
-        println!(
+        eprintln!(
             "[DEBUG] [{:>8.2}ms]   Total duration: {:>6.2}ms",
             elapsed.as_secs_f64() * 1000.0,
             total_duration.as_secs_f64() * 1000.0
         );
-        println!(
+        eprintln!(
             "[DEBUG] [{:>8.2}ms]   Checks performed: {}",
             elapsed.as_secs_f64() * 1000.0,
             checks_performed
         );
         if checks_performed > 0 {
             let avg_duration = total_duration.as_secs_f64() * 1000.0 / checks_performed as f64;
-            println!(
+            eprintln!(
                 "[DEBUG] [{:>8.2}ms]   Average check duration: {:>6.2}ms",
                 elapsed.as_secs_f64() * 1000.0,
                 avg_duration
@@ -475,25 +445,25 @@ impl DebugOutputManager {
         }
         let total_ms = total_duration.as_secs_f64() * 1000.0;
         if total_ms > 100.0 {
-            println!(
+            eprintln!(
                 "[DEBUG] [{:>8.2}ms]   Performance: SLOW (>{:.0}ms threshold)",
                 elapsed.as_secs_f64() * 1000.0,
                 100.0
             );
         } else if total_ms > 50.0 {
-            println!(
+            eprintln!(
                 "[DEBUG] [{:>8.2}ms]   Performance: MODERATE (>{:.0}ms threshold)",
                 elapsed.as_secs_f64() * 1000.0,
                 50.0
             );
         } else {
-            println!(
+            eprintln!(
                 "[DEBUG] [{:>8.2}ms]   Performance: FAST (<{:.0}ms threshold)",
                 elapsed.as_secs_f64() * 1000.0,
                 50.0
             );
         }
-        println!(
+        eprintln!(
             "[DEBUG] [{:>8.2}ms] ========================================",
             elapsed.as_secs_f64() * 1000.0
         );
@@ -504,7 +474,7 @@ impl DebugOutputManager {
             return;
         }
         let elapsed = self.start_time.elapsed();
-        println!(
+        eprintln!(
             "[DEBUG] [{:>8.2}ms] {}",
             elapsed.as_secs_f64() * 1000.0,
             message

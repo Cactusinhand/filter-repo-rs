@@ -6,10 +6,13 @@ This crate’s tests were split from a single large integration file into focuse
 Layout
 - `common/` — shared helpers (mktemp, init_repo, run_git, run_tool, etc.)
 - `analyze.rs` — analyze mode and JSON report
+- `already_ran_integration.rs` — noninteractive safety and marker compatibility
 - `backup.rs` — backup bundle behavior (see Windows note)
 - `blobs.rs` — core max-blob-size checks
 - `blobs_more.rs` — extended blob-size scenarios and edge cases
 - `errors.rs` — invalid inputs and graceful error handling
+- `finalize_failures.rs` — required Git failures and early termination
+- `keep_latest_data.rs` — isolated POSIX snapshot script and tree verification
 - `maps.rs` — commit-map and ref-map content
 - `memory.rs` — memory-related stress and repeated operations
 - `messages.rs` — commit/tag message rewriting and short-hash remapping
@@ -18,6 +21,7 @@ Layout
 - `paths.rs` — path selection, globs, regex, quoting behavior
 - `performance.rs` — larger data set timings and scaling smoke checks
 - `platform.rs` — cross‑platform path, Unicode, line endings, permissions
+- `preview.rs` — CLI selector counts, ref scope, artifact isolation and safe diagnostics
 - `rename.rs` — branch and tag renames (HEAD tracking)
 - `replace.rs` — replace-text content filters
 - `reports.rs` — human report counters and samples

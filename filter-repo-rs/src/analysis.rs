@@ -16,7 +16,6 @@ use std::time::Instant;
 
 use crate::gitutil;
 use crate::opts::{AnalyzeConfig, AnalyzeThresholds, Mode, Options};
-use std::fs::{create_dir_all, File};
 
 fn color_output_enabled(is_terminal: bool, no_color: bool, force_color: bool) -> bool {
     if no_color {
@@ -210,15 +209,12 @@ pub fn run(opts: &Options) -> io::Result<()> {
             Ok(dir) => dir,
             Err(_) => opts.target.join(".git"),
         };
-        let debug_dir = git_dir.join("filter-repo");
-        if !debug_dir.exists() {
-            create_dir_all(&debug_dir)?;
-        }
+        let debug_dir = crate::artifacts::directory(&git_dir, opts.dry_run);
 
         // Write text report
         if opts.write_report {
             let report_path = debug_dir.join("report.txt");
-            let mut f = File::create(&report_path)?;
+            let mut f = crate::artifacts::create_file(&report_path)?;
             write_text_report(&mut f, &report, &opts.analyze)?;
             eprintln!("Analysis report written to {}", report_path.display());
         }
@@ -226,7 +222,7 @@ pub fn run(opts: &Options) -> io::Result<()> {
         // Write JSON report
         if opts.write_report_json {
             let json_path = debug_dir.join("report.json");
-            let mut f = File::create(&json_path)?;
+            let mut f = crate::artifacts::create_file(&json_path)?;
             let json = serde_json::to_string_pretty(&report).map_err(to_io_error)?;
             f.write_all(json.as_bytes())?;
             eprintln!("Analysis JSON report written to {}", json_path.display());

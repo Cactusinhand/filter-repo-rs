@@ -89,7 +89,7 @@ done
 
     let path_report = repo
         .join(".git")
-        .join("filter-repo")
+        .join("filter-repo/preview")
         .join("windows-path-report.txt");
     if cfg!(windows) {
         assert!(
@@ -148,7 +148,10 @@ done
         }
     });
 
-    let report_txt = repo.join(".git").join("filter-repo").join("report.txt");
+    let report_txt = repo
+        .join(".git")
+        .join("filter-repo/preview")
+        .join("report.txt");
     let mut txt = String::new();
     File::open(report_txt)
         .unwrap()
@@ -168,7 +171,10 @@ done
         );
     }
 
-    let report_json = repo.join(".git").join("filter-repo").join("report.json");
+    let report_json = repo
+        .join(".git")
+        .join("filter-repo/preview")
+        .join("report.json");
     let mut json = String::new();
     File::open(report_json)
         .unwrap()

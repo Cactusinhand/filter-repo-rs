@@ -196,7 +196,7 @@ struct FinalizeStreamArgs {
 }
 
 struct StreamIo {
-    filt_file: BufWriter<File>,
+    filt_file: Box<dyn Write>,
     orig_file_opt: Option<BufWriter<File>>,
     fe: std::process::Child,
     fi: Option<std::process::Child>,
@@ -842,7 +842,7 @@ fn process_commit_m_line_precheck(
 
 struct BlobPayloadCtx<'a> {
     opts: &'a Options,
-    filt_file: &'a mut BufWriter<File>,
+    filt_file: &'a mut dyn Write,
     fi_in_opt: &'a mut Option<BufWriter<std::process::ChildStdin>>,
     content_replacer: &'a Option<MessageReplacer>,
     content_regex_replacer: &'a Option<BlobRegexReplacer>,
@@ -855,12 +855,12 @@ struct BlobPayloadCtx<'a> {
     strip_sha_lookup: &'a StripShaLookup,
 }
 
-/// Write `bytes` to the filtered-stream file (always) and to the fast-import
+/// Write `bytes` to the optional debug stream and to the fast-import
 /// stdin when present. A `BrokenPipe` on the fast-import side marks the importer
 /// as broken and is swallowed, matching the legacy inline blob-write behavior
 /// (the caller keeps writing the filtered file). Slice-based: never copies the
 /// payload into a temporary buffer.
-fn dual_write<Wf: Write, Wi: Write>(
+fn dual_write<Wf: Write + ?Sized, Wi: Write>(
     filt: &mut Wf,
     fi_in: Option<&mut Wi>,
     import_broken: &mut bool,
@@ -1217,8 +1217,8 @@ impl<'a> StreamProcessor<'a> {
             io::Error::other(format!("Source {:?} is not a git repo: {e}", opts.source))
         })?;
 
-        let debug_dir = target_git_dir.join("filter-repo");
-        if !debug_dir.exists() {
+        let debug_dir = crate::artifacts::directory(&target_git_dir, opts.dry_run);
+        if !opts.dry_run {
             create_dir_all(&debug_dir)?;
         }
 
@@ -1231,18 +1231,20 @@ impl<'a> StreamProcessor<'a> {
 
     fn init_stream_io(&self) -> io::Result<StreamIo> {
         let opts = self.opts;
-        let debug_dir = &self.debug_dir;
-        let filt_file = BufWriter::new(File::create(debug_dir.join("fast-export.filtered"))?);
-        let write_original = opts.debug_mode || opts.write_report;
-        let orig_file_opt: Option<BufWriter<File>> = if write_original {
-            Some(BufWriter::new(File::create(
-                debug_dir.join("fast-export.original"),
-            )?))
+        let mut fe_cmd = crate::pipes::build_fast_export_cmd(opts)?;
+        let (filt_file, orig_file_opt): (Box<dyn Write>, _) = if opts.dump_streams {
+            let dir = self.debug_dir.join("debug");
+            eprintln!("WARNING: --dump-streams saves potentially sensitive history in {}. Do not share these files.", dir.display());
+            let dump =
+                |name: &str| crate::artifacts::create_file(dir.join(name)).map(BufWriter::new);
+            (
+                Box::new(dump("fast-export.filtered")?),
+                Some(dump("fast-export.original")?),
+            )
         } else {
-            None
+            (Box::new(io::sink()), None)
         };
 
-        let mut fe_cmd = crate::pipes::build_fast_export_cmd(opts)?;
         let mut fe = fe_cmd
             .spawn()
             .map_err(|e| io::Error::other(format!("failed to spawn git fast-export: {e}")))?;
@@ -1361,7 +1363,7 @@ impl<'a> StreamProcessor<'a> {
     fn finalize_stream(
         &self,
         ctx: crate::finalize::FinalizeContext<'_>,
-        filt_file: &mut BufWriter<File>,
+        filt_file: &mut dyn Write,
         fi_in_opt: &mut Option<BufWriter<std::process::ChildStdin>>,
         fe: &mut std::process::Child,
         fi: &mut Option<std::process::Child>,
@@ -1376,7 +1378,11 @@ impl<'a> StreamProcessor<'a> {
         } = stream_args;
         let fi_writer_for_finalize: Option<Box<dyn Write>> =
             fi_in_opt.take().map(|bw| Box::new(bw) as Box<dyn Write>);
-        let total_refs_rewritten = ctx.ref_renames.len();
+        let total_refs_rewritten = if ctx.opts.dry_run {
+            0
+        } else {
+            ctx.ref_renames.len()
+        };
 
         let report = {
             use crate::finalize::{
@@ -1451,7 +1457,7 @@ impl<'a> StreamProcessor<'a> {
 
         crate::finalize::finalize(
             ctx,
-            filt_file as &mut dyn Write,
+            filt_file,
             fi_writer_for_finalize,
             fe,
             fi.as_mut(),
@@ -1491,15 +1497,7 @@ impl<'a> StreamProcessor<'a> {
     fn process(&self) -> FilterRepoResult<RewriteResult> {
         let opts = self.opts;
         let path_policy = opts.path_policy();
-        let StreamIo {
-            mut filt_file,
-            mut orig_file_opt,
-            mut fe,
-            mut fi,
-            mut fe_out,
-            mut fi_in_opt,
-            mut fi_out_opt,
-        } = self.init_stream_io()?;
+        let mut preview = opts.preview_json.then(crate::preview::Preview::default);
         let Rewriters {
             replacer,
             msg_regex_replacer,
@@ -1537,6 +1535,15 @@ impl<'a> StreamProcessor<'a> {
             })?,
             None => StripShaLookup::empty(),
         };
+        let StreamIo {
+            mut filt_file,
+            mut orig_file_opt,
+            mut fe,
+            mut fi,
+            mut fe_out,
+            mut fi_in_opt,
+            mut fi_out_opt,
+        } = self.init_stream_io()?;
         let mut last_blob_orig_sha: Option<Vec<u8>> = None;
         let mut blob_size_tracker = BlobSizeTracker::new(opts);
         let mut tracker = FilterTracker::new();
@@ -1625,6 +1632,9 @@ impl<'a> StreamProcessor<'a> {
             let should_end_commit = state.should_end_commit_before(&current_line);
             state = match state {
                 ParseState::Idle | ParseState::InReset { .. } => {
+                    if let Some(preview) = &mut preview {
+                        preview.observe_ref(&current_line);
+                    }
                     if current_line == b"blob\n" {
                         total_blobs += 1;
                         ParseState::enter_blob(&current_line)
@@ -1933,6 +1943,9 @@ impl<'a> StreamProcessor<'a> {
                         continue;
                     }
 
+                    if let Some(preview) = &mut preview {
+                        preview.observe_change(&current_line, &path_policy);
+                    }
                     let mut pending_inline_ctx = PendingInlineDataCtx {
                         opts,
                         fe_out: &mut fe_out,
@@ -2072,13 +2085,8 @@ impl<'a> StreamProcessor<'a> {
             stream_args,
         )?;
 
-        // Wait for child processes to finish
-        let _ = fe.wait()?;
-        if let Some(mut child) = fi {
-            let _ = child.wait()?;
-        }
-
         Ok(RewriteResult {
+            preview,
             statistics: RewriteStatistics {
                 commits_processed: total_commits,
                 blobs_processed: total_blobs,

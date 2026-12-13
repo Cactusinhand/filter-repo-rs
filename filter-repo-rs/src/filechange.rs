@@ -25,6 +25,25 @@ enum FileChange {
     },
 }
 
+impl FileChange {
+    fn selected(&self, policy: &PathPolicy) -> bool {
+        match self {
+            Self::DeleteAll => true,
+            Self::Modify { path, .. } | Self::Delete { path } => policy.should_keep(&[path]),
+            Self::Copy { src, dst } | Self::Rename { src, dst } => policy.should_keep(&[src, dst]),
+        }
+    }
+}
+
+/// Observe the original change, before blob limits can turn a modification
+/// into a deletion. One copy or rename is one change even if both paths match.
+pub(crate) fn selected_change(line: &[u8], policy: &PathPolicy) -> Option<bool> {
+    match parse_file_change_line(line)? {
+        FileChange::DeleteAll => None,
+        change => Some(change.selected(policy)),
+    }
+}
+
 // Parse a fast-export filechange line we care about. Returns None if the line
 // is not recognized as a supported filechange directive.
 fn parse_file_change_line(line: &[u8]) -> Option<FileChange> {
@@ -235,15 +254,7 @@ pub(crate) fn handle_file_change_with_policy(
         }
     };
 
-    let keep = match &parsed {
-        FileChange::DeleteAll => true,
-        FileChange::Modify { path, .. } => policy.should_keep(&[path.as_slice()]),
-        FileChange::Delete { path } => policy.should_keep(&[path.as_slice()]),
-        FileChange::Copy { src, dst } | FileChange::Rename { src, dst } => {
-            policy.should_keep(&[src.as_slice(), dst.as_slice()])
-        }
-    };
-    if !keep {
+    if !parsed.selected(policy) {
         return Ok(HandleFileChangeOutcome {
             line: None,
             path_compat_events: Vec::new(),

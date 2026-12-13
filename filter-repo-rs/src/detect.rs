@@ -248,14 +248,8 @@ fn build_patterns(opts: &Options) -> io::Result<Vec<SecretPattern>> {
     });
 
     for (idx, raw) in opts.detect_patterns.iter().enumerate() {
-        let regex = Regex::new(raw).map_err(|e| {
-            io::Error::other(format!(
-                "invalid --detect-pattern #{} '{}': {}",
-                idx + 1,
-                raw,
-                e
-            ))
-        })?;
+        let regex = Regex::new(raw)
+            .map_err(|_| io::Error::other(format!("invalid --detect-pattern #{}", idx + 1)))?;
         let capture_group = if regex.captures_len() > 1 {
             Some(1)
         } else {

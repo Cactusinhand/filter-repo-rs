@@ -1,179 +1,133 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::git_config::GitConfig;
 use crate::gitutil;
 use crate::opts::Options;
-use colored::*;
 
-#[allow(dead_code)]
+fn has_origin(repo: &Path) -> io::Result<bool> {
+    let remotes = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .arg("remote")
+        .output()
+        .map_err(|e| io::Error::other(format!("failed to run git remote: {e}")))?;
+    if !remotes.status.success() {
+        return Err(io::Error::other(format!(
+            "git remote failed: {}",
+            remotes.status
+        )));
+    }
+    Ok(String::from_utf8_lossy(&remotes.stdout)
+        .lines()
+        .any(|name| name.trim() == "origin"))
+}
+
 pub fn fetch_all_refs_if_needed(opts: &Options) -> io::Result<()> {
     if !opts.sensitive || opts.no_fetch || opts.dry_run {
         return Ok(());
     }
-    // Check that origin exists
-    let remotes = Command::new("git")
-        .arg("-C")
-        .arg(&opts.source)
-        .arg("remote")
-        .output()
-        .map_err(|e| {
-            io::Error::other(format!(
-                "failed to run {}: {}",
-                "git remote".cyan().bold(),
-                e
-            ))
-        })?;
-    if !remotes.status.success() {
-        eprintln!(
-            "WARNING: --sensitive: {} command failed, skipping ref fetch",
-            "git remote".cyan().bold()
-        );
-        return Ok(());
-    }
-    let r = String::from_utf8_lossy(&remotes.stdout);
-    if !r.lines().any(|l| l.trim() == "origin") {
+    if !has_origin(&opts.source)? {
         eprintln!("WARNING: --sensitive: no 'origin' remote found, skipping ref fetch");
         return Ok(());
     }
-    // Fetch all refs to ensure sensitive-history coverage
     eprintln!("NOTICE: Fetching all refs from origin to ensure full sensitive-history coverage");
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(&opts.source)
-        .arg("fetch")
-        .arg("-q")
-        .arg("--prune")
-        .arg("--update-head-ok")
-        .arg("--refmap")
-        .arg("")
-        .arg("origin")
-        .arg("+refs/*:refs/*")
+    let mut fetch = Command::new("git");
+    fetch.arg("-C").arg(&opts.source).args([
+        "fetch",
+        "-q",
+        "--prune",
+        "--update-head-ok",
+        "--refmap",
+        "",
+        "origin",
+        "+refs/*:refs/*",
+    ]);
+    if !io::stdin().is_terminal() {
+        fetch
+            .stdin(Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("SSH_ASKPASS_REQUIRE", "never");
+    }
+    // Git's own errors may include credentials embedded in the remote URL.
+    let status = fetch
+        .stderr(Stdio::null())
         .status()
-        .map_err(|e| {
-            io::Error::other(format!(
-                "failed to run {}: {}",
-                "git fetch".cyan().bold(),
-                e
-            ))
-        })?;
+        .map_err(|e| io::Error::other(format!("failed to run git fetch: {e}")))?;
     if !status.success() {
-        let cmd = "git fetch".cyan().bold();
         return Err(io::Error::other(format!(
-            "{} command failed with non-zero exit status",
-            cmd
+            "git fetch from origin failed with non-zero exit status ({status}). Check connectivity and credentials"
         )));
     }
     Ok(())
 }
 
-#[allow(dead_code)]
-pub fn migrate_origin_to_heads(opts: &Options) -> io::Result<()> {
-    if opts.partial || opts.dry_run {
+/// Apply one batch. Always reap the process, including on a broken input pipe.
+pub(crate) fn update_refs(repo: &Path, payload: &[u8]) -> io::Result<()> {
+    if payload.is_empty() {
         return Ok(());
     }
-    // List refs under refs/remotes/origin/*
-    let refs = match gitutil::get_all_refs(&opts.source) {
-        Ok(refs) => refs,
-        Err(_) => return Ok(()),
-    };
-    let mut to_create: Vec<(String, String)> = Vec::new();
-    let mut to_delete: Vec<(String, String)> = Vec::new();
-    for (refname, hash) in refs
-        .iter()
-        .filter(|(name, _)| name.starts_with("refs/remotes/origin/"))
-    {
-        let hash = hash.clone();
-        if refname == "refs/remotes/origin/HEAD" {
-            to_delete.push((refname.clone(), hash));
-            continue;
-        }
-        let suffix = refname
-            .strip_prefix("refs/remotes/origin/")
-            .unwrap_or(refname);
-        let newref = format!("refs/heads/{}", suffix);
-        // Only create if newref does not exist
-        let exist = refs.contains_key(&newref);
-        if !exist {
-            to_create.push((newref, hash.clone()));
-        }
-        to_delete.push((refname.clone(), hash));
-    }
-    if to_create.is_empty() && to_delete.is_empty() {
-        return Ok(());
-    }
-    // Batch update-ref
     let mut child = Command::new("git")
         .arg("-C")
-        .arg(&opts.source)
-        .arg("update-ref")
-        .arg("--no-deref")
-        .arg("--stdin")
+        .arg(repo)
+        .args(["update-ref", "--no-deref", "--stdin"])
         .stdin(Stdio::piped())
-        .spawn()?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        for (r, h) in to_create.iter() {
-            writeln!(stdin, "create {} {}", r, h).map_err(|e| {
-                io::Error::other(format!("failed to write to git update-ref stdin: {e}"))
-            })?;
-        }
-        for (r, h) in to_delete.iter() {
-            writeln!(stdin, "delete {} {}", r, h).map_err(|e| {
-                io::Error::other(format!("failed to write to git update-ref stdin: {e}"))
-            })?;
-        }
-    }
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| io::Error::other(format!("failed to run git update-ref: {e}")))?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing input pipe"))
+        .and_then(|mut stdin| stdin.write_all(payload));
     let status = child
         .wait()
         .map_err(|e| io::Error::other(format!("failed to wait for git update-ref: {e}")))?;
     if !status.success() {
-        return Err(io::Error::other(
-            "git update-ref command failed with non-zero exit status",
-        ));
+        return Err(io::Error::other(format!(
+            "git update-ref failed ({status}). Inspect ref locks and the current refs"
+        )));
     }
-    Ok(())
+    written.map_err(|e| io::Error::other(format!("failed to write to git update-ref: {e}")))
+}
+
+pub fn migrate_origin_to_heads(opts: &Options) -> io::Result<()> {
+    if opts.partial || opts.dry_run {
+        return Ok(());
+    }
+    let refs = gitutil::get_all_refs(&opts.source)?;
+    let mut payload = Vec::new();
+    for (refname, hash) in &refs {
+        let Some(suffix) = refname.strip_prefix("refs/remotes/origin/") else {
+            continue;
+        };
+        let newref = format!("refs/heads/{suffix}");
+        if suffix != "HEAD" && !refs.contains_key(&newref) {
+            writeln!(payload, "create {newref} {hash}")?;
+        }
+        writeln!(payload, "delete {refname} {hash}")?;
+    }
+    update_refs(&opts.source, &payload)
+        .map_err(|e| io::Error::other(format!("origin ref migration failed: {e}")))
 }
 
 pub fn remove_origin_remote_if_applicable(opts: &Options) -> io::Result<()> {
-    if opts.sensitive || opts.partial || opts.dry_run {
+    if opts.sensitive || opts.partial || opts.dry_run || !has_origin(&opts.target)? {
         return Ok(());
     }
-    // Check that origin exists
-    let remotes = Command::new("git")
-        .arg("-C")
-        .arg(&opts.target)
-        .arg("remote")
-        .output()
-        .map_err(|e| io::Error::other(format!("failed to run git remote: {e}")))?;
-    if !remotes.status.success() {
-        return Ok(());
-    }
-    let r = String::from_utf8_lossy(&remotes.stdout);
-    if !r.lines().any(|l| l.trim() == "origin") {
-        return Ok(());
-    }
-    // Print URL for context if available
-    let url = GitConfig::get_string_config(&opts.target, "remote.origin.url")
-        .ok()
-        .and_then(|value| value)
-        .unwrap_or_default();
-    if url.is_empty() {
-        eprintln!("NOTICE: Removing 'origin' remote; see docs if you want to push back there.");
-    } else {
-        eprintln!("NOTICE: Removing 'origin' remote (was: {})", url);
-    }
+    eprintln!("NOTICE: Removing 'origin' remote. See docs if you want to push back there.");
     let status = Command::new("git")
         .arg("-C")
         .arg(&opts.target)
-        .arg("remote")
-        .arg("rm")
-        .arg("origin")
+        .args(["remote", "rm", "origin"])
+        .stderr(Stdio::null())
         .status()
-        .map_err(|e| io::Error::other(format!("failed to run git remote rm: {e}")))?;
+        .map_err(|e| io::Error::other(format!("failed to run git remote rm origin: {e}")))?;
     if !status.success() {
-        return Err(io::Error::other(
-            "git remote rm command failed with non-zero exit status",
-        ));
+        return Err(io::Error::other(format!(
+            "git remote rm origin failed with non-zero exit status ({status})"
+        )));
     }
     Ok(())
 }
@@ -314,13 +268,13 @@ mod tests {
     }
 
     #[test]
-    fn migrate_origin_to_heads_returns_ok_when_source_is_not_git_repo() {
+    fn migrate_origin_to_heads_fails_if_ref_inventory_is_unavailable() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let opts = Options {
             source: dir.path().to_path_buf(),
             ..Options::default()
         };
-        assert!(migrate_origin_to_heads(&opts).is_ok());
+        assert!(migrate_origin_to_heads(&opts).is_err());
     }
 
     #[test]

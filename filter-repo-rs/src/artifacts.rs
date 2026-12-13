@@ -1,0 +1,48 @@
+//! Optional reports and stream dumps. Plain previews need no output directory.
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn directory(git_dir: &Path, preview: bool) -> PathBuf {
+    let mut dir = git_dir.join("filter-repo");
+    if preview {
+        dir.push("preview");
+    }
+    dir
+}
+
+pub(crate) fn create_file(path: impl AsRef<Path>) -> io::Result<File> {
+    let path = path.as_ref();
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing artifact directory"))?;
+    // Never follow an old preview/debug link back into the real rewrite artifacts.
+    for dir in parent.ancestors() {
+        if dir.is_symlink() {
+            return Err(io::Error::other("refusing a linked artifact directory"));
+        }
+        if dir.ends_with("filter-repo") {
+            break;
+        }
+    }
+    fs::create_dir_all(parent)?;
+    if let Ok(meta) = path.symlink_metadata() {
+        if !meta.is_file() {
+            return Err(io::Error::other("expected a regular artifact file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(io::Error::other("refusing a linked artifact file"));
+            }
+        }
+    }
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.write(true).create(true).truncate(true).open(path)
+}

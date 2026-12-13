@@ -40,6 +40,7 @@ done
 
     run_tool_expect_success(&repo, |o| {
         o.debug_mode = true;
+        o.dump_streams = true;
         o.dry_run = true;
         o.path_renames.push((Vec::new(), b"prefix/".to_vec()));
         #[allow(deprecated)]
@@ -50,8 +51,8 @@ done
 
     let filtered_path = repo
         .join(".git")
-        .join("filter-repo")
-        .join("fast-export.filtered");
+        .join("filter-repo/preview")
+        .join("debug/fast-export.filtered");
     let filtered = std::fs::read_to_string(&filtered_path).expect("read filtered stream");
 
     assert!(filtered.contains("M 100644 :1 \"prefix/sp ace.txt\""));
@@ -95,6 +96,7 @@ done
 
     run_tool_expect_success(&repo, |o| {
         o.debug_mode = true;
+        o.dump_streams = true;
         o.dry_run = true;
         o.path_renames.push((b"src/".to_vec(), b"dst/".to_vec()));
         #[allow(deprecated)]
@@ -105,8 +107,8 @@ done
 
     let filtered_path = repo
         .join(".git")
-        .join("filter-repo")
-        .join("fast-export.filtered");
+        .join("filter-repo/preview")
+        .join("debug/fast-export.filtered");
     let filtered = std::fs::read_to_string(&filtered_path).expect("read filtered stream");
 
     if cfg!(windows) {
@@ -181,6 +183,7 @@ done\n";
 
     run_tool_expect_success(&repo, |o| {
         o.debug_mode = true;
+        o.dump_streams = true;
         o.dry_run = true;
         o.path_renames.push((b"src/".to_vec(), b"dst/".to_vec()));
         #[allow(deprecated)]
@@ -191,8 +194,8 @@ done\n";
 
     let filtered_path = repo
         .join(".git")
-        .join("filter-repo")
-        .join("fast-export.filtered");
+        .join("filter-repo/preview")
+        .join("debug/fast-export.filtered");
     let filtered = std::fs::read_to_string(&filtered_path).expect("read filtered stream");
 
     assert!(
@@ -230,6 +233,7 @@ done
 
     run_tool_expect_success(&repo, |o| {
         o.debug_mode = true;
+        o.dump_streams = true;
         o.dry_run = true;
         o.path_compat_policy = filter_repo_rs::pathutil::PathCompatPolicy::Sanitize;
         #[allow(deprecated)]
@@ -240,8 +244,8 @@ done
 
     let filtered_path = repo
         .join(".git")
-        .join("filter-repo")
-        .join("fast-export.filtered");
+        .join("filter-repo/preview")
+        .join("debug/fast-export.filtered");
     let filtered = std::fs::read_to_string(&filtered_path).expect("read filtered stream");
     if cfg!(windows) {
         assert!(
@@ -281,6 +285,7 @@ done
 
     run_tool_expect_success(&repo, |o| {
         o.debug_mode = true;
+        o.dump_streams = true;
         o.dry_run = true;
         o.path_compat_policy = filter_repo_rs::pathutil::PathCompatPolicy::Skip;
         #[allow(deprecated)]
@@ -291,8 +296,8 @@ done
 
     let filtered_path = repo
         .join(".git")
-        .join("filter-repo")
-        .join("fast-export.filtered");
+        .join("filter-repo/preview")
+        .join("debug/fast-export.filtered");
     let filtered = std::fs::read_to_string(&filtered_path).expect("read filtered stream");
     if cfg!(windows) {
         assert!(
@@ -333,6 +338,7 @@ done
     if cfg!(windows) {
         let err = run_tool(&repo, |o| {
             o.debug_mode = true;
+            o.dump_streams = true;
             o.dry_run = true;
             o.path_compat_policy = filter_repo_rs::pathutil::PathCompatPolicy::Error;
             #[allow(deprecated)]
@@ -350,6 +356,7 @@ done
     } else {
         run_tool_expect_success(&repo, |o| {
             o.debug_mode = true;
+            o.dump_streams = true;
             o.dry_run = true;
             o.path_compat_policy = filter_repo_rs::pathutil::PathCompatPolicy::Error;
             #[allow(deprecated)]
@@ -360,8 +367,8 @@ done
 
         let filtered_path = repo
             .join(".git")
-            .join("filter-repo")
-            .join("fast-export.filtered");
+            .join("filter-repo/preview")
+            .join("debug/fast-export.filtered");
         let filtered = std::fs::read_to_string(&filtered_path).expect("read filtered stream");
         assert!(
             filtered.contains("bad:name?.txt "),
@@ -466,7 +473,10 @@ fn streaming_replace_text_without_match_reports_zero_modified_blobs() {
         }
     });
 
-    let report = repo.join(".git").join("filter-repo").join("report.txt");
+    let report = repo
+        .join(".git")
+        .join("filter-repo/preview")
+        .join("report.txt");
     let mut report_text = String::new();
     std::fs::File::open(&report)
         .expect("open report")

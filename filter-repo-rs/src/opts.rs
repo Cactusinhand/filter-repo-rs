@@ -212,6 +212,8 @@ pub struct Options {
     pub strip_blobs_with_ids: Option<PathBuf>,
     pub write_report: bool,
     pub write_report_json: bool,
+    /// Explicit opt-in: both streams can contain unredacted history.
+    pub dump_streams: bool,
     pub path_compat_policy: PathCompatPolicy,
     pub cleanup: CleanupMode,
     pub reencode: bool,
@@ -223,6 +225,7 @@ pub struct Options {
     pub force: bool,
     pub enforce_sanity: bool,
     pub dry_run: bool,
+    pub preview_json: bool,
     pub detect_secrets: bool,
     pub detect_patterns: Vec<String>,
     pub partial: bool,
@@ -269,6 +272,7 @@ impl Default for Options {
             strip_blobs_with_ids: None,
             write_report: false,
             write_report_json: false,
+            dump_streams: false,
             path_compat_policy: PathCompatPolicy::default(),
             cleanup: CleanupMode::None,
             reencode: true,
@@ -280,6 +284,7 @@ impl Default for Options {
             force: false,
             enforce_sanity: true,
             dry_run: false,
+            preview_json: false,
             detect_secrets: false,
             detect_patterns: Vec::new(),
             partial: false,
@@ -339,6 +344,8 @@ impl Options {
                 quiet: self.quiet,
                 write_report: self.write_report,
                 write_report_json: self.write_report_json,
+                dump_streams: self.dump_streams,
+                preview_json: self.preview_json,
                 debug_mode: self.debug_mode,
                 path_compat_policy: self.path_compat_policy,
             },
@@ -522,7 +529,7 @@ pub fn parse_args() -> Result<Options, FilterRepoError> {
     let mut idx = 0;
     while idx < args.len() {
         if args[idx] == "--config" {
-            if idx + 1 >= args.len() {
+            if idx + 1 >= args.len() || looks_like_option(&args[idx + 1]) {
                 return Err(FilterRepoError::invalid_options(
                     "--config requires a file path",
                 ));
@@ -545,6 +552,7 @@ pub fn parse_args() -> Result<Options, FilterRepoError> {
 
     let mut opts = Options {
         debug_mode: debug_mode_enabled(&args),
+        refs: Vec::new(),
         ..Options::default()
     };
     let mut overrides = AnalyzeOverrides::default();
@@ -686,8 +694,15 @@ pub fn parse_args() -> Result<Options, FilterRepoError> {
             "--ref" | "--refs" => {
                 // --refs implies a partial rewrite
                 // so we do not run remote/cleanup behaviors by default.
-                opts.refs
-                    .push(require_arg_value(&mut it, "--ref requires value")?);
+                let value = it
+                    .next()
+                    .filter(|value| valid_ref_argument(value))
+                    .ok_or_else(|| {
+                        FilterRepoError::invalid_options(
+                            "--ref/--refs requires one non-empty ref per occurrence",
+                        )
+                    })?;
+                opts.refs.push(value);
                 opts.partial = true;
             }
             "--date-order" => {
@@ -750,10 +765,10 @@ pub fn parse_args() -> Result<Options, FilterRepoError> {
             }
             "--path-regex" => {
                 let p = require_arg_value(&mut it, "--path-regex requires value")?;
-                let re = Regex::new(&p).map_err(|err| {
+                let re = Regex::new(&p).map_err(|_| {
                     FilterRepoError::invalid_options(format!(
-                        "invalid --path-regex '{}': {}",
-                        p, err
+                        "invalid --path-regex #{}",
+                        opts.path_regexes.len() + 1
                     ))
                 })?;
                 opts.path_regexes.push(re);
@@ -915,6 +930,11 @@ pub fn parse_args() -> Result<Options, FilterRepoError> {
             "--dry-run" => {
                 opts.dry_run = true;
             }
+            "--dump-streams" => opts.dump_streams = true,
+            "--preview-json" => {
+                opts.preview_json = true;
+                opts.dry_run = true;
+            }
             "--detect-secrets" => {
                 opts.detect_secrets = true;
             }
@@ -968,13 +988,10 @@ pub fn parse_args() -> Result<Options, FilterRepoError> {
                 opts.backup = true;
             }
             "--backup-path" => {
-                if let Some(p) = it.next() {
-                    opts.backup_path = Some(PathBuf::from(p));
-                } else {
-                    return Err(FilterRepoError::invalid_options(
-                        "--backup-path requires a value",
-                    ));
-                }
+                opts.backup_path = Some(PathBuf::from(require_arg_value(
+                    &mut it,
+                    "--backup-path requires a value",
+                )?));
             }
             "--date-shift" => {
                 let v = require_arg_value(&mut it, "--date-shift requires DURATION")?;
@@ -1006,6 +1023,9 @@ pub fn parse_args() -> Result<Options, FilterRepoError> {
         }
     }
 
+    if opts.refs.is_empty() {
+        opts.refs.push("--all".into());
+    }
     let config_target = if let Some(path) = config_override {
         Some((path, true))
     } else {
@@ -1043,6 +1063,11 @@ pub fn parse_args() -> Result<Options, FilterRepoError> {
     if overrides.any_set() {
         opts.mode = Mode::Analyze;
     }
+    if opts.preview_json && (opts.mode != Mode::Filter || opts.detect_secrets) {
+        return Err(FilterRepoError::invalid_options(
+            "--preview-json cannot be combined with analysis or secret detection",
+        ));
+    }
 
     overrides.apply(&mut opts.analyze);
     let caps = gitutil::probe_git_capabilities().map_err(|err| {
@@ -1061,20 +1086,39 @@ pub fn parse_args() -> Result<Options, FilterRepoError> {
     Ok(opts)
 }
 
+pub(crate) fn valid_ref_argument(value: &str) -> bool {
+    value == "--all" || (!value.trim().is_empty() && !value.starts_with('-'))
+}
+
+fn looks_like_option(value: &str) -> bool {
+    value.starts_with("--") || matches!(value, "-f" | "-h" | "-V")
+}
+
 fn require_arg_value(
     it: &mut std::vec::IntoIter<String>,
     message: &'static str,
 ) -> Result<String, FilterRepoError> {
     it.next()
+        .filter(|value| !looks_like_option(value))
         .ok_or_else(|| FilterRepoError::invalid_options(message))
 }
 
 fn apply_config_from_file(opts: &mut Options, path: &Path) -> Result<(), FilterRepoError> {
     let raw = fs::read_to_string(path)?;
     let config: FileConfig = toml::from_str(&raw).map_err(|err| {
+        let location = err
+            .span()
+            .map(|span| {
+                let line = raw.as_bytes()[..span.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                format!(" near line {line}")
+            })
+            .unwrap_or_default();
         FilterRepoError::invalid_options(format!(
-            "{}\n{}",
-            err,
+            "invalid TOML configuration{location}\n{}",
             config_assignment_note("analyze.thresholds.warn_total_bytes")
         ))
     })?;
@@ -1588,10 +1632,11 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                     description: vec!["Target Git working directory (default: .)".to_string()],
                 },
                 HelpOption {
-                    name: "--refs REF".to_string(),
+                    name: "--ref, --refs REF".to_string(),
                     description: vec![
                         "Ref to export. Repeatable. Defaults to --all.".to_string(),
-                        "Implies --partial".to_string(),
+                        "One value per flag. Replaces the default and implies --partial."
+                            .to_string(),
                     ],
                 },
                 HelpOption {
@@ -1605,7 +1650,9 @@ fn get_base_help_sections() -> Vec<HelpSection> {
             options: vec![
                 HelpOption {
                     name: "--path PREFIX".to_string(),
-                    description: vec!["Include-only files under PREFIX. Repeatable.".to_string()],
+                    description: vec![
+                        "Match a byte prefix, including longer filenames. Repeatable.".to_string(),
+                    ],
                 },
                 HelpOption {
                     name: "--path-glob GLOB".to_string(),
@@ -1750,12 +1797,15 @@ fn get_base_help_sections() -> Vec<HelpSection> {
             options: vec![
                 HelpOption {
                     name: "--write-report".to_string(),
-                    description: vec!["Write .git/filter-repo/report.txt summary".to_string()],
+                    description: vec![
+                        "Write report.txt under .git/filter-repo/ (preview/ for dry runs)"
+                            .to_string(),
+                    ],
                 },
                 HelpOption {
                     name: "--write-report-json".to_string(),
                     description: vec![
-                        "Write .git/filter-repo/report.json (machine-readable)".to_string()
+                        "Write report.json beside the text summary. No stream dumps.".to_string(),
                     ],
                 },
                 HelpOption {
@@ -1791,7 +1841,26 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                 },
                 HelpOption {
                     name: "--dry-run".to_string(),
-                    description: vec!["Prepare and validate without writing changes".to_string()],
+                    description: vec![
+                        "Preview local history without importing or updating rewrite metadata"
+                            .to_string(),
+                    ],
+                },
+                HelpOption {
+                    name: "--preview-json".to_string(),
+                    description: vec![
+                        "Dry-run with one JSON result on stdout for path selector matches."
+                            .to_string(),
+                        "Counts file changes before path renaming, not rewritten commits."
+                            .to_string(),
+                    ],
+                },
+                HelpOption {
+                    name: "--dump-streams".to_string(),
+                    description: vec![
+                        "Save original and filtered exports in debug/. Both may contain secrets."
+                            .to_string(),
+                    ],
                 },
                 HelpOption {
                     name: "--detect-secrets".to_string(),
@@ -1975,9 +2044,9 @@ fn get_examples_help_section() -> HelpSection {
                 description: vec!["filter-repo-rs --analyze --analyze-top 20".to_string()],
             },
             HelpOption {
-                name: "Keep src/ at repo root".to_string(),
+                name: "Preview moving src/ to the repository root".to_string(),
                 description: vec![
-                    "filter-repo-rs --path src/ --path-rename src/: --force".to_string()
+                    "filter-repo-rs --preview-json --path src/ --path-rename src/:".to_string(),
                 ],
             },
             HelpOption {

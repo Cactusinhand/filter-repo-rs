@@ -64,6 +64,8 @@ impl RewriteBackend for LegacyRewriteBackend<'_> {
         options.quiet = plan.output_policy.quiet;
         options.write_report = plan.output_policy.write_report;
         options.write_report_json = plan.output_policy.write_report_json;
+        options.dump_streams = plan.output_policy.dump_streams;
+        options.preview_json = plan.output_policy.preview_json;
         options.debug_mode = plan.output_policy.debug_mode;
 
         crate::stream::run(&options)

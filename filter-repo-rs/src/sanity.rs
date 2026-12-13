@@ -135,7 +135,7 @@ use checks::{
 #[cfg(test)]
 use std::path::PathBuf;
 #[cfg(test)]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::error_core::Result as FilterRepoResult;
 use crate::git_config::GitConfig;
@@ -258,6 +258,8 @@ impl SanityCheckContext {
 ///
 /// * If `opts.force` is true, all checks are bypassed
 /// * If `opts.enforce_sanity` is false, all checks are bypassed (not recommended)
+/// * Dry runs validate the Git repository, marker format and sensitive mode
+///   options without prompting or requiring a fresh clone.
 /// * Otherwise, performs comprehensive validation including:
 ///   - Git directory structure validation
 ///   - Reference name conflict detection
@@ -305,9 +307,10 @@ fn do_preflight_checks(opts: &Options) -> Result<(), SanityCheckError> {
     let debug_manager = DebugOutputManager::new(opts.debug_mode);
     debug_manager.log_message("Starting preflight checks");
 
-    let mut checks_performed = 0;
-    checks_performed += run_pre_context_stages(opts, dir, &debug_manager)?;
-    checks_performed += run_context_stages(dir, &debug_manager)?;
+    let mut checks_performed = run_pre_context_stages(opts, dir, &debug_manager)?;
+    if !opts.dry_run {
+        checks_performed += run_rewrite_checks(dir, &debug_manager)?;
+    }
 
     // Log preflight summary
     let total_duration = preflight_start.elapsed();
@@ -323,7 +326,7 @@ fn run_pre_context_stages(
 ) -> Result<usize, SanityCheckError> {
     let mut checks_performed = 0;
     debug_manager.log_message("Checking already ran detection");
-    let result = check_already_ran_detection(dir, opts.force);
+    let result = check_already_ran_detection(dir, opts.dry_run);
     debug_manager.log_sanity_check("already_ran_detection", &result);
     result?;
     checks_performed += 1;
@@ -339,20 +342,20 @@ fn run_pre_context_stages(
     debug_manager.log_sanity_check("quick_repo_checks", &result);
     result?;
     checks_performed += 1;
+    Ok(checks_performed)
+}
 
+fn run_rewrite_checks(
+    dir: &Path,
+    debug_manager: &DebugOutputManager,
+) -> Result<usize, SanityCheckError> {
+    let mut checks_performed = 0;
     debug_manager.log_message("Running quick worktree checks on target (cleanliness/untracked)");
     let result = checks::early_worktree_checks(dir);
     debug_manager.log_sanity_check("early_worktree_checks", &result);
     result?;
     checks_performed += 1;
-    Ok(checks_performed)
-}
 
-fn run_context_stages(
-    dir: &Path,
-    debug_manager: &DebugOutputManager,
-) -> Result<usize, SanityCheckError> {
-    let mut checks_performed = 0;
     debug_manager.log_message("Creating sanity check context");
     let ctx = SanityCheckContext::new(dir)?;
     debug_manager.log_context_creation(&ctx);
@@ -736,15 +739,8 @@ mod tests {
         let temp_repo = create_test_repo()?;
         let checker = AlreadyRanChecker::new(temp_repo.path())?;
 
-        // Create an old timestamp (25 hours ago)
-        let current_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let old_timestamp = current_time - (25 * 3600); // 25 hours ago
-
-        // Write old timestamp to file
-        fs::write(&checker.ran_file, old_timestamp.to_string())?;
+        fs::create_dir_all(checker.ran_file.parent().unwrap())?;
+        fs::write(&checker.ran_file, "1")?;
 
         // Should detect as old run
         let state = checker.check_already_ran()?;
@@ -759,21 +755,17 @@ mod tests {
     }
 
     #[test]
-    fn test_already_ran_detection_with_force() -> io::Result<()> {
+    fn test_dry_run_skips_old_marker_confirmation() -> io::Result<()> {
         let temp_repo = create_test_repo()?;
 
         // Create an old run marker
         let checker = AlreadyRanChecker::new(temp_repo.path())?;
-        let current_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let old_timestamp = current_time - (25 * 3600); // 25 hours ago
-        fs::write(&checker.ran_file, old_timestamp.to_string())?;
+        fs::create_dir_all(checker.ran_file.parent().unwrap())?;
+        fs::write(&checker.ran_file, "1")?;
 
-        // Should succeed with force=true
         let result = check_already_ran_detection(temp_repo.path(), true);
         assert!(result.is_ok());
+        assert_eq!(fs::read(&checker.ran_file)?, b"1");
 
         Ok(())
     }
@@ -782,13 +774,10 @@ mod tests {
     fn test_already_ran_detection_fresh_repo() -> io::Result<()> {
         let temp_repo = create_test_repo()?;
 
-        // Should succeed and mark as ran
         let result = check_already_ran_detection(temp_repo.path(), false);
         assert!(result.is_ok());
 
-        // Should have created the marker file
-        let checker = AlreadyRanChecker::new(temp_repo.path())?;
-        assert!(checker.ran_file.exists());
+        assert!(!temp_repo.path().join(".git/filter-repo").exists());
 
         Ok(())
     }
@@ -897,14 +886,8 @@ mod tests {
             ..Default::default()
         };
 
-        // First run should succeed (will fail on other checks but should pass already ran detection)
-        // let _result = preflight(&opts);
-        let reusult = preflight(&opts);
-        assert!(reusult.is_ok());
-
-        // Verify the already_ran file was created
-        let checker = AlreadyRanChecker::new(temp_repo.path())?;
-        assert!(checker.ran_file.exists());
+        preflight(&opts)?;
+        assert!(!temp_repo.path().join(".git/filter-repo").exists());
 
         Ok(())
     }
@@ -915,12 +898,8 @@ mod tests {
 
         // Create an old run marker that would normally require user confirmation
         let checker = AlreadyRanChecker::new(temp_repo.path())?;
-        let current_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let old_timestamp = current_time - (25 * 3600); // 25 hours ago
-        fs::write(&checker.ran_file, old_timestamp.to_string())?;
+        fs::create_dir_all(checker.ran_file.parent().unwrap())?;
+        fs::write(&checker.ran_file, "1")?;
 
         let opts = Options {
             target: temp_repo.path().to_path_buf(),
@@ -958,7 +937,8 @@ mod tests {
         let error_msg = already_ran_error.to_string();
         assert!(error_msg.contains("Filter-repo-rs has already been run"));
         assert!(error_msg.contains("25 hours ago"));
-        assert!(error_msg.contains("--force"));
+        assert!(error_msg.contains("interactive terminal"));
+        assert!(!error_msg.contains("--force"));
 
         // Test ReferenceConflict error display
         let ref_conflict_error = SanityCheckError::ReferenceConflict {
@@ -2144,7 +2124,8 @@ mod tests {
         let error_msg = error.to_string();
         assert!(error_msg.contains("Filter-repo-rs has already been run"));
         assert!(error_msg.contains("48 hours ago"));
-        assert!(error_msg.contains("--force"));
+        assert!(error_msg.contains("interactive terminal"));
+        assert!(!error_msg.contains("--force"));
     }
 
     #[test]
