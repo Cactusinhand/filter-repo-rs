@@ -31,6 +31,12 @@ impl StreamInput<'_, '_> {
     }
 }
 
+/// All transformed payloads need a new byte count (including binary data).
+pub(crate) fn write_data(output: &mut dyn Write, payload: &[u8]) -> io::Result<()> {
+    writeln!(output, "data {}", payload.len())?;
+    output.write_all(payload)
+}
+
 /// Keep the debug output separate from importer control commands (get-mark).
 /// On a broken pipe, stop processing and let finish report the Git exit status.
 pub(crate) struct StreamOutput<'a, 'dump> {

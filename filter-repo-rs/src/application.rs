@@ -1,19 +1,23 @@
 //! Run the stream once, then publish its results only after the importer succeeds.
 use std::io;
 
+use crate::message::ShortHashMapper;
 use crate::plan::{RewritePlan, RewriteResult};
 use crate::ports::{ArtifactStore, Finalizer, HistorySource, StripIds};
-use crate::stream::{self, Rewriters, StreamOutcome};
+use crate::stream::{self, StreamOutcome};
 
 pub(crate) struct RewritePorts<'a> {
     pub history: &'a dyn HistorySource,
     pub artifacts: &'a dyn ArtifactStore,
     pub finalizer: &'a dyn Finalizer,
     pub strip_ids: &'a dyn StripIds,
-    pub rewriters: Rewriters,
 }
 
-pub(crate) fn execute(plan: &RewritePlan, ports: RewritePorts<'_>) -> io::Result<RewriteResult> {
+pub(crate) fn execute(
+    plan: &RewritePlan,
+    ports: RewritePorts<'_>,
+    previous_map: Option<ShortHashMapper>,
+) -> io::Result<RewriteResult> {
     let mut dumps = plan
         .output_policy
         .dump_streams
@@ -26,7 +30,7 @@ pub(crate) fn execute(plan: &RewritePlan, ports: RewritePorts<'_>) -> io::Result
         import_broken,
     } = stream::process(
         plan,
-        ports.rewriters,
+        previous_map,
         session.split(),
         ports.strip_ids,
         ports.history.blob_sizes(plan).as_mut(),

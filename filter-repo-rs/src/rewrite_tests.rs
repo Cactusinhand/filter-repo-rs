@@ -6,7 +6,6 @@ use std::rc::Rc;
 use crate::application::{execute, RewritePorts};
 use crate::plan::{RefChanges, RewritePlan, RewriteResult};
 use crate::ports::*;
-use crate::stream::Rewriters;
 use crate::Options;
 
 // The reset also ends the preceding commit: replay it without duplicating
@@ -57,7 +56,6 @@ impl Memory {
             artifacts: self,
             finalizer: self,
             strip_ids: self,
-            rewriters: Rewriters::default(),
         }
     }
 }
@@ -194,7 +192,7 @@ fn rewrites_binary_history_and_flushes_tags_before_done() {
     };
     let mut plan = plan();
     plan.output_policy.dump_streams = true;
-    let result = execute(&plan, memory.ports()).unwrap();
+    let result = execute(&plan, memory.ports(), None).unwrap();
     assert_eq!(result.statistics.commits_processed, 1);
     assert_eq!(result.statistics.blobs_processed, 1);
     assert_eq!(memory.original.0.borrow().as_slice(), HISTORY);
@@ -222,7 +220,10 @@ fn preview_counts_before_rename_without_import_or_dumps() {
     let mut plan = plan();
     plan.safety_policy.dry_run = true;
     plan.output_policy.preview_json = true;
-    let preview = execute(&plan, memory.ports()).unwrap().preview.unwrap();
+    let preview = execute(&plan, memory.ports(), None)
+        .unwrap()
+        .preview
+        .unwrap();
     assert_eq!((preview.total, preview.selected), (2, 1));
     assert!(preview.refs.contains("refs/tags/v1"));
     assert!(memory.imported.0.borrow().is_empty());
@@ -238,9 +239,9 @@ M 100644 cccccccccccccccccccccccccccccccccccccccc private\n\ndone\n",
         ..Default::default()
     };
     let mut plan = plan();
-    plan.max_blob_size = Some(100);
+    plan.blob_policy.max_size = Some(100);
     plan.path_policy.paths.clear();
-    let summary = execute(&plan, memory.ports()).unwrap().summary;
+    let summary = execute(&plan, memory.ports(), None).unwrap().summary;
     assert_eq!((summary.stripped_by_size, summary.stripped_by_sha), (1, 1));
     assert!(memory
         .imported
@@ -255,7 +256,7 @@ fn truncated_export_aborts_without_finishing_or_publishing() {
         input: b"blob\nmark :1\ndata 10\nshort",
         ..Default::default()
     };
-    let err = execute(&plan(), memory.ports()).unwrap_err();
+    let err = execute(&plan(), memory.ports(), None).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     assert_eq!(*memory.stages.borrow(), ["open", "abort"]);
 }
@@ -268,7 +269,7 @@ fn broken_tag_write_or_failed_finish_prevents_publication() {
             input: b"reset refs/tags/v1\nfrom :1\n",
             ..Default::default()
         };
-        let err = execute(&plan(), memory.ports()).unwrap_err();
+        let err = execute(&plan(), memory.ports(), None).unwrap_err();
         if fault == Fault::BrokenPipe {
             assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         } else {
@@ -287,8 +288,55 @@ fn publication_failure_does_not_return_a_success_result() {
         ..Default::default()
     };
     assert_eq!(
-        execute(&plan(), memory.ports()).unwrap_err().to_string(),
+        execute(&plan(), memory.ports(), None)
+            .unwrap_err()
+            .to_string(),
         "locked ref"
     );
     assert_eq!(*memory.stages.borrow(), ["open", "finish", "finalize"]);
+}
+
+#[test]
+fn prepared_policies_rewrite_blob_inline_commit_and_tag_in_one_pass() {
+    let memory = Memory {
+        input: b"blob\nmark :1\ndata 3\nX\0\n\
+commit refs/heads/main\nmark :2\n\
+author J <j@example.org> 42 +0100\ncommitter J <j@example.org> 42 +0100\ndata 8\ninitial\n\
+M 100644 :1 src/keep\nM 100644 inline src/inline\ndata 4\nkkX\n\
+M 100644 inline src/large\ndata 6\nXXXXX\n\n\
+reset refs/tags/v1\nfrom :2\n\ntag v1\nfrom :2\ndata 8\ninitial\n\
+reset refs/heads/main\nfrom :2\ndone\n",
+        ..Default::default()
+    };
+    let mut plan = plan();
+    plan.date_policy = crate::identity::DatePolicy::Shift(10);
+    plan.identity_policy.author =
+        Some(crate::identity::AuthorRewriter::from_reader(&b"J==>Jamie\n"[..]).unwrap());
+    plan.message_policy = crate::message::MessagePolicy::from_bytes(
+        b"initial==>issue7\nregex:issue([0-9])==>review-$1\n",
+    )
+    .unwrap();
+    plan.blob_policy = crate::blob::BlobPolicy::from_bytes(
+        Some(4),
+        b"X==>abc\nregex:a(b)c==>Z$1\nglob:kk?==>k$\n",
+    )
+    .unwrap();
+    plan.ref_policy.branch_rename = Some((b"main".to_vec(), b"next".to_vec()));
+    plan.ref_policy.tag_rename = Some((b"v".to_vec(), b"release/".to_vec()));
+    let result = execute(&plan, memory.ports(), None).unwrap();
+    assert_eq!(result.summary.modified, 2);
+    assert_eq!(result.summary.size_samples, [b"src/large".to_vec()]);
+    assert_eq!(
+        memory.imported.0.borrow().as_slice(),
+        b"blob\nmark :1\ndata 4\nZb\0\ncommit refs/heads/next\nmark :2\n\
+author Jamie <j@example.org> 52 +0100\ncommitter J <j@example.org> 52 +0100\ndata 9\nreview-7\n\
+M 100644 :1 app/keep\nM 100644 inline app/inline\ndata 4\nk$b\nD src/large\n\n\
+tag release/1\nfrom :2\ndata 9\nreview-7\nreset refs/heads/next\ndone\n"
+    );
+    let changes = memory.changes.take().unwrap();
+    assert_eq!(changes.ref_renames.len(), 2);
+    assert_eq!(
+        changes.branch_reset_targets,
+        [(b"refs/heads/next".to_vec(), b":2".to_vec())]
+    );
 }

@@ -2,12 +2,14 @@
 //! Production stream processing uses the policy-based functions directly.
 use crate::commit::{self, AuthorRewriter, MailmapRewriter};
 use crate::filechange::{self, HandleFileChangeOutcome};
-use crate::message::{msg_regex, MessageReplacer, ShortHashMapper};
-use crate::stream::{rewrite_commit_identity_line, rewrite_timestamp_line};
+use crate::identity::{rewrite_commit_identity_line, rewrite_timestamp_line};
+use crate::message::{blob_regex, msg_regex, rewrite_message, MessageReplacer, ShortHashMapper};
 use crate::Options;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
+use std::path::Path;
 use std::process::ChildStdout;
 
 pub fn rename_commit_header_ref(
@@ -27,14 +29,14 @@ pub fn should_keep_commit(
     is_degenerate: bool,
     opts: &Options,
 ) -> bool {
-    commit::should_keep(
+    opts.commit_policy().should_keep(
         commit_has_changes,
-        first_parent_mark,
         commit_mark,
-        parent_count,
-        was_merge,
-        is_degenerate,
-        opts.commit_policy(),
+        commit::Parents {
+            count: parent_count,
+            first_mark: first_parent_mark,
+        },
+        was_merge && is_degenerate,
     )
 }
 
@@ -51,14 +53,16 @@ pub fn handle_commit_data(
         reader: fe_out,
         original: orig_file,
     };
-    commit::read_commit_data(
-        header_line,
-        &mut input,
-        commit_buf,
-        replacer,
-        msg_regex,
-        short_mapper,
-    )
+    if header_line.starts_with(b"data ") {
+        let payload = rewrite_message(
+            input.read_data(header_line)?,
+            replacer.as_ref(),
+            msg_regex,
+            short_mapper,
+        );
+        crate::stream_io::write_data(commit_buf, &payload)?;
+    }
+    Ok(())
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -136,4 +140,61 @@ pub fn benchmark_rewrite_commit_identity_line_cow<'a>(
         email_rewriter,
         mailmap_rewriter,
     )
+}
+
+// Keep the original file constructors callable without coupling rule parsing
+// and evaluation to the filesystem.
+impl MessageReplacer {
+    pub fn from_file(path: &Path) -> io::Result<Self> {
+        Self::from_bytes(&fs::read(path)?)
+    }
+}
+
+impl blob_regex::RegexReplacer {
+    pub fn from_file(path: &Path) -> io::Result<Option<Self>> {
+        Self::from_bytes(&fs::read(path)?)
+    }
+}
+
+impl msg_regex::RegexReplacer {
+    pub fn from_file(path: &Path) -> io::Result<Option<Self>> {
+        Self::from_bytes(&fs::read(path)?)
+    }
+}
+
+impl ShortHashMapper {
+    pub fn from_debug_dir(dir: &Path) -> io::Result<Option<Self>> {
+        match File::open(dir.join("commit-map")) {
+            Ok(file) => Self::from_reader(BufReader::new(file)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl AuthorRewriter {
+    pub fn from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        Self::from_reader(BufReader::new(File::open(path)?))
+    }
+}
+
+impl MailmapRewriter {
+    pub fn from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        Self::from_reader(BufReader::new(File::open(path)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prior_map_is_optional_but_other_read_errors_are_propagated() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ShortHashMapper::from_debug_dir(dir.path())
+            .unwrap()
+            .is_none());
+        fs::create_dir(dir.path().join("commit-map")).unwrap();
+        assert!(ShortHashMapper::from_debug_dir(dir.path()).is_err());
+    }
 }

@@ -1,142 +1,24 @@
 //! Transform a fast-export stream using prepared rules and borrowed I/O.
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
 
-use crate::commit::{AuthorRewriter, MailmapRewriter};
-use crate::message::blob_regex::RegexReplacer as BlobRegexReplacer;
-use crate::message::msg_regex::RegexReplacer as MsgRegexReplacer;
-use crate::message::{MessageReplacer, ShortHashMapper};
+use crate::blob::{BlobPolicy, BlobRewrite, Suppression};
+use crate::commit::{self, Commit};
+use crate::message::ShortHashMapper;
 use crate::plan::{
-    DatePolicy, PathCompatStats, PathPolicy, Preview, RefChanges, RewritePlan, RewriteResult,
+    PathCompatStats, PathPolicy, Preview, RefChanges, RewritePlan, RewriteResult,
     RewriteStatistics, StreamSummary,
 };
 use crate::ports::{BlobSizes, RewriteStreams, StreamDumps, StripIds};
-use crate::stream_io::{StreamInput, StreamOutput};
+use crate::stream_io::{write_data, StreamInput, StreamOutput};
 
 const REPORT_SAMPLE_LIMIT: usize = 20;
-
-pub(crate) fn rewrite_timestamp_line<'a>(line: &'a [u8], date: DatePolicy) -> Cow<'a, [u8]> {
-    if matches!(date, DatePolicy::Preserve) {
-        return Cow::Borrowed(line);
-    }
-
-    let line_str = match std::str::from_utf8(line) {
-        Ok(s) => s,
-        Err(_) => return Cow::Borrowed(line),
-    };
-
-    let prefix = if line_str.starts_with("author ") {
-        "author "
-    } else if line_str.starts_with("committer ") {
-        "committer "
-    } else {
-        return Cow::Borrowed(line);
-    };
-
-    let rest = &line_str[prefix.len()..];
-
-    let email_end = match rest.rfind('>') {
-        Some(pos) => pos,
-        None => return Cow::Borrowed(line),
-    };
-
-    let after_email = &rest[email_end + 1..].trim_start();
-
-    let mut parts = after_email.split_whitespace();
-    let timestamp_str = match parts.next() {
-        Some(t) => t,
-        None => return Cow::Borrowed(line),
-    };
-    let timezone = match parts.next() {
-        Some(tz) => tz,
-        None => return Cow::Borrowed(line),
-    };
-
-    let timestamp: i64 = match timestamp_str.parse() {
-        Ok(t) => t,
-        Err(_) => return Cow::Borrowed(line),
-    };
-
-    let new_timestamp = match date {
-        DatePolicy::Set(ts) => ts,
-        DatePolicy::Shift(offset) => timestamp.saturating_add(offset),
-        DatePolicy::Preserve => timestamp,
-    };
-
-    let identity_part = &rest[..email_end + 1];
-    Cow::Owned(
-        format!(
-            "{}{} {} {}\n",
-            prefix, identity_part, new_timestamp, timezone
-        )
-        .into_bytes(),
-    )
-}
-
-pub(crate) fn rewrite_commit_identity_line<'a>(
-    line: &'a [u8],
-    date: DatePolicy,
-    author_rewriter: Option<&AuthorRewriter>,
-    committer_rewriter: Option<&AuthorRewriter>,
-    email_rewriter: Option<&AuthorRewriter>,
-    mailmap_rewriter: Option<&MailmapRewriter>,
-) -> Cow<'a, [u8]> {
-    let is_author_line = line.starts_with(b"author ");
-    let is_committer_line = line.starts_with(b"committer ");
-    if !is_author_line && !is_committer_line {
-        return Cow::Borrowed(line);
-    }
-
-    if author_rewriter.is_none()
-        && committer_rewriter.is_none()
-        && email_rewriter.is_none()
-        && mailmap_rewriter.is_none()
-    {
-        return rewrite_timestamp_line(line, date);
-    }
-
-    let mut rewritten = line.to_vec();
-    if let Some(mailmap) = mailmap_rewriter {
-        rewritten = crate::commit::rewrite_mailmap_line(&rewritten, Some(mailmap));
-    } else {
-        if let Some(email_rw) = email_rewriter {
-            rewritten = crate::commit::rewrite_email_line(&rewritten, Some(email_rw));
-        }
-        if is_author_line {
-            if let Some(author_rw) = author_rewriter {
-                rewritten = crate::commit::rewrite_author_line(&rewritten, Some(author_rw));
-            }
-        }
-        if is_committer_line {
-            if let Some(committer_rw) = committer_rewriter {
-                rewritten = crate::commit::rewrite_author_line(&rewritten, Some(committer_rw));
-            }
-        }
-    }
-
-    Cow::Owned(rewrite_timestamp_line(&rewritten, date).into_owned())
-}
 
 /// Add a path sample to the collection if under limit and not already present.
 fn add_sample(samples: &mut Vec<Vec<u8>>, path: &[u8]) {
     if samples.len() < REPORT_SAMPLE_LIMIT && !samples.iter().any(|p| p == path) {
         samples.push(path.to_vec());
     }
-}
-
-/// Rules loaded once by the caller, including the previous commit map if present.
-#[derive(Default)]
-pub(crate) struct Rewriters {
-    pub replacer: Option<MessageReplacer>,
-    pub msg_regex_replacer: Option<MsgRegexReplacer>,
-    pub short_hash_mapper: Option<ShortHashMapper>,
-    pub content_replacer: Option<MessageReplacer>,
-    pub content_regex_replacer: Option<BlobRegexReplacer>,
-    pub author_rewriter: Option<AuthorRewriter>,
-    pub committer_rewriter: Option<AuthorRewriter>,
-    pub email_rewriter: Option<AuthorRewriter>,
-    pub mailmap_rewriter: Option<MailmapRewriter>,
 }
 
 pub(crate) struct StreamOutcome {
@@ -158,12 +40,7 @@ enum ParseState {
         mark: Option<u32>,
         header_lines: Vec<Vec<u8>>,
     },
-    InCommit {
-        mark: Option<u32>,
-        header_buf: Vec<u8>,
-        has_file_changes: bool,
-        commit_ref: Vec<u8>,
-    },
+    InCommit(Commit),
     SkippingTagBlock,
     InReset {
         ref_name: Vec<u8>,
@@ -192,38 +69,15 @@ impl ParseState {
             return None;
         }
 
-        let mut num: u32 = 0;
-        let mut seen = false;
-        for &b in line[b"mark :".len()..].iter() {
-            if b.is_ascii_digit() {
-                seen = true;
-                num = num.saturating_mul(10).saturating_add((b - b'0') as u32);
-            } else {
-                break;
-            }
-        }
-        if seen {
-            mark = Some(num);
+        if let Some(number) = commit::parse_mark_number(line) {
+            mark = Some(number);
         }
         header_lines.push(line.to_vec());
         Some(Self::InBlob { mark, header_lines })
     }
 
-    fn enter_commit(line: &[u8]) -> Self {
-        let mut commit_ref = line[b"commit ".len()..].to_vec();
-        if commit_ref.last() == Some(&b'\n') {
-            commit_ref.pop();
-        }
-        Self::InCommit {
-            mark: None,
-            header_buf: line.to_vec(),
-            has_file_changes: false,
-            commit_ref,
-        }
-    }
-
     fn should_end_commit_before(&self, line: &[u8]) -> bool {
-        matches!(self, Self::InCommit { .. })
+        matches!(self, Self::InCommit(_))
             && (line.starts_with(b"commit ")
                 || line.starts_with(b"tag ")
                 || line.starts_with(b"reset ")
@@ -326,130 +180,150 @@ impl Preview {
     }
 }
 
-fn process_blob_content(
-    payload: Vec<u8>,
-    content_replacer: &Option<MessageReplacer>,
-    content_regex_replacer: &Option<BlobRegexReplacer>,
-) -> (Vec<u8>, bool) {
-    if content_replacer.is_none() && content_regex_replacer.is_none() {
-        return (payload, false);
-    }
-
-    let mut data = payload;
-    let mut changed = false;
-    if let Some(r) = content_replacer {
-        let (tmp, did_change) = r.apply_with_change(data);
-        changed = did_change;
-        data = tmp;
-    }
-    if let Some(rr) = content_regex_replacer {
-        let (tmp, did_change) = rr.apply_regex_with_change(data);
-        changed = changed || did_change;
-        data = tmp;
-    }
-    (data, changed)
+/// Track suppressed objects separately by ID and mark. fast-export can
+/// reference one object both ways; a repeated path change is not a new blob.
+#[derive(Default)]
+struct Suppressed {
+    marks: HashSet<u32>,
+    ids: HashSet<Vec<u8>>,
 }
 
-/// Tracks which marks/shas were filtered and why (size vs sha-strip).
-struct FilterTracker {
-    oversize_marks: HashSet<u32>,
-    oversize_shas: HashSet<Vec<u8>>,
-    suppressed_marks_by_size: HashSet<u32>,
-    suppressed_marks_by_sha: HashSet<u32>,
-    suppressed_shas_by_size: HashSet<Vec<u8>>,
-    suppressed_shas_by_sha: HashSet<Vec<u8>>,
+impl Suppressed {
+    fn record(&mut self, mark: Option<u32>, id: Option<Vec<u8>>) {
+        if let Some(mark) = mark {
+            self.marks.insert(mark);
+        }
+        if let Some(id) = id {
+            self.ids.insert(id);
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.ids.len().max(self.marks.len())
+    }
+}
+
+#[derive(Default)]
+struct BlobTracker {
+    by_size: Suppressed,
+    by_id: Suppressed,
     modified_marks: HashSet<u32>,
-    emitted_marks: HashSet<u32>,
+    modified_inline: HashSet<Vec<u8>>,
+    summary: StreamSummary,
 }
 
-impl FilterTracker {
-    fn new() -> Self {
-        Self {
-            oversize_marks: HashSet::new(),
-            oversize_shas: HashSet::new(),
-            suppressed_marks_by_size: HashSet::new(),
-            suppressed_marks_by_sha: HashSet::new(),
-            suppressed_shas_by_size: HashSet::new(),
-            suppressed_shas_by_sha: HashSet::new(),
-            modified_marks: HashSet::new(),
-            emitted_marks: HashSet::new(),
+impl BlobTracker {
+    fn finish(mut self) -> StreamSummary {
+        self.summary.stripped_by_size = self.by_size.count();
+        self.summary.stripped_by_sha = self.by_id.count();
+        self.summary.modified = self.modified_marks.len() + self.modified_inline.len();
+        self.summary
+    }
+
+    fn record_blob(&mut self, rewrite: &BlobRewrite, mark: Option<u32>, id: Option<Vec<u8>>) {
+        match rewrite {
+            BlobRewrite::Drop(Suppression::Size) => self.by_size.record(mark, id),
+            BlobRewrite::Drop(Suppression::Id) => self.by_id.record(mark, id),
+            BlobRewrite::Keep { modified: true, .. } => {
+                if let Some(mark) = mark {
+                    self.modified_marks.insert(mark);
+                }
+            }
+            BlobRewrite::Keep {
+                modified: false, ..
+            } => {}
         }
     }
-}
 
-/// Accumulates sample paths for the final report.
-struct ReportSamples {
-    size: Vec<Vec<u8>>,
-    sha: Vec<Vec<u8>>,
-    modified: Vec<Vec<u8>>,
-    inline_modified_paths: HashSet<Vec<u8>>,
-}
-
-impl ReportSamples {
-    fn new() -> Self {
-        Self {
-            size: Vec::new(),
-            sha: Vec::new(),
-            modified: Vec::new(),
-            inline_modified_paths: HashSet::new(),
+    /// For a raw ID the report tracks both hits, with the size sample taking
+    /// priority. Marked exclusions historically also appear in size samples.
+    fn suppress_reference(
+        &mut self,
+        id: &[u8],
+        path: &[u8],
+        lookups: &mut BlobLookups<'_>,
+    ) -> io::Result<bool> {
+        if id.starts_with(b":") {
+            let Some(mark) = commit::parse_mark_value(id, 1) else {
+                return Ok(false);
+            };
+            if self.modified_marks.contains(&mark) {
+                add_sample(&mut self.summary.modified_samples, path);
+            }
+            let by_size = self.by_size.marks.contains(&mark);
+            let by_id = self.by_id.marks.contains(&mark);
+            if by_size || by_id {
+                add_sample(&mut self.summary.size_samples, path);
+            }
+            if by_id && !by_size {
+                add_sample(&mut self.summary.sha_samples, path);
+            }
+            return Ok(by_size || by_id);
         }
+        if id.len() != 40 || !id.iter().all(u8::is_ascii_hexdigit) {
+            return Ok(false);
+        }
+        let by_id = lookups.strip_ids.contains_hex(id)?;
+        let by_size = lookups.sizes.is_oversize(id);
+        if by_id {
+            self.by_id.ids.insert(id.to_vec());
+        }
+        if by_size {
+            self.by_size.ids.insert(id.to_vec());
+            add_sample(&mut self.summary.size_samples, path);
+        } else if by_id {
+            add_sample(&mut self.summary.sha_samples, path);
+        }
+        Ok(by_id || by_size)
     }
 }
 
-struct PendingInlineDataCtx<'a> {
-    max_blob_size: Option<usize>,
-    paths: &'a PathPolicy,
-    commit_buf: &'a mut Vec<u8>,
-    commit_has_changes: &'a mut bool,
-    pending_inline: &'a mut Option<(usize, Vec<u8>)>,
-    samples: &'a mut ReportSamples,
-    path_compat_stats: &'a mut PathCompatStats,
-    content_replacer: &'a Option<MessageReplacer>,
-    content_regex_replacer: &'a Option<BlobRegexReplacer>,
+struct BlobLookups<'a> {
+    strip_ids: &'a dyn StripIds,
+    sizes: &'a mut dyn BlobSizes,
 }
 
-fn process_pending_inline_data_line(
-    line: &[u8],
-    input: &mut StreamInput<'_, '_>,
-    ctx: &mut PendingInlineDataCtx<'_>,
-) -> io::Result<bool> {
-    if !line.starts_with(b"data ") {
-        return Ok(false);
+impl BlobLookups<'_> {
+    fn rewrite(
+        &self,
+        policy: &BlobPolicy,
+        data: Vec<u8>,
+        oid: Option<&[u8]>,
+    ) -> io::Result<BlobRewrite> {
+        // Oversize blobs used to short-circuit even a disk-backed exclusion list.
+        let excluded = !policy.exceeds_limit(data.len())
+            && oid
+                .map(|id| self.strip_ids.contains_hex(id))
+                .transpose()?
+                .unwrap_or(false);
+        Ok(policy.rewrite(data, excluded))
     }
-    let Some((pos, path_bytes)) = ctx.pending_inline.take() else {
-        return Ok(false);
-    };
+}
 
-    let payload = input.read_data(line)?;
-    if ctx.max_blob_size.is_some_and(|max| payload.len() > max) {
-        ctx.commit_buf.truncate(pos);
-        let decoded = crate::pathutil::decode_fast_export_path_bytes(&path_bytes);
-        let (enc, path_event) =
-            crate::pathutil::encode_path_for_fi_with_policy(&decoded, ctx.paths.path_compat_policy)
-                .map_err(io::Error::other)?;
-        if let Some(event) = path_event {
-            record_path_compat_event(ctx.path_compat_stats, event);
-        }
-        if let Some(enc) = enc {
-            ctx.commit_buf.extend_from_slice(b"D ");
-            ctx.commit_buf.extend_from_slice(&enc);
-            ctx.commit_buf.push(b'\n');
-            *ctx.commit_has_changes = true;
-        }
-        add_sample(&mut ctx.samples.size, &path_bytes);
-        return Ok(true);
+fn replace_with_deletion(
+    commit: &mut Commit,
+    path: &[u8],
+    paths: &PathPolicy,
+    stats: &mut PathCompatStats,
+) -> io::Result<()> {
+    let decoded = crate::pathutil::decode_fast_export_path_bytes(path);
+    let (encoded, event) =
+        crate::pathutil::encode_path_for_fi_with_policy(&decoded, paths.path_compat_policy)
+            .map_err(io::Error::other)?;
+    if let Some(event) = event {
+        record_path_compat_event(stats, event);
     }
+    if let Some(encoded) = encoded {
+        commit.push_change(b"D ");
+        commit.header.extend_from_slice(&encoded);
+        commit.header.push(b'\n');
+    }
+    Ok(())
+}
 
-    let (payload, changed) =
-        process_blob_content(payload, ctx.content_replacer, ctx.content_regex_replacer);
-    writeln!(ctx.commit_buf, "data {}", payload.len())?;
-    ctx.commit_buf.extend_from_slice(&payload);
-    if changed {
-        add_sample(&mut ctx.samples.modified, &path_bytes);
-        ctx.samples.inline_modified_paths.insert(path_bytes);
-    }
-    *ctx.commit_has_changes = true;
-    Ok(true)
+struct PendingInline {
+    offset: usize,
+    path: Vec<u8>,
 }
 
 fn parse_commit_m_line_id_and_path(line: &[u8]) -> (&[u8], &[u8]) {
@@ -469,204 +343,107 @@ fn parse_commit_m_line_id_and_path(line: &[u8]) -> (&[u8], &[u8]) {
     (&line[id_start..id_end], &line[path_start..])
 }
 
-struct CommitMPrecheckCtx<'a> {
-    max_blob_size: Option<usize>,
-    paths: &'a PathPolicy,
-    commit_buf: &'a mut Vec<u8>,
-    commit_has_changes: &'a mut bool,
-    pending_inline: &'a mut Option<(usize, Vec<u8>)>,
-    tracker: &'a mut FilterTracker,
-    samples: &'a mut ReportSamples,
-    path_compat_stats: &'a mut PathCompatStats,
-    strip_sha_lookup: &'a dyn StripIds,
-    blob_size_tracker: &'a mut dyn BlobSizes,
+/// Process a single change or header; commit boundaries are handled by the
+/// outer parser. Preview counts always reflect the original file change.
+struct CommitContext<'a> {
+    plan: &'a RewritePlan,
+    blobs: BlobTracker,
+    lookups: BlobLookups<'a>,
+    preview: Option<Preview>,
+    inline: Option<PendingInline>,
 }
 
-fn process_commit_m_line_precheck(
-    line: &[u8],
-    ctx: &mut CommitMPrecheckCtx<'_>,
-) -> io::Result<bool> {
-    let tracker = &mut *ctx.tracker;
-    let samples = &mut *ctx.samples;
+impl CommitContext<'_> {
+    fn push(
+        &mut self,
+        commit: &mut Commit,
+        line: &[u8],
+        input: &mut StreamInput<'_, '_>,
+        mapper: Option<&ShortHashMapper>,
+    ) -> io::Result<()> {
+        let paths = &self.plan.path_policy;
+        if let Some(preview) = &mut self.preview {
+            preview.observe_change(line, paths);
+        }
 
-    let (id, path_bytes) = parse_commit_m_line_id_and_path(line);
-    if id == b"inline" {
-        let mut p = path_bytes.to_vec();
-        if let Some(last) = p.last() {
-            if *last == b'\n' {
-                p.pop();
+        if line.starts_with(b"data ") {
+            let payload = input.read_data(line)?;
+            if let Some(pending) = self.inline.take() {
+                return self.inline_data(commit, pending, payload);
+            }
+            let message = self.plan.message_policy.rewrite(payload, mapper);
+            return write_data(&mut commit.header, &message);
+        }
+        if line.starts_with(b"M ") {
+            let (id, path) = parse_commit_m_line_id_and_path(line);
+            if id == b"inline" {
+                self.inline = Some(PendingInline {
+                    offset: commit.header.len(),
+                    path: path.strip_suffix(b"\n").unwrap_or(path).to_vec(),
+                });
+            } else if self.blobs.suppress_reference(id, path, &mut self.lookups)? {
+                return replace_with_deletion(
+                    commit,
+                    path,
+                    paths,
+                    &mut self.blobs.summary.path_compat,
+                );
             }
         }
-        *ctx.pending_inline = Some((ctx.commit_buf.len(), p));
-    }
 
-    let mut drop_path = false;
-    let mut reason_size = false;
-    let mut reason_sha = false;
-    if id.first().copied() == Some(b':') {
-        let mut num: u32 = 0;
-        let mut seen = false;
-        let mut j = 1;
-        while j < id.len() {
-            let b = id[j];
-            if b.is_ascii_digit() {
-                seen = true;
-                num = num.saturating_mul(10).saturating_add((b - b'0') as u32);
-            } else {
-                break;
+        let line = self
+            .plan
+            .identity_policy
+            .rewrite(line, self.plan.date_policy);
+        let line = line.as_ref();
+        if matches!(line, [b'M' | b'D' | b'C' | b'R', b' ', ..] | b"deleteall\n") {
+            let outcome = crate::filechange::handle_file_change_with_policy(line, paths)
+                .map_err(io::Error::other)?;
+            for event in outcome.path_compat_events {
+                record_path_compat_event(&mut self.blobs.summary.path_compat, event);
             }
-            j += 1;
-        }
-        if seen && tracker.oversize_marks.contains(&num) {
-            drop_path = true;
-            add_sample(&mut samples.size, path_bytes);
-            reason_size = tracker.suppressed_marks_by_size.contains(&num);
-            reason_sha = tracker.suppressed_marks_by_sha.contains(&num);
-        }
-        if seen && tracker.modified_marks.contains(&num) {
-            add_sample(&mut samples.modified, path_bytes);
-        }
-    } else if id.len() == 40 && id.iter().all(|b| b.is_ascii_hexdigit()) {
-        let sha = id.to_vec();
-        if ctx.strip_sha_lookup.contains_hex(&sha)? {
-            drop_path = true;
-            reason_sha = true;
-            tracker.suppressed_shas_by_sha.insert(sha.clone());
-        }
-        if ctx.blob_size_tracker.is_oversize(&sha) {
-            tracker.oversize_shas.insert(sha.clone());
-            tracker.suppressed_shas_by_size.insert(sha);
-            drop_path = true;
-            reason_size = true;
-            let path_buf = path_bytes.to_vec();
-            if samples.size.len() < REPORT_SAMPLE_LIMIT
-                && !samples.size.iter().any(|p| p == &path_buf)
-            {
-                samples.size.push(path_buf);
+            if let Some(change) = outcome.line {
+                commit.push_change(&change);
             }
-        }
-    }
-
-    if !drop_path {
-        return Ok(false);
-    }
-
-    let decoded = crate::pathutil::decode_fast_export_path_bytes(path_bytes);
-    let (enc, path_event) =
-        crate::pathutil::encode_path_for_fi_with_policy(&decoded, ctx.paths.path_compat_policy)
-            .map_err(io::Error::other)?;
-    if let Some(event) = path_event {
-        record_path_compat_event(ctx.path_compat_stats, event);
-    }
-    if let Some(enc) = enc {
-        ctx.commit_buf.extend_from_slice(b"D ");
-        ctx.commit_buf.extend_from_slice(&enc);
-        ctx.commit_buf.push(b'\n');
-        *ctx.commit_has_changes = true;
-    }
-    let (mut r_size, mut r_sha) = (reason_size, reason_sha);
-    if !r_size && !r_sha {
-        if ctx.max_blob_size.is_some() {
-            r_size = true;
         } else {
-            r_sha = true;
+            commit.push_header(line);
         }
-    }
-    if r_size {
-        add_sample(&mut samples.size, path_bytes);
-    } else if r_sha {
-        add_sample(&mut samples.sha, path_bytes);
-    }
-    Ok(true)
-}
-
-struct BlobPayloadCtx<'a> {
-    max_blob_size: Option<usize>,
-    output: &'a mut dyn Write,
-    content_replacer: &'a Option<MessageReplacer>,
-    content_regex_replacer: &'a Option<BlobRegexReplacer>,
-    in_blob: &'a mut bool,
-    blob_buf: &'a mut Vec<Vec<u8>>,
-    last_blob_mark: &'a mut Option<u32>,
-    last_blob_orig_sha: &'a mut Option<Vec<u8>>,
-    tracker: &'a mut FilterTracker,
-    strip_sha_lookup: &'a dyn StripIds,
-}
-
-fn process_blob_data_payload(payload: Vec<u8>, ctx: &mut BlobPayloadCtx<'_>) -> io::Result<()> {
-    let tracker = &mut *ctx.tracker;
-
-    let n = payload.len();
-    let mut skip_blob = false;
-    let mut reason_size = false;
-    let mut reason_sha = false;
-    if let Some(max) = ctx.max_blob_size {
-        if n > max {
-            if let Some(m) = *ctx.last_blob_mark {
-                tracker.oversize_marks.insert(m);
-                tracker.suppressed_marks_by_size.insert(m);
-            }
-            if let Some(ref s) = *ctx.last_blob_orig_sha {
-                tracker.oversize_shas.insert(s.clone());
-                tracker.suppressed_shas_by_size.insert(s.clone());
-            }
-            skip_blob = true;
-            reason_size = true;
-        }
-    }
-    if !skip_blob {
-        if let Some(ref s) = *ctx.last_blob_orig_sha {
-            if ctx.strip_sha_lookup.contains_hex(s)? {
-                skip_blob = true;
-                reason_sha = true;
-            }
-        }
-    }
-    if skip_blob {
-        if let Some(m) = ctx.last_blob_mark.take() {
-            tracker.oversize_marks.insert(m);
-            if reason_size {
-                tracker.suppressed_marks_by_size.insert(m);
-            } else if reason_sha {
-                tracker.suppressed_marks_by_sha.insert(m);
-            }
-        }
-        if let Some(sha) = ctx.last_blob_orig_sha.take() {
-            tracker.oversize_shas.insert(sha.clone());
-            if reason_size {
-                tracker.suppressed_shas_by_size.insert(sha);
-            } else if reason_sha {
-                tracker.suppressed_shas_by_sha.insert(sha);
-            }
-        }
-        *ctx.in_blob = false;
-        ctx.blob_buf.clear();
-        *ctx.last_blob_mark = None;
-        return Ok(());
+        Ok(())
     }
 
-    for h in ctx.blob_buf.drain(..) {
-        ctx.output.write_all(&h)?;
-    }
-    let (payload, changed) =
-        process_blob_content(payload, ctx.content_replacer, ctx.content_regex_replacer);
-    let header = format!("data {}\n", payload.len());
-    ctx.output.write_all(header.as_bytes())?;
-    ctx.output.write_all(&payload)?;
-    if let Some(m) = *ctx.last_blob_mark {
-        if changed {
-            tracker.modified_marks.insert(m);
+    fn inline_data(
+        &mut self,
+        commit: &mut Commit,
+        pending: PendingInline,
+        data: Vec<u8>,
+    ) -> io::Result<()> {
+        let summary = &mut self.blobs.summary;
+        match self.plan.blob_policy.rewrite(data, false) {
+            BlobRewrite::Drop(_) => {
+                commit.header.truncate(pending.offset);
+                replace_with_deletion(
+                    commit,
+                    &pending.path,
+                    &self.plan.path_policy,
+                    &mut summary.path_compat,
+                )?;
+                add_sample(&mut summary.size_samples, &pending.path);
+            }
+            BlobRewrite::Keep { data, modified } => {
+                write_data(&mut commit.header, &data)?;
+                commit.has_changes = true;
+                if modified {
+                    add_sample(&mut summary.modified_samples, &pending.path);
+                    self.blobs.modified_inline.insert(pending.path);
+                }
+            }
         }
-        tracker.emitted_marks.insert(m);
+        Ok(())
     }
-    *ctx.in_blob = false;
-    *ctx.last_blob_mark = None;
-
-    Ok(())
 }
 
 fn record_emitted_commit_mark(
-    tracker: &mut FilterTracker,
+    emitted_marks: &mut HashSet<u32>,
     mapper: &mut Option<ShortHashMapper>,
     output: &mut StreamOutput<'_, '_>,
     commit_pairs: &[(Vec<u8>, Option<u32>)],
@@ -675,7 +452,7 @@ fn record_emitted_commit_mark(
     let Some(mark) = commit_mark else {
         return Ok(());
     };
-    tracker.emitted_marks.insert(mark);
+    emitted_marks.insert(mark);
     if output.broken {
         return Ok(());
     }
@@ -693,7 +470,7 @@ fn record_emitted_commit_mark(
 
 pub(crate) fn process(
     plan: &RewritePlan,
-    rewriters: Rewriters,
+    mut short_hash_mapper: Option<ShortHashMapper>,
     streams: RewriteStreams<'_>,
     strip_sha_lookup: &dyn StripIds,
     blob_size_tracker: &mut dyn BlobSizes,
@@ -715,52 +492,31 @@ pub(crate) fn process(
         filtered,
         broken: false,
     };
-    let path_policy = &plan.path_policy;
-    let mut preview = plan.output_policy.preview_json.then(Preview::default);
-    let Rewriters {
-        replacer,
-        msg_regex_replacer,
-        mut short_hash_mapper,
-        content_replacer,
-        content_regex_replacer,
-        author_rewriter,
-        committer_rewriter,
-        email_rewriter,
-        mailmap_rewriter,
-    } = rewriters;
-
-    let mut state = ParseState::Idle;
-    let mut first_parent_mark: Option<u32> = None;
-    let mut commit_original_oid: Option<Vec<u8>> = None;
-    let mut parent_count: usize = 0;
-    let mut commit_pairs: Vec<(Vec<u8>, Option<u32>)> = Vec::new();
-    let mut parent_lines: Vec<crate::commit::ParentLine> = Vec::new();
-    let mut alias_map: HashMap<u32, u32> = HashMap::new();
-    let mut ref_renames: BTreeSet<(Vec<u8>, Vec<u8>)> = BTreeSet::new();
-    // Track which refs we have updated (to avoid multiple updates of same ref via tag blocks)
-    let mut updated_refs: BTreeSet<Vec<u8>> = BTreeSet::new();
-    // Prefer annotated tags: track which tag refs were created by `tag <name>` blocks
-    let mut annotated_tag_refs: BTreeSet<Vec<u8>> = BTreeSet::new();
-    // Track updated branch refs (refs/heads/*) to help finalize HEAD
-    let mut updated_branch_refs: BTreeSet<Vec<u8>> = BTreeSet::new();
-    // Track branch reset targets to feed finalize phase (ref -> mark/oid spec)
-    let mut branch_reset_targets: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    // Buffer lightweight tag resets (ref, from-line)
-    let mut buffered_tag_resets: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut last_blob_orig_sha: Option<Vec<u8>> = None;
-    let mut tracker = FilterTracker::new();
-    let mut samples = ReportSamples::new();
-    // Statistics counters
-    let mut total_commits: usize = 0;
-    let mut total_blobs: usize = 0;
-    let mut path_compat_stats = PathCompatStats {
-        policy: path_policy.path_compat_policy.as_str().to_string(),
-        ..PathCompatStats::default()
+    let mut context = CommitContext {
+        plan,
+        blobs: BlobTracker::default(),
+        lookups: BlobLookups {
+            strip_ids: strip_sha_lookup,
+            sizes: blob_size_tracker,
+        },
+        preview: plan.output_policy.preview_json.then(Preview::default),
+        inline: None,
     };
+    context.blobs.summary.path_compat.policy =
+        plan.path_policy.path_compat_policy.as_str().to_string();
+    let mut state = ParseState::Idle;
+    let mut commit_pairs = Vec::new();
+    let mut alias_map = HashMap::new();
+    let mut emitted_marks = HashSet::new();
+    let mut ref_renames = BTreeSet::new();
+    let mut annotated_tag_refs = BTreeSet::new();
+    let mut updated_branch_refs = BTreeSet::new();
+    let mut branch_reset_targets = Vec::new();
+    let mut buffered_tag_resets = Vec::new();
+    let mut last_blob_orig_sha: Option<Vec<u8>> = None;
+    let mut statistics = RewriteStatistics::default();
     let mut line = Vec::with_capacity(8192);
     let mut replay_line: Option<Vec<u8>> = None;
-    // Track if the previous M-line used inline content; store commit_buf position and path bytes
-    let mut pending_inline: Option<(usize, Vec<u8>)> = None;
 
     while !output.broken {
         let current_line = if let Some(replayed) = replay_line.take() {
@@ -779,7 +535,8 @@ pub(crate) fn process(
             }
             continue;
         }
-        if crate::tag::precheck_duplicate_tag(&current_line, &plan.ref_policy, &updated_refs) {
+        if crate::tag::precheck_duplicate_tag(&current_line, &plan.ref_policy, &annotated_tag_refs)
+        {
             state = ParseState::SkippingTagBlock;
             continue;
         }
@@ -819,11 +576,11 @@ pub(crate) fn process(
         let should_end_commit = state.should_end_commit_before(&current_line);
         state = match state {
             ParseState::Idle | ParseState::InReset { .. } => {
-                if let Some(preview) = &mut preview {
+                if let Some(preview) = &mut context.preview {
                     preview.observe_ref(&current_line);
                 }
                 if current_line == b"blob\n" {
-                    total_blobs += 1;
+                    statistics.blobs_processed += 1;
                     ParseState::enter_blob(&current_line)
                 } else if current_line.starts_with(b"tag ") {
                     let short_mapper = short_hash_mapper.as_ref();
@@ -832,35 +589,27 @@ pub(crate) fn process(
                         &mut input,
                         crate::tag::TagProcessContext {
                             output: &mut output,
-                            replacer: &replacer,
-                            msg_regex: msg_regex_replacer.as_ref(),
+                            messages: &plan.message_policy,
                             short_mapper,
                             policy: &plan.ref_policy,
-                            updated_refs: &mut updated_refs,
                             annotated_tag_refs: &mut annotated_tag_refs,
                             ref_renames: &mut ref_renames,
-                            emitted_marks: &mut tracker.emitted_marks,
+                            emitted_marks: &mut emitted_marks,
                         },
                     )?;
                     ParseState::Idle
                 } else if current_line.starts_with(b"commit ") {
-                    first_parent_mark = None;
-                    commit_original_oid = None;
-                    parent_count = 0;
-                    parent_lines.clear();
-                    total_commits += 1;
+                    statistics.commits_processed += 1;
                     let hdr = crate::commit::rename_header(
                         &current_line,
                         &plan.ref_policy,
                         &mut ref_renames,
                     );
-                    let next_state = ParseState::enter_commit(&hdr);
-                    if let ParseState::InCommit { commit_ref, .. } = &next_state {
-                        if commit_ref.starts_with(b"refs/heads/") {
-                            updated_branch_refs.insert(commit_ref.clone());
-                        }
+                    let commit = Commit::new(hdr);
+                    if commit.name.starts_with(b"refs/heads/") {
+                        updated_branch_refs.insert(commit.name.clone());
                     }
-                    next_state
+                    ParseState::InCommit(commit)
                 } else if current_line.starts_with(b"data ") {
                     let payload = input.read_data(&current_line)?;
                     output.write_all(&current_line)?;
@@ -874,50 +623,30 @@ pub(crate) fn process(
                     )?;
                     output.write_all(&current_line)?;
                     ParseState::Idle
-                } else if let Some(tag_ref) = crate::tag::process_reset_header(
-                    &current_line,
-                    &plan.ref_policy,
-                    &mut ref_renames,
-                ) {
-                    ParseState::InReset {
-                        ref_name: tag_ref,
-                        kind: ResetStateKind::Tag,
+                } else if let Some(name) = current_line.strip_prefix(b"reset ") {
+                    let name = name.strip_suffix(b"\n").unwrap_or(name);
+                    let renamed = plan.ref_policy.rename_ref(name);
+                    if let Some(new) = &renamed {
+                        ref_renames.insert((name.to_vec(), new.clone()));
                     }
-                } else if current_line.starts_with(b"reset ") {
-                    let mut name = &current_line[b"reset ".len()..];
-                    if let Some(&last) = name.last() {
-                        if last == b'\n' {
-                            name = &name[..name.len() - 1];
-                        }
-                    }
-                    if name.starts_with(b"refs/heads/") {
-                        let mut out = current_line.clone();
-                        let mut final_ref = name.to_vec();
-                        if let Some((ref old, ref new_)) = plan.ref_policy.branch_rename {
-                            let bname = &name[b"refs/heads/".len()..];
-                            if bname.starts_with(&old[..]) {
-                                let mut rebuilt = Vec::with_capacity(
-                                    7 + b"refs/heads/".len()
-                                        + new_.len()
-                                        + (bname.len() - old.len())
-                                        + 1,
-                                );
-                                rebuilt.extend_from_slice(b"reset ");
-                                rebuilt.extend_from_slice(b"refs/heads/");
-                                rebuilt.extend_from_slice(new_);
-                                rebuilt.extend_from_slice(&bname[old.len()..]);
-                                rebuilt.push(b'\n');
-                                let new_full =
-                                    [b"refs/heads/".as_ref(), new_, &bname[old.len()..]].concat();
-                                ref_renames.insert((name.to_vec(), new_full.clone()));
-                                final_ref = new_full;
-                                out = rebuilt;
-                            }
-                        }
-                        updated_branch_refs.insert(final_ref.clone());
-                        output.write_all(&out)?;
+                    if name.starts_with(b"refs/tags/") {
                         ParseState::InReset {
-                            ref_name: final_ref,
+                            ref_name: renamed.unwrap_or_else(|| name.to_vec()),
+                            kind: ResetStateKind::Tag,
+                        }
+                    } else if name.starts_with(b"refs/heads/") {
+                        let target = if let Some(new) = renamed {
+                            output.write_all(b"reset ")?;
+                            output.write_all(&new)?;
+                            output.write_all(b"\n")?;
+                            new
+                        } else {
+                            output.write_all(&current_line)?;
+                            name.to_vec()
+                        };
+                        updated_branch_refs.insert(target.clone());
+                        ParseState::InReset {
+                            ref_name: target,
                             kind: ResetStateKind::Branch,
                         }
                     } else {
@@ -931,173 +660,71 @@ pub(crate) fn process(
                     ParseState::Idle
                 }
             }
-            ParseState::InBlob { mark, header_lines } => {
-                let blob_state = ParseState::InBlob { mark, header_lines };
-                if current_line.starts_with(b"original-oid ") {
-                    let mut v = current_line[b"original-oid ".len()..].to_vec();
-                    if let Some(last) = v.last() {
-                        if *last == b'\n' {
-                            v.pop();
-                        }
-                    }
-                    for b in &mut v {
-                        if *b >= b'A' && *b <= b'F' {
-                            *b += 32;
-                        }
-                    }
-                    last_blob_orig_sha = Some(v);
-                    blob_state
+            ParseState::InBlob {
+                mark,
+                mut header_lines,
+            } => {
+                if let Some(oid) = current_line.strip_prefix(b"original-oid ") {
+                    last_blob_orig_sha =
+                        Some(oid.strip_suffix(b"\n").unwrap_or(oid).to_ascii_lowercase());
+                    ParseState::InBlob { mark, header_lines }
                 } else if current_line.starts_with(b"mark :") {
-                    // `record_blob_mark` only matches `mark :` lines. Gate on a
-                    // cheap prefix check so we consume `blob_state` in place
-                    // instead of cloning the whole InBlob (incl.
-                    // header_lines: Vec<Vec<u8>>) on every blob header line.
-                    blob_state
+                    ParseState::InBlob { mark, header_lines }
                         .record_blob_mark(&current_line)
-                        .unwrap_or_else(|| unreachable!("`mark :` line must record"))
-                } else {
-                    let ParseState::InBlob {
-                        mark,
-                        mut header_lines,
-                    } = blob_state
-                    else {
-                        unreachable!();
-                    };
-                    if current_line.starts_with(b"data ") {
-                        let payload = input.read_data(&current_line)?;
-                        let mut in_blob = true;
-                        let mut blob_buf = header_lines;
-                        let mut last_blob_mark = mark;
-                        let mut ctx = BlobPayloadCtx {
-                            max_blob_size: plan.max_blob_size,
-                            output: &mut output,
-                            content_replacer: &content_replacer,
-                            content_regex_replacer: &content_regex_replacer,
-                            in_blob: &mut in_blob,
-                            blob_buf: &mut blob_buf,
-                            last_blob_mark: &mut last_blob_mark,
-                            last_blob_orig_sha: &mut last_blob_orig_sha,
-                            tracker: &mut tracker,
-                            strip_sha_lookup,
-                        };
-                        process_blob_data_payload(payload, &mut ctx)?;
-                        if in_blob {
-                            ParseState::InBlob {
-                                mark: last_blob_mark,
-                                header_lines: blob_buf,
-                            }
-                        } else {
-                            ParseState::Idle
+                        .expect("blob mark header")
+                } else if current_line.starts_with(b"data ") {
+                    let payload = input.read_data(&current_line)?;
+                    let oid = last_blob_orig_sha.take();
+                    let rewrite =
+                        context
+                            .lookups
+                            .rewrite(&plan.blob_policy, payload, oid.as_deref())?;
+                    context.blobs.record_blob(&rewrite, mark, oid);
+                    if let BlobRewrite::Keep { data, .. } = rewrite {
+                        for header in header_lines {
+                            output.write_all(&header)?;
                         }
-                    } else {
-                        header_lines.push(current_line.clone());
-                        ParseState::InBlob { mark, header_lines }
+                        write_data(&mut output, &data)?;
+                        if let Some(mark) = mark {
+                            emitted_marks.insert(mark);
+                        }
                     }
+                    ParseState::Idle
+                } else {
+                    header_lines.push(current_line);
+                    ParseState::InBlob { mark, header_lines }
                 }
             }
-            ParseState::InCommit {
-                mut mark,
-                mut header_buf,
-                mut has_file_changes,
-                commit_ref,
-            } => {
-                // Git can start the next object without an explicit blank
-                // line. Finish the commit through the normal path and replay
-                // the already mirrored header exactly once.
-                let processed_line = if should_end_commit {
-                    replay_line = Some(current_line);
-                    Cow::Borrowed(&b"\n"[..])
-                } else {
-                    if let Some(preview) = &mut preview {
-                        preview.observe_change(&current_line, path_policy);
+            ParseState::InCommit(mut commit) => {
+                if should_end_commit || current_line == b"\n" {
+                    if should_end_commit {
+                        // Replay the next object header, but don't mirror it twice.
+                        replay_line = Some(current_line);
                     }
-                    let mut inline = PendingInlineDataCtx {
-                        paths: path_policy,
-                        max_blob_size: plan.max_blob_size,
-                        commit_buf: &mut header_buf,
-                        commit_has_changes: &mut has_file_changes,
-                        pending_inline: &mut pending_inline,
-                        samples: &mut samples,
-                        path_compat_stats: &mut path_compat_stats,
-                        content_replacer: &content_replacer,
-                        content_regex_replacer: &content_regex_replacer,
-                    };
-                    if process_pending_inline_data_line(&current_line, &mut input, &mut inline)?
-                        || (current_line.starts_with(b"M ") && {
-                            let mut ctx = CommitMPrecheckCtx {
-                                paths: path_policy,
-                                max_blob_size: plan.max_blob_size,
-                                commit_buf: &mut header_buf,
-                                commit_has_changes: &mut has_file_changes,
-                                pending_inline: &mut pending_inline,
-                                tracker: &mut tracker,
-                                samples: &mut samples,
-                                path_compat_stats: &mut path_compat_stats,
-                                strip_sha_lookup,
-                                blob_size_tracker,
-                            };
-                            process_commit_m_line_precheck(&current_line, &mut ctx)?
-                        })
-                    {
-                        state = ParseState::InCommit {
-                            mark,
-                            header_buf,
-                            has_file_changes,
-                            commit_ref,
-                        };
-                        continue;
-                    }
-                    rewrite_commit_identity_line(
-                        &current_line,
-                        plan.date_policy,
-                        author_rewriter.as_ref(),
-                        committer_rewriter.as_ref(),
-                        email_rewriter.as_ref(),
-                        mailmap_rewriter.as_ref(),
-                    )
-                };
-                let mut path_events = Vec::new();
-                let action = crate::commit::process_commit_line(
-                    processed_line.as_ref(),
-                    plan.commit_policy,
-                    path_policy,
-                    &mut input,
-                    &mut output,
-                    &replacer,
-                    msg_regex_replacer.as_ref(),
-                    short_hash_mapper.as_ref(),
-                    &mut header_buf,
-                    &mut has_file_changes,
-                    &mut mark,
-                    &mut first_parent_mark,
-                    &mut commit_original_oid,
-                    &mut parent_count,
-                    &mut commit_pairs,
-                    &mut parent_lines,
-                    &mut alias_map,
-                    &tracker.emitted_marks,
-                    &mut path_events,
-                )?;
-                for event in path_events {
-                    record_path_compat_event(&mut path_compat_stats, event);
-                }
-                match action {
-                    crate::commit::CommitAction::Consumed => ParseState::InCommit {
+                    let mark = commit.mark;
+                    let bytes = commit.finish(
+                        plan.commit_policy,
+                        &emitted_marks,
+                        &mut alias_map,
+                        &mut commit_pairs,
+                    );
+                    output.write_all(&bytes)?;
+                    record_emitted_commit_mark(
+                        &mut emitted_marks,
+                        &mut short_hash_mapper,
+                        &mut output,
+                        &commit_pairs,
                         mark,
-                        header_buf,
-                        has_file_changes,
-                        commit_ref,
-                    },
-                    crate::commit::CommitAction::Ended => {
-                        record_emitted_commit_mark(
-                            &mut tracker,
-                            &mut short_hash_mapper,
-                            &mut output,
-                            &commit_pairs,
-                            mark,
-                        )?;
-                        ParseState::Idle
-                    }
+                    )?;
+                    ParseState::Idle
+                } else {
+                    context.push(
+                        &mut commit,
+                        &current_line,
+                        &mut input,
+                        short_hash_mapper.as_ref(),
+                    )?;
+                    ParseState::InCommit(commit)
                 }
             }
             ParseState::SkippingTagBlock => unreachable!(),
@@ -1111,26 +738,9 @@ pub(crate) fn process(
     )?;
     Ok(StreamOutcome {
         result: RewriteResult {
-            preview,
-            statistics: RewriteStatistics {
-                commits_processed: total_commits,
-                blobs_processed: total_blobs,
-            },
-            summary: StreamSummary {
-                stripped_by_size: tracker
-                    .suppressed_shas_by_size
-                    .len()
-                    .max(tracker.suppressed_marks_by_size.len()),
-                stripped_by_sha: tracker
-                    .suppressed_shas_by_sha
-                    .len()
-                    .max(tracker.suppressed_marks_by_sha.len()),
-                modified: tracker.modified_marks.len() + samples.inline_modified_paths.len(),
-                size_samples: samples.size,
-                sha_samples: samples.sha,
-                modified_samples: samples.modified,
-                path_compat: path_compat_stats,
-            },
+            preview: context.preview,
+            statistics,
+            summary: context.blobs.finish(),
             warnings: Vec::new(),
         },
         changes: RefChanges {
@@ -1180,27 +790,16 @@ mod tests {
 
     #[test]
     fn parse_state_commit_header_tracks_ref_and_empty_change_set() {
-        let state = ParseState::enter_commit(b"commit refs/heads/main\n");
-
-        assert_eq!(
-            state,
-            ParseState::InCommit {
-                mark: None,
-                header_buf: b"commit refs/heads/main\n".to_vec(),
-                has_file_changes: false,
-                commit_ref: b"refs/heads/main".to_vec(),
-            }
-        );
+        let commit = Commit::new(b"commit refs/heads/main\n".to_vec());
+        assert_eq!(commit.name, b"refs/heads/main");
+        assert_eq!(commit.header, b"commit refs/heads/main\n");
+        assert!(!commit.has_changes);
+        assert!(commit.mark.is_none());
     }
 
     #[test]
     fn parse_state_in_commit_detects_object_boundaries() {
-        let state = ParseState::InCommit {
-            mark: Some(7),
-            header_buf: b"commit refs/heads/main\n".to_vec(),
-            has_file_changes: true,
-            commit_ref: b"refs/heads/main".to_vec(),
-        };
+        let state = ParseState::InCommit(Commit::new(b"commit refs/heads/main\n".to_vec()));
 
         assert!(state.should_end_commit_before(b"blob\n"));
         assert!(state.should_end_commit_before(b"tag release-1\n"));

@@ -2,6 +2,7 @@ pub mod analysis;
 mod application;
 mod artifacts;
 mod backup;
+mod blob;
 #[doc(hidden)]
 pub mod commit;
 mod compat;
@@ -16,6 +17,7 @@ pub mod git_config;
 mod git_objects;
 mod git_session;
 pub mod gitutil;
+mod identity;
 mod limits;
 #[doc(hidden)]
 pub mod message;
@@ -27,6 +29,7 @@ mod plan;
 mod ports;
 mod preflight_error;
 mod preview;
+mod refs;
 mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
@@ -66,26 +69,14 @@ pub fn run(opts: &Options) -> FilterRepoResult<()> {
                 }
             }
             if plan.safety_policy.dry_run {
-                let result = crate::rewrite::run(opts, &plan)?;
-                if let Some(preview) = result.preview {
-                    println!(
-                        "{}",
-                        preview.report(&plan, result.statistics.commits_processed)
-                    );
-                } else if !plan.output_policy.quiet {
-                    eprintln!(
-                        "Preview complete ({} commits). No history written.",
-                        result.statistics.commits_processed
-                    );
-                }
-                return Ok(());
+                return Ok(crate::rewrite::run(opts, plan)?);
             }
 
             // From ref migration onward, failures may leave a partially updated clone.
             let rewrite = || -> FilterRepoResult<()> {
                 crate::migrate::fetch_all_refs_if_needed(opts)?;
                 crate::migrate::migrate_origin_to_heads(opts)?;
-                crate::rewrite::run(opts, &plan)?;
+                crate::rewrite::run(opts, plan)?;
                 sanity::AlreadyRanChecker::new(&opts.target)
                     .and_then(|checker| checker.mark_as_ran())
                     .map_err(|e| {
@@ -96,7 +87,7 @@ pub fn run(opts: &Options) -> FilterRepoResult<()> {
             rewrite().map_err(|err| std::io::Error::other(format!(
                 "{err}\nThe repository may be partially rewritten. Inspect refs and the working tree before continuing."
             )))?;
-            if !plan.output_policy.quiet {
+            if !opts.quiet {
                 eprintln!("New history written ({}).", env!("CARGO_PKG_VERSION"));
             }
             Ok(())

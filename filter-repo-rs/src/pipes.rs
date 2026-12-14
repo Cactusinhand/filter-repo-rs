@@ -50,7 +50,7 @@ impl HistorySource for GitHistory<'_> {
     fn blob_sizes(&self, plan: &RewritePlan) -> Box<dyn BlobSizes> {
         Box::new(BlobSizeTracker::new(
             self.source,
-            plan.max_blob_size,
+            plan.blob_policy.max_size,
             plan.output_policy.quiet,
         ))
     }

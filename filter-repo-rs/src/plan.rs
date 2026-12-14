@@ -8,6 +8,10 @@ use std::collections::BTreeSet;
 
 use regex::bytes::Regex;
 
+use crate::blob::BlobPolicy;
+pub(crate) use crate::identity::DatePolicy;
+use crate::identity::IdentityPolicy;
+use crate::message::MessagePolicy;
 use crate::pathutil::PathCompatPolicy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,14 +100,6 @@ impl PathPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) enum DatePolicy {
-    #[default]
-    Preserve,
-    Shift(i64),
-    Set(i64),
-}
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RefPolicy {
     pub tag_rename: Option<(Vec<u8>, Vec<u8>)>,
@@ -127,14 +123,15 @@ pub(crate) struct ExportPolicy {
     pub require_mark_tags: bool,
 }
 
-#[derive(Debug, Clone)]
 pub(crate) struct RewritePlan {
     pub scope: RefScope,
     pub path_policy: PathPolicy,
     pub ref_policy: RefPolicy,
     pub commit_policy: CommitPolicy,
     pub date_policy: DatePolicy,
-    pub max_blob_size: Option<usize>,
+    pub blob_policy: BlobPolicy,
+    pub message_policy: MessagePolicy,
+    pub identity_policy: IdentityPolicy,
     pub export: ExportPolicy,
     pub safety_policy: SafetyPolicy,
     pub output_policy: OutputPolicy,
@@ -231,7 +228,9 @@ mod tests {
             ref_policy: RefPolicy::default(),
             commit_policy: CommitPolicy::default(),
             date_policy: DatePolicy::Preserve,
-            max_blob_size: None,
+            blob_policy: BlobPolicy::default(),
+            message_policy: MessagePolicy::default(),
+            identity_policy: IdentityPolicy::default(),
             export: ExportPolicy::default(),
             safety_policy: SafetyPolicy {
                 force: true,

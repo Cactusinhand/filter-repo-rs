@@ -1,12 +1,52 @@
+//! Byte-oriented replacement policies for messages and blob content.
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, BufRead};
 #[cfg(test)]
 use std::io::{Read, Write};
-use std::path::Path;
 
 use aho_corasick::AhoCorasick;
-use regex::bytes::{Captures, RegexBuilder};
+use regex::bytes::{Captures, NoExpand, Regex, RegexBuilder};
+
+/// Commit and annotated-tag messages share the same literal and regex rules.
+/// The short-hash mapping evolves as the importer assigns object IDs.
+#[derive(Default)]
+pub(crate) struct MessagePolicy {
+    literal: MessageReplacer,
+    regex: Option<msg_regex::RegexReplacer>,
+}
+
+impl MessagePolicy {
+    pub(crate) fn from_bytes(content: &[u8]) -> io::Result<Self> {
+        Ok(Self {
+            literal: MessageReplacer::from_bytes(content)?,
+            regex: msg_regex::RegexReplacer::from_bytes(content)?,
+        })
+    }
+
+    pub(crate) fn rewrite(&self, data: Vec<u8>, mapper: Option<&ShortHashMapper>) -> Vec<u8> {
+        rewrite_message(data, Some(&self.literal), self.regex.as_ref(), mapper)
+    }
+}
+
+pub(crate) fn rewrite_message(
+    mut data: Vec<u8>,
+    literal: Option<&MessageReplacer>,
+    regex: Option<&msg_regex::RegexReplacer>,
+    mapper: Option<&ShortHashMapper>,
+) -> Vec<u8> {
+    if let Some(rules) = literal {
+        data = rules.apply(data);
+    }
+    if let Some(rules) = regex {
+        data = rules.apply_regex(data);
+    }
+    if let Some(mapper) = mapper {
+        data = mapper.rewrite(data);
+    }
+    data
+}
 
 pub fn expand_bytes_template(tpl: &[u8], caps: &Captures) -> Vec<u8> {
     let mut out = Vec::with_capacity(tpl.len() + 16);
@@ -69,34 +109,24 @@ pub struct MessageReplacer {
     replacements: Vec<Vec<u8>>,
 }
 
-impl MessageReplacer {
-    pub fn from_file(path: &std::path::Path) -> io::Result<Self> {
-        let content = std::fs::read(path)?;
-        let mut pairs = Vec::new();
-        for raw in content.split(|&b| b == b'\n') {
-            if raw.is_empty() {
-                continue;
-            }
-            if raw.starts_with(b"#") {
-                continue;
-            }
-            if let Some(pos) = find_subslice(raw, b"==>") {
-                let from = raw[..pos].to_vec();
-                let to = raw[pos + 3..].to_vec();
-                if !from.is_empty() {
-                    pairs.push((from, to));
-                }
-            } else {
-                let from = raw.to_vec();
-                if !from.is_empty() {
-                    pairs.push((from, b"***REMOVED***".to_vec()));
-                }
-            }
-        }
+fn split_rule(raw: &[u8]) -> (&[u8], &[u8]) {
+    match find_subslice(raw, b"==>") {
+        Some(pos) => (&raw[..pos], &raw[pos + 3..]),
+        None => (raw, b"***REMOVED***"),
+    }
+}
 
-        if pairs.is_empty() {
-            return Ok(Self::default());
-        }
+impl MessageReplacer {
+    pub(crate) fn from_bytes(content: &[u8]) -> io::Result<Self> {
+        // Preserve the historical literal pass over every rule, including
+        // lines whose prefixes are also recognized by the regex pass.
+        let pairs: Vec<_> = content
+            .split(|&b| b == b'\n')
+            .filter(|raw| !raw.starts_with(b"#"))
+            .map(split_rule)
+            .filter(|(from, _)| !from.is_empty())
+            .map(|(from, to)| (from.to_vec(), to.to_vec()))
+            .collect();
 
         let (ac, replacements) = if pairs.len() >= AHO_CORASICK_THRESHOLD {
             let patterns: Vec<&[u8]> = pairs.iter().map(|(p, _)| p.as_slice()).collect();
@@ -115,10 +145,7 @@ impl MessageReplacer {
     }
 
     pub fn apply(&self, data: Vec<u8>) -> Vec<u8> {
-        if !self.would_change(&data) {
-            return data;
-        }
-        self.apply_replacements(data)
+        self.apply_with_change(data).0
     }
 
     fn apply_replacements(&self, data: Vec<u8>) -> Vec<u8> {
@@ -190,16 +217,9 @@ pub struct ShortHashMapper {
 }
 
 impl ShortHashMapper {
-    pub fn from_debug_dir(dir: &Path) -> io::Result<Option<Self>> {
-        let map_path = dir.join("commit-map");
-        let file = match std::fs::File::open(&map_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
+    pub(crate) fn from_reader(mut rdr: impl BufRead) -> io::Result<Option<Self>> {
         let mut lookup: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
         let mut prefix_index: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
-        let mut rdr = std::io::BufReader::new(file);
         let mut line = Vec::with_capacity(128);
         let mut has_any = false;
         while rdr.read_until(b'\n', &mut line)? > 0 {
@@ -345,14 +365,94 @@ pub fn replace_all_bytes(h: &[u8], n: &[u8], r: &[u8]) -> Vec<u8> {
     out
 }
 
-// Regex support for blob replacements reuses the same replacement file syntax,
-// where lines starting with "regex:" are treated as regex rules.
+const REGEX_SIZE_LIMIT: usize = 10 << 20;
+const DFA_SIZE_LIMIT: usize = 10 << 20;
+type RegexRule = (Regex, Vec<u8>, bool);
+
+/// Blob globs are unanchored and treat dollar signs literally in replacements.
+fn glob_pattern(glob: &str) -> String {
+    let mut pattern = String::with_capacity(glob.len() + 8);
+    for ch in glob.chars() {
+        match ch {
+            '*' => pattern.push_str(".*"),
+            '?' => pattern.push('.'),
+            '.' | '+' | '(' | ')' | '|' | '{' | '}' | '[' | ']' | '^' | '$' | '\\' => {
+                pattern.push('\\');
+                pattern.push(ch);
+            }
+            _ => pattern.push(ch),
+        }
+    }
+    pattern
+}
+
+fn parse_regex_rules(content: &[u8], allow_globs: bool) -> io::Result<Vec<RegexRule>> {
+    let mut rules = Vec::new();
+    for (index, raw) in content.split(|&b| b == b'\n').enumerate() {
+        let (rule, glob) = if let Some(rest) = raw.strip_prefix(b"regex:") {
+            (rest, false)
+        } else if let Some(rest) = raw.strip_prefix(b"glob:").filter(|_| allow_globs) {
+            (rest, true)
+        } else {
+            continue;
+        };
+        let (pattern, replacement) = split_rule(rule);
+        let pattern = std::str::from_utf8(pattern).map_err(|e| {
+            let kind = if glob { "glob" } else { "regex" };
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid UTF-8 in {kind} rule: {e}"),
+            )
+        })?;
+        let pattern = if glob {
+            Cow::Owned(glob_pattern(pattern))
+        } else {
+            Cow::Borrowed(pattern)
+        };
+        let regex = RegexBuilder::new(&pattern)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(DFA_SIZE_LIMIT)
+            .build()
+            .map_err(|_| {
+                // Rules may contain sensitive literals. Never include the pattern itself.
+                let kind = if glob {
+                    "glob-derived regex"
+                } else {
+                    "regex pattern"
+                };
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid {kind} on line {}", index + 1),
+                )
+            })?;
+        let expand = !glob && replacement.contains(&b'$');
+        rules.push((regex, replacement.to_vec(), expand));
+    }
+    Ok(rules)
+}
+
+fn apply_regex_rules(rules: &[RegexRule], mut data: Vec<u8>) -> (Vec<u8>, bool) {
+    let mut changed = false;
+    for (regex, replacement, expand) in rules {
+        let result = if *expand {
+            regex.replace_all(&data, |caps: &Captures| {
+                expand_bytes_template(replacement, caps)
+            })
+        } else {
+            regex.replace_all(&data, NoExpand(replacement))
+        };
+        // replace_all borrows the input on a miss. A match counts even if
+        // the replacement is byte-identical to the original.
+        if let Cow::Owned(bytes) = result {
+            changed = true;
+            data = bytes;
+        }
+    }
+    (data, changed)
+}
+
 pub mod blob_regex {
     use super::*;
-    use regex::bytes::{Captures, Regex, RegexBuilder};
-
-    const REGEX_SIZE_LIMIT: usize = 10 << 20;
-    const DFA_SIZE_LIMIT: usize = 10 << 20;
 
     #[derive(Clone, Debug, Default)]
     pub struct RegexReplacer {
@@ -360,144 +460,24 @@ pub mod blob_regex {
     }
 
     impl RegexReplacer {
-        pub fn from_file(path: &std::path::Path) -> io::Result<Option<Self>> {
-            let content = std::fs::read(path)?;
-            let mut rules: Vec<(Regex, Vec<u8>, bool)> = Vec::new();
-            for (index, raw) in content.split(|&b| b == b'\n').enumerate() {
-                if raw.is_empty() {
-                    continue;
-                }
-                if raw.starts_with(b"#") {
-                    continue;
-                }
-                if let Some(rest) = raw.strip_prefix(b"regex:") {
-                    let (pat, rep) = if let Some(pos) = super::find_subslice(rest, b"==>") {
-                        (&rest[..pos], rest[pos + 3..].to_vec())
-                    } else {
-                        (rest, b"***REMOVED***".to_vec())
-                    };
-                    let pat_str = std::str::from_utf8(pat).map_err(|e| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("invalid UTF-8 in regex rule: {e}"),
-                        )
-                    })?;
-                    let re = RegexBuilder::new(pat_str)
-                        .size_limit(REGEX_SIZE_LIMIT)
-                        .dfa_size_limit(DFA_SIZE_LIMIT)
-                        .build()
-                        .map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("invalid regex pattern on line {}", index + 1),
-                            )
-                        })?;
-                    let has_dollar = rep.contains(&b'$');
-                    rules.push((re, rep, has_dollar));
-                    continue;
-                }
-                if let Some(rest) = raw.strip_prefix(b"glob:") {
-                    // Split at first ==> for replacement; default to ***REMOVED*** if missing
-                    let (pat, rep) = if let Some(pos) = super::find_subslice(rest, b"==>") {
-                        (&rest[..pos], rest[pos + 3..].to_vec())
-                    } else {
-                        (rest, b"***REMOVED***".to_vec())
-                    };
-                    let glob_str = std::str::from_utf8(pat).map_err(|e| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("invalid UTF-8 in glob rule: {e}"),
-                        )
-                    })?;
-                    // Convert a simple glob pattern to a bytes regex:
-                    // * -> .*, ? -> ., everything else regex-escaped. No anchors
-                    let mut rx = String::with_capacity(glob_str.len() + 8);
-                    for ch in glob_str.chars() {
-                        match ch {
-                            '*' => rx.push_str(".*"),
-                            '?' => rx.push('.'),
-                            // escape regex meta characters
-                            '.' | '+' | '(' | ')' | '|' | '{' | '}' | '[' | ']' | '^' | '$'
-                            | '\\' => {
-                                rx.push('\\');
-                                rx.push(ch);
-                            }
-                            _ => rx.push(ch),
-                        }
-                    }
-                    let re = RegexBuilder::new(&rx)
-                        .size_limit(REGEX_SIZE_LIMIT)
-                        .dfa_size_limit(DFA_SIZE_LIMIT)
-                        .build()
-                        .map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("invalid glob-derived regex on line {}", index + 1),
-                            )
-                        })?;
-                    // For glob-derived rules, treat '$' literally in replacement (no capture groups)
-                    let has_dollar = false;
-                    rules.push((re, rep, has_dollar));
-                    continue;
-                }
-            }
-            if rules.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(Self { rules }))
-            }
+        pub(crate) fn from_bytes(content: &[u8]) -> io::Result<Option<Self>> {
+            let rules = parse_regex_rules(content, true)?;
+            Ok((!rules.is_empty()).then_some(Self { rules }))
         }
 
         #[cfg(test)]
         pub fn apply_regex(&self, data: Vec<u8>) -> Vec<u8> {
-            let mut cur = data;
-            for (re, rep, has_dollar) in &self.rules {
-                if *has_dollar {
-                    let tpl = rep.clone();
-                    cur = re
-                        .replace_all(&cur, |caps: &Captures| expand_bytes_template(&tpl, caps))
-                        .into_owned();
-                } else {
-                    cur = re
-                        .replace_all(&cur, regex::bytes::NoExpand(rep))
-                        .into_owned();
-                }
-            }
-            cur
+            self.apply_regex_with_change(data).0
         }
 
         pub fn apply_regex_with_change(&self, data: Vec<u8>) -> (Vec<u8>, bool) {
-            let mut cur = data;
-            let mut changed = false;
-            for (re, rep, has_dollar) in &self.rules {
-                if re.is_match(&cur) {
-                    changed = true;
-                }
-                if *has_dollar {
-                    let tpl = rep.clone();
-                    cur = re
-                        .replace_all(&cur, |caps: &Captures| expand_bytes_template(&tpl, caps))
-                        .into_owned();
-                } else {
-                    cur = re
-                        .replace_all(&cur, regex::bytes::NoExpand(rep))
-                        .into_owned();
-                }
-            }
-            (cur, changed)
+            apply_regex_rules(&self.rules, data)
         }
     }
 }
 
-// Regex support for commit/tag message replacements: support lines beginning with
-// "regex:" in the --replace-message FILE. Patterns are Rust regex (bytes), so use
-// (?m) for multi-line when matching whole lines.
 pub mod msg_regex {
     use super::*;
-    use regex::bytes::{Captures, Regex, RegexBuilder};
-
-    const REGEX_SIZE_LIMIT: usize = 10 << 20;
-    const DFA_SIZE_LIMIT: usize = 10 << 20;
 
     #[derive(Clone, Debug, Default)]
     pub struct RegexReplacer {
@@ -505,64 +485,13 @@ pub mod msg_regex {
     }
 
     impl RegexReplacer {
-        pub fn from_file(path: &std::path::Path) -> io::Result<Option<Self>> {
-            let content = std::fs::read(path)?;
-            let mut rules: Vec<(Regex, Vec<u8>, bool)> = Vec::new();
-            for (index, raw) in content.split(|&b| b == b'\n').enumerate() {
-                if raw.is_empty() {
-                    continue;
-                }
-                if raw.starts_with(b"#") {
-                    continue;
-                }
-                if let Some(rest) = raw.strip_prefix(b"regex:") {
-                    let (pat, rep) = if let Some(pos) = super::find_subslice(rest, b"==>") {
-                        (&rest[..pos], rest[pos + 3..].to_vec())
-                    } else {
-                        (rest, b"***REMOVED***".to_vec())
-                    };
-                    let pat_str = std::str::from_utf8(pat).map_err(|e| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("invalid UTF-8 in regex rule: {e}"),
-                        )
-                    })?;
-                    let re = RegexBuilder::new(pat_str)
-                        .size_limit(REGEX_SIZE_LIMIT)
-                        .dfa_size_limit(DFA_SIZE_LIMIT)
-                        .build()
-                        .map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("invalid regex pattern on line {}", index + 1),
-                            )
-                        })?;
-                    let has_dollar = rep.contains(&b'$');
-                    rules.push((re, rep, has_dollar));
-                }
-            }
-            if rules.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(Self { rules }))
-            }
+        pub(crate) fn from_bytes(content: &[u8]) -> io::Result<Option<Self>> {
+            let rules = parse_regex_rules(content, false)?;
+            Ok((!rules.is_empty()).then_some(Self { rules }))
         }
 
         pub fn apply_regex(&self, data: Vec<u8>) -> Vec<u8> {
-            let mut cur = data;
-            for (re, rep, has_dollar) in &self.rules {
-                if *has_dollar {
-                    let tpl = rep.clone();
-                    cur = re
-                        .replace_all(&cur, |caps: &Captures| expand_bytes_template(&tpl, caps))
-                        .into_owned();
-                } else {
-                    cur = re
-                        .replace_all(&cur, regex::bytes::NoExpand(rep))
-                        .into_owned();
-                }
-            }
-            cur
+            apply_regex_rules(&self.rules, data).0
         }
     }
 }
@@ -571,21 +500,14 @@ pub mod msg_regex {
 mod tests {
     use super::*;
 
-    fn write_file(path: &std::path::Path, content: &[u8]) {
-        std::fs::write(path, content).expect("write test file");
-    }
-
     fn hex40(ch: u8) -> Vec<u8> {
         vec![ch; 40]
     }
 
     #[test]
     fn message_replacer_parses_rules_and_applies_defaults() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let path = dir.path().join("rules.txt");
-        write_file(&path, b"# comment\nFOO==>BAR\nBAZ\n==>IGNORED\n\n");
-
-        let replacer = MessageReplacer::from_file(&path).expect("parse rules");
+        let replacer = MessageReplacer::from_bytes(b"# comment\nFOO==>BAR\nBAZ\n==>IGNORED\n\n")
+            .expect("parse rules");
         assert_eq!(replacer.pairs.len(), 2);
         assert_eq!(replacer.pairs[0], (b"FOO".to_vec(), b"BAR".to_vec()));
         assert_eq!(
@@ -608,11 +530,8 @@ mod tests {
 
     #[test]
     fn message_replacer_aho_corasick_preserves_non_utf8_bytes_without_match() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let path = dir.path().join("rules-ac.txt");
-        write_file(&path, b"foo==>bar\nbaz==>qux\nhello==>world\n");
-
-        let replacer = MessageReplacer::from_file(&path).expect("parse rules");
+        let replacer = MessageReplacer::from_bytes(b"foo==>bar\nbaz==>qux\nhello==>world\n")
+            .expect("parse rules");
         assert!(
             replacer.supports_streaming(),
             "3+ rules should enable aho-corasick path"
@@ -626,11 +545,8 @@ mod tests {
     #[test]
     fn message_replacer_streaming_matches_across_chunk_boundary() {
         const CHUNK_SIZE: usize = 64 * 1024;
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let path = dir.path().join("rules-streaming.txt");
-        write_file(&path, b"ABCDE==>Z\nunused1==>u\nunused2==>v\n");
-
-        let replacer = MessageReplacer::from_file(&path).expect("parse rules");
+        let replacer = MessageReplacer::from_bytes(b"ABCDE==>Z\nunused1==>u\nunused2==>v\n")
+            .expect("parse rules");
         assert!(
             replacer.supports_streaming(),
             "3+ rules should enable aho-corasick path"
@@ -659,11 +575,8 @@ mod tests {
 
     #[test]
     fn message_replacer_apply_preserves_rule_order_cascades() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let path = dir.path().join("rules-order.txt");
-        write_file(&path, b"a==>b\nb==>c\nunused==>x\n");
-
-        let replacer = MessageReplacer::from_file(&path).expect("parse rules");
+        let replacer =
+            MessageReplacer::from_bytes(b"a==>b\nb==>c\nunused==>x\n").expect("parse rules");
         assert!(replacer.supports_streaming());
 
         let out = replacer.apply(b"a".to_vec());
@@ -671,21 +584,14 @@ mod tests {
     }
 
     #[test]
-    fn short_hash_mapper_from_debug_dir_handles_missing_or_empty_map() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        assert!(ShortHashMapper::from_debug_dir(dir.path())
-            .expect("missing map should not fail")
-            .is_none());
-
-        write_file(&dir.path().join("commit-map"), b"\n");
-        assert!(ShortHashMapper::from_debug_dir(dir.path())
+    fn short_hash_mapper_ignores_empty_and_malformed_maps() {
+        assert!(ShortHashMapper::from_reader(&b"\nnot-a-pair\n"[..])
             .expect("empty map should not fail")
             .is_none());
     }
 
     #[test]
     fn short_hash_mapper_rewrites_full_and_unique_short_hashes() {
-        let dir = tempfile::tempdir().expect("create tempdir");
         let old_a = hex40(b'a');
         let new_b = hex40(b'b');
         let old_c = hex40(b'c');
@@ -696,8 +602,7 @@ mod tests {
             String::from_utf8_lossy(&old_c),
             String::from_utf8_lossy(NULL_OID),
         );
-        write_file(&dir.path().join("commit-map"), map.as_bytes());
-        let mapper = ShortHashMapper::from_debug_dir(dir.path())
+        let mapper = ShortHashMapper::from_reader(map.as_bytes())
             .expect("load map")
             .expect("mapper should exist");
 
@@ -722,7 +627,6 @@ mod tests {
 
     #[test]
     fn short_hash_mapper_keeps_ambiguous_prefix_and_updates_cache() {
-        let dir = tempfile::tempdir().expect("create tempdir");
         let old1 = b"1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_vec();
         let old2 = b"1111111bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_vec();
         let new1 = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_vec();
@@ -734,8 +638,7 @@ mod tests {
             String::from_utf8_lossy(&old2),
             String::from_utf8_lossy(&new2),
         );
-        write_file(&dir.path().join("commit-map"), map.as_bytes());
-        let mut mapper = ShortHashMapper::from_debug_dir(dir.path())
+        let mut mapper = ShortHashMapper::from_reader(map.as_bytes())
             .expect("load mapper")
             .expect("mapper should exist");
 
@@ -756,61 +659,103 @@ mod tests {
 
     #[test]
     fn blob_regex_parses_rules_and_expands_templates() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let rules_path = dir.path().join("blob-rules.txt");
-        write_file(
-            &rules_path,
+        let replacer = blob_regex::RegexReplacer::from_bytes(
             b"regex:(foo)(bar)==>$2-$1\n\
 glob:sec*et==>REDACTED\n\
 glob:cash$==>$100\n",
-        );
-
-        let replacer = blob_regex::RegexReplacer::from_file(&rules_path)
-            .expect("parse blob regex rules")
-            .expect("rules should exist");
+        )
+        .expect("parse blob regex rules")
+        .expect("rules should exist");
         let out = replacer.apply_regex(b"foobar secret cash$".to_vec());
         assert_eq!(out, b"bar-foo REDACTED $100".to_vec());
     }
 
     #[test]
     fn blob_regex_ignores_non_regex_lines_and_reports_invalid_input() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let no_rules = dir.path().join("no-rules.txt");
-        write_file(&no_rules, b"FOO==>BAR\n");
-        assert!(blob_regex::RegexReplacer::from_file(&no_rules)
+        assert!(blob_regex::RegexReplacer::from_bytes(b"FOO==>BAR\n")
             .expect("parse should succeed")
             .is_none());
 
-        let bad_utf8 = dir.path().join("bad-utf8.txt");
-        write_file(&bad_utf8, b"regex:\xFF==>x\n");
-        let err = blob_regex::RegexReplacer::from_file(&bad_utf8).expect_err("invalid utf8");
+        let err =
+            blob_regex::RegexReplacer::from_bytes(b"regex:\xFF==>x\n").expect_err("invalid utf8");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
     fn msg_regex_expands_captures_literal_dollar_and_trailing_dollar() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let rules = dir.path().join("msg-rules.txt");
-        write_file(
-            &rules,
+        let replacer = msg_regex::RegexReplacer::from_bytes(
             b"regex:(ID)-(\\d+)==>$1:$2:$$:$x\nregex:foo==>bar$\n",
-        );
-
-        let replacer = msg_regex::RegexReplacer::from_file(&rules)
-            .expect("parse msg regex rules")
-            .expect("rules should exist");
+        )
+        .expect("parse msg regex rules")
+        .expect("rules should exist");
         let out = replacer.apply_regex(b"ID-42 and foo".to_vec());
         assert_eq!(out, b"ID:42:$:$x and bar$".to_vec());
     }
 
     #[test]
     fn msg_regex_returns_none_without_regex_rules() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let rules = dir.path().join("plain-rules.txt");
-        write_file(&rules, b"glob:foo==>bar\nFOO==>BAR\n");
+        assert!(
+            msg_regex::RegexReplacer::from_bytes(b"glob:foo==>bar\nFOO==>BAR\n")
+                .expect("parse should succeed")
+                .is_none()
+        );
+    }
 
-        assert!(msg_regex::RegexReplacer::from_file(&rules)
-            .expect("parse should succeed")
-            .is_none());
+    #[test]
+    fn message_policy_applies_literals_then_backreferences_then_live_hashes() {
+        let policy =
+            MessagePolicy::from_bytes(b"issue==>id:aaaaaaa\nregex:id:([a-f]+)==>commit $1\n")
+                .unwrap();
+        let mut mapper = ShortHashMapper::from_reader(
+            &b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+                [..],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            policy.rewrite(b"\xffissue".to_vec(), Some(&mapper)),
+            b"\xffcommit bbbbbbb"
+        );
+        mapper.update_mapping(&hex40(b'a'), &hex40(b'c'));
+        assert_eq!(
+            policy.rewrite(b"issue".to_vec(), Some(&mapper)),
+            b"commit ccccccc"
+        );
+    }
+
+    #[test]
+    fn prefixed_lines_still_participate_in_the_literal_pass() {
+        let policy = MessagePolicy::from_bytes(b"regex:foo==>bar\nglob:ab*==>x\n").unwrap();
+        assert_eq!(
+            policy.rewrite(b"regex:foo foo glob:ab* abc".to_vec(), None),
+            b"bar bar x abc"
+        );
+    }
+
+    #[test]
+    fn invalid_regex_reports_original_line_without_the_pattern() {
+        let rules = b"# comment\n\nliteral==>ok\nregex:private[\n";
+        for err in [
+            msg_regex::RegexReplacer::from_bytes(rules).unwrap_err(),
+            blob_regex::RegexReplacer::from_bytes(rules).unwrap_err(),
+        ] {
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), "invalid regex pattern on line 4");
+        }
+    }
+
+    #[test]
+    fn blob_regex_counts_identical_replacements_but_not_misses() {
+        let rules = blob_regex::RegexReplacer::from_bytes(b"regex:(xyz)==>$1\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rules.apply_regex_with_change(b"xyz".to_vec()),
+            (b"xyz".to_vec(), true)
+        );
+        assert_eq!(
+            rules.apply_regex_with_change(b"abc".to_vec()),
+            (b"abc".to_vec(), false)
+        );
     }
 }

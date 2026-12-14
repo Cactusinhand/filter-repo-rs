@@ -1,181 +1,79 @@
-use std::collections::BTreeSet;
+//! Protocol handling for annotated tags and deferred lightweight tag resets.
+use std::collections::{BTreeSet, HashSet};
 use std::io::{self, Write};
 
-use crate::message::{msg_regex, MessageReplacer, ShortHashMapper};
+use crate::message::{MessagePolicy, ShortHashMapper};
 use crate::plan::RefPolicy;
-use crate::stream_io::StreamInput;
+use crate::stream_io::{write_data, StreamInput};
 
-pub struct TagProcessContext<'a> {
+pub(crate) struct TagProcessContext<'a> {
     pub output: &'a mut dyn Write,
-    pub replacer: &'a Option<MessageReplacer>,
-    pub msg_regex: Option<&'a msg_regex::RegexReplacer>,
+    pub messages: &'a MessagePolicy,
     pub short_mapper: Option<&'a ShortHashMapper>,
     pub policy: &'a RefPolicy,
-    pub updated_refs: &'a mut BTreeSet<Vec<u8>>,
     pub annotated_tag_refs: &'a mut BTreeSet<Vec<u8>>,
     pub ref_renames: &'a mut BTreeSet<(Vec<u8>, Vec<u8>)>,
-    pub emitted_marks: &'a mut std::collections::HashSet<u32>,
+    pub emitted_marks: &'a mut HashSet<u32>,
 }
 
-pub fn precheck_duplicate_tag(
+fn short_name(line: &[u8]) -> Option<&[u8]> {
+    let name = line.strip_prefix(b"tag ")?;
+    Some(name.strip_suffix(b"\n").unwrap_or(name))
+}
+
+pub(crate) fn precheck_duplicate_tag(
     line: &[u8],
     policy: &RefPolicy,
-    updated_refs: &BTreeSet<Vec<u8>>,
+    annotated: &BTreeSet<Vec<u8>>,
 ) -> bool {
-    if !line.starts_with(b"tag ") {
+    let Some(name) = short_name(line) else {
         return false;
-    }
-    if let Some((ref old, ref new_)) = policy.tag_rename {
-        let mut name = &line[b"tag ".len()..];
-        if let Some(&last) = name.last() {
-            if last == b'\n' {
-                name = &name[..name.len() - 1];
-            }
-        }
-        let mut renamed = name.to_vec();
-        if renamed.starts_with(&old[..]) {
-            let mut v = new_.to_vec();
-            v.extend_from_slice(&renamed[old.len()..]);
-            renamed = v;
-        }
-        let target_ref = [b"refs/tags/".as_ref(), renamed.as_slice()].concat();
-        return updated_refs.contains(&target_ref);
-    }
-    false
+    };
+    policy.tag_rename.is_some()
+        && annotated.contains(&[b"refs/tags/".as_slice(), policy.tag_name(name).as_ref()].concat())
 }
 
-pub fn process_tag_block(
+pub(crate) fn process_tag_block(
     first_line: &[u8],
     input: &mut StreamInput<'_, '_>,
     ctx: TagProcessContext<'_>,
 ) -> io::Result<()> {
-    // Extract tag name
-    let mut tagname = &first_line[b"tag ".len()..];
-    if let Some(&last) = tagname.last() {
-        if last == b'\n' {
-            tagname = &tagname[..tagname.len() - 1];
-        }
-    }
-
-    // Buffer header lines until data
-    let mut hdrs: Vec<Vec<u8>> = Vec::new();
-    loop {
-        let mut l = Vec::with_capacity(256);
-        if input.read_line(&mut l)? == 0 {
-            break;
-        }
-        if l.starts_with(b"data ") {
-            let payload = input.read_data(&l)?;
-            // Rename tag name
-            let mut renamed = tagname.to_vec();
-            if let Some((ref old, ref new_)) = ctx.policy.tag_rename {
-                if renamed.starts_with(&old[..]) {
-                    let mut v = new_.clone();
-                    v.extend_from_slice(&renamed[old.len()..]);
-                    renamed = v;
-                }
-            }
-            let target_ref = [b"refs/tags/".as_ref(), renamed.as_slice()].concat();
-
-            // Dedupe annotated tags
-            if ctx.updated_refs.contains(&target_ref) {
-                return Ok(()); // skip emitting
-            }
-            ctx.updated_refs.insert(target_ref.clone());
-            ctx.annotated_tag_refs.insert(target_ref.clone());
-            if renamed != tagname {
-                let old_full = [b"refs/tags/".as_ref(), tagname].concat();
-                ctx.ref_renames.insert((old_full, target_ref.clone()));
-            }
-
-            // Emit to filtered/import streams
-            let mut out = Vec::with_capacity(5 + renamed.len() + 1);
-            out.extend_from_slice(b"tag ");
-            out.extend_from_slice(&renamed);
-            out.push(b'\n');
-            ctx.output.write_all(&out)?;
-            for h in hdrs.into_iter() {
-                ctx.output.write_all(&h)?;
-                // Record emitted tag mark
-                if h.starts_with(b"mark :") {
-                    let mut num: u32 = 0;
-                    let mut seen = false;
-                    for &b in h[b"mark :".len()..].iter() {
-                        if b.is_ascii_digit() {
-                            seen = true;
-                            num = num.saturating_mul(10).saturating_add((b - b'0') as u32);
-                        } else {
-                            break;
-                        }
-                    }
-                    if seen {
-                        ctx.emitted_marks.insert(num);
-                    }
-                }
-            }
-
-            if ctx.replacer.is_none() && ctx.msg_regex.is_none() && ctx.short_mapper.is_none() {
-                // No modifications needed; forward header and payload without cloning
-                let header = format!("data {}\n", payload.len());
-                ctx.output.write_all(header.as_bytes())?;
-                ctx.output.write_all(&payload)?;
-            } else {
-                let mut new_payload = if let Some(r) = ctx.replacer {
-                    r.apply(payload)
-                } else {
-                    payload
-                };
-                if let Some(rr) = ctx.msg_regex {
-                    new_payload = rr.apply_regex(new_payload);
-                }
-                if let Some(mapper) = ctx.short_mapper {
-                    new_payload = mapper.rewrite(new_payload);
-                }
-                let header = format!("data {}\n", new_payload.len());
-                ctx.output.write_all(header.as_bytes())?;
-                ctx.output.write_all(&new_payload)?;
-            }
+    let Some(name) = short_name(first_line) else {
+        return Ok(());
+    };
+    let mut headers = Vec::new();
+    let payload = loop {
+        let mut line = Vec::with_capacity(256);
+        if input.read_line(&mut line)? == 0 {
             return Ok(());
-        } else {
-            hdrs.push(l.clone());
         }
-    }
-    Ok(())
-}
+        if line.starts_with(b"data ") {
+            break input.read_data(&line)?;
+        }
+        headers.push(line);
+    };
 
-/// Classify a `reset refs/tags/<name>` header.
-///
-/// Returns `Some(ref_full)` when the line targets a tag ref (already rewritten
-/// through `--tag-rename`); the caller is then responsible for parking in the
-/// lightweight-tag reset state and waiting for the follow-up `from ...` line.
-/// Returns `None` for non-reset or non-tag-reset lines.
-pub fn process_reset_header(
-    line: &[u8],
-    policy: &RefPolicy,
-    ref_renames: &mut BTreeSet<(Vec<u8>, Vec<u8>)>,
-) -> Option<Vec<u8>> {
-    if !line.starts_with(b"reset ") {
-        return None;
+    let renamed = ctx.policy.tag_name(name);
+    let target = [b"refs/tags/".as_slice(), renamed.as_ref()].concat();
+    if !ctx.annotated_tag_refs.insert(target.clone()) {
+        return Ok(());
     }
-    let mut name = &line[b"reset ".len()..];
-    if let Some(&last) = name.last() {
-        if last == b'\n' {
-            name = &name[..name.len() - 1];
+    if renamed.as_ref() != name {
+        let original = [b"refs/tags/".as_slice(), name].concat();
+        ctx.ref_renames.insert((original, target));
+    }
+
+    ctx.output.write_all(b"tag ")?;
+    ctx.output.write_all(&renamed)?;
+    ctx.output.write_all(b"\n")?;
+    for header in headers {
+        ctx.output.write_all(&header)?;
+        if let Some(mark) = crate::commit::parse_mark_number(&header) {
+            ctx.emitted_marks.insert(mark);
         }
     }
-    if !name.starts_with(b"refs/tags/") {
-        return None;
-    }
-    let mut ref_full = name.to_vec();
-    if let Some((ref old, ref new_)) = policy.tag_rename {
-        let tagname = &name[b"refs/tags/".len()..];
-        if tagname.starts_with(&old[..]) {
-            let new_full = [b"refs/tags/".as_ref(), new_, &tagname[old.len()..]].concat();
-            ref_renames.insert((name.to_vec(), new_full.clone()));
-            ref_full = new_full;
-        }
-    }
-    Some(ref_full)
+    let payload = ctx.messages.rewrite(payload, ctx.short_mapper);
+    write_data(ctx.output, &payload)
 }
 
 /// Emit at most one lightweight reset per ref, never overriding an annotated tag.

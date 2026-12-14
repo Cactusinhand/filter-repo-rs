@@ -410,7 +410,9 @@ impl Options {
             ref_policy: self.ref_policy(),
             commit_policy: self.commit_policy(),
             date_policy: self.date_policy(),
-            max_blob_size: self.max_blob_size,
+            blob_policy: crate::blob::BlobPolicy::new(self.max_blob_size),
+            message_policy: Default::default(),
+            identity_policy: Default::default(),
             export: ExportPolicy {
                 date_order: self.date_order,
                 no_data: self.no_data || auto_no_data,
@@ -606,7 +608,7 @@ mod tests {
             ..Options::default()
         };
         let plan = opts.to_rewrite_plan().unwrap();
-        assert_eq!(plan.max_blob_size, Some(1024));
+        assert_eq!(plan.blob_policy.max_size, Some(1024));
         assert!(plan.export.no_data);
 
         opts.replace_text_file = Some("rules".into());

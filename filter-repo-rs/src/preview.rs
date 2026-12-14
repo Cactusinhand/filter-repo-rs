@@ -1,9 +1,18 @@
 //! Presentation for the scoped path selector preview.
-use crate::plan::{Preview, RewritePlan};
+use crate::plan::{Preview, RewritePlan, RewriteResult};
 use serde_json::{json, Value};
 
+pub(crate) fn present(plan: &RewritePlan, result: RewriteResult) {
+    let commits = result.statistics.commits_processed;
+    if let Some(preview) = result.preview {
+        println!("{}", preview.report(plan, commits));
+    } else if !plan.output_policy.quiet {
+        eprintln!("Preview complete ({commits} commits). No history written.");
+    }
+}
+
 impl Preview {
-    pub(crate) fn report(&self, plan: &RewritePlan, commits: usize) -> Value {
+    fn report(&self, plan: &RewritePlan, commits: usize) -> Value {
         let policy = &plan.path_policy;
         let matched = if policy.invert_paths && policy.has_selectors() {
             self.total - self.selected

@@ -4,20 +4,16 @@ use std::path::Path;
 
 use crate::application::RewritePorts;
 use crate::artifacts::{self, Artifacts};
-use crate::commit::{AuthorRewriter, MailmapRewriter};
 use crate::finalize::RepositoryFinalizer;
 use crate::gitutil::git_dir;
-use crate::message::{
-    blob_regex::RegexReplacer as BlobRegexReplacer, msg_regex::RegexReplacer as MsgRegexReplacer,
-    MessageReplacer, ShortHashMapper,
-};
+use crate::identity::{AuthorRewriter, IdentityPolicy, MailmapRewriter};
+use crate::message::{MessagePolicy, ShortHashMapper};
 use crate::pipes::GitHistory;
-use crate::plan::{RewritePlan, RewriteResult};
-use crate::stream::Rewriters;
+use crate::plan::RewritePlan;
 use crate::strip_ids::StripShaLookup;
 use crate::Options;
 
-pub(crate) fn run(opts: &Options, plan: &RewritePlan) -> io::Result<RewriteResult> {
+pub(crate) fn run(opts: &Options, mut plan: RewritePlan) -> io::Result<()> {
     let target_git_dir = git_dir(&opts.target).map_err(|e| {
         io::Error::other(format!("Target {:?} is not a git repo: {e}", opts.target))
     })?;
@@ -30,13 +26,38 @@ pub(crate) fn run(opts: &Options, plan: &RewritePlan) -> io::Result<RewriteResul
     }
 
     // Validate all rule files before opening dumps or starting either subprocess.
-    let rewriters = load_rewriters(opts, &debug_dir)?;
+    if let Some(path) = &opts.replace_message_file {
+        plan.message_policy = load_rules(path, "--replace-message", MessagePolicy::from_bytes)?;
+    }
+    let previous_map = ShortHashMapper::from_debug_dir(&debug_dir)?;
+    if let Some(path) = &opts.replace_text_file {
+        plan.blob_policy = load_rules(path, "--replace-text", |bytes| {
+            crate::blob::BlobPolicy::from_bytes(plan.blob_policy.max_size, bytes)
+        })?;
+    }
+    let author_rules = |path: Option<&Path>, flag: &str| {
+        path.map(|p| AuthorRewriter::from_file(p).map_err(|e| rule_error(flag, e)))
+            .transpose()
+    };
+    plan.identity_policy = IdentityPolicy {
+        author: author_rules(opts.author_rewrite_file.as_deref(), "--author-rewrite")?,
+        committer: author_rules(
+            opts.committer_rewrite_file.as_deref(),
+            "--committer-rewrite",
+        )?,
+        email: author_rules(opts.email_rewrite_file.as_deref(), "--email-rewrite")?,
+        mailmap: opts
+            .mailmap_file
+            .as_deref()
+            .map(|path| MailmapRewriter::from_file(path).map_err(|e| rule_error("--mailmap", e)))
+            .transpose()?,
+    };
     let strip_ids = match &opts.strip_blobs_with_ids {
         Some(path) => StripShaLookup::from_path(path)
             .map_err(|e| io::Error::other(format!("failed to load --strip-blobs-with-ids: {e}")))?,
         None => StripShaLookup::empty(),
     };
-    let history = GitHistory::prepare(opts, &target_git_dir, plan)?;
+    let history = GitHistory::prepare(opts, &target_git_dir, &plan)?;
     let ports = RewritePorts {
         history: &history,
         artifacts: &Artifacts(&debug_dir),
@@ -45,76 +66,25 @@ pub(crate) fn run(opts: &Options, plan: &RewritePlan) -> io::Result<RewriteResul
             debug_dir: &debug_dir,
         },
         strip_ids: &strip_ids,
-        rewriters,
     };
-    crate::application::execute(plan, ports)
+    let result = crate::application::execute(&plan, ports, previous_map)?;
+    if plan.safety_policy.dry_run {
+        crate::preview::present(&plan, result);
+    }
+    Ok(())
 }
 
-fn load_rewriters(files: &Options, debug_dir: &Path) -> io::Result<Rewriters> {
-    let replacer = match &files.replace_message_file {
-        Some(p) => Some(
-            MessageReplacer::from_file(p)
-                .map_err(|e| io::Error::other(format!("failed to read --replace-message: {e}")))?,
-        ),
-        None => None,
-    };
-    let msg_regex_replacer: Option<MsgRegexReplacer> = match &files.replace_message_file {
-        Some(p) => MsgRegexReplacer::from_file(p)
-            .map_err(|e| io::Error::other(format!("failed to read --replace-message: {e}")))?,
-        None => None,
-    };
-    let short_hash_mapper = ShortHashMapper::from_debug_dir(debug_dir)?;
-    let content_replacer = match &files.replace_text_file {
-        Some(p) => Some(
-            MessageReplacer::from_file(p)
-                .map_err(|e| io::Error::other(format!("failed to read --replace-text: {e}")))?,
-        ),
-        None => None,
-    };
-    let content_regex_replacer: Option<BlobRegexReplacer> = match &files.replace_text_file {
-        Some(p) => BlobRegexReplacer::from_file(p)
-            .map_err(|e| io::Error::other(format!("failed to read --replace-text: {e}")))?,
-        None => None,
-    };
+fn rule_error(flag: &str, e: io::Error) -> io::Error {
+    io::Error::other(format!("failed to read {flag}: {e}"))
+}
 
-    let author_rewriter = match &files.author_rewrite_file {
-        Some(p) => Some(
-            AuthorRewriter::from_file(p)
-                .map_err(|e| io::Error::other(format!("failed to read --author-rewrite: {e}")))?,
-        ),
-        None => None,
-    };
-    let committer_rewriter =
-        match &files.committer_rewrite_file {
-            Some(p) => Some(AuthorRewriter::from_file(p).map_err(|e| {
-                io::Error::other(format!("failed to read --committer-rewrite: {e}"))
-            })?),
-            None => None,
-        };
-    let email_rewriter = match &files.email_rewrite_file {
-        Some(p) => Some(
-            AuthorRewriter::from_file(p)
-                .map_err(|e| io::Error::other(format!("failed to read --email-rewrite: {e}")))?,
-        ),
-        None => None,
-    };
-    let mailmap_rewriter = match &files.mailmap_file {
-        Some(p) => Some(
-            MailmapRewriter::from_file(p)
-                .map_err(|e| io::Error::other(format!("failed to read --mailmap: {e}")))?,
-        ),
-        None => None,
-    };
-
-    Ok(Rewriters {
-        replacer,
-        msg_regex_replacer,
-        short_hash_mapper,
-        content_replacer,
-        content_regex_replacer,
-        author_rewriter,
-        committer_rewriter,
-        email_rewriter,
-        mailmap_rewriter,
-    })
+/// Compile both passes from one snapshot, before any stream can be opened.
+fn load_rules<T>(
+    path: &Path,
+    flag: &str,
+    compile: impl FnOnce(&[u8]) -> io::Result<T>,
+) -> io::Result<T> {
+    std::fs::read(path)
+        .and_then(|bytes| compile(&bytes))
+        .map_err(|e| rule_error(flag, e))
 }

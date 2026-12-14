@@ -12,6 +12,8 @@ fn rewrite_core_has_no_cli_process_or_presentation_dependencies() {
     .unwrap();
     let files = Regex::new(r"\b(fs|File|OpenOptions|PathBuf)\b|::from_(file|debug_dir)\b").unwrap();
 
+    let engine = Regex::new(r"crate\s*::\s*(?:application|stream|stream_io|ports|tag)\b").unwrap();
+
     for module in [
         "plan",
         "ports",
@@ -23,17 +25,29 @@ fn rewrite_core_has_no_cli_process_or_presentation_dependencies() {
         "pathutil",
         "commit",
         "message",
+        "blob",
+        "identity",
+        "refs",
     ] {
         let source =
             std::fs::read_to_string(format!("{}/src/{module}.rs", env!("CARGO_MANIFEST_DIR")))
                 .unwrap();
-        // Existing public file-based rule constructors are compatibility APIs;
-        // production orchestration and the engine may never invoke them directly.
-        let has_rule_constructors = matches!(module, "commit" | "message");
+        let policy = matches!(
+            module,
+            "plan"
+                | "filechange"
+                | "pathutil"
+                | "commit"
+                | "message"
+                | "blob"
+                | "identity"
+                | "refs"
+        );
         for (idx, line) in source.lines().enumerate() {
             let code = line.split("//").next().unwrap();
-            let violation =
-                adapters.is_match(code) || (!has_rule_constructors && files.is_match(code));
+            let violation = adapters.is_match(code)
+                || files.is_match(code)
+                || (policy && engine.is_match(code));
             assert!(
                 !violation,
                 "{module}.rs:{} crosses the rewrite boundary: {line}",
