@@ -6,7 +6,9 @@ use std::thread;
 
 use colored::*;
 
-use crate::error_core::stage_error;
+pub(crate) fn stage_error(stage: &str, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{stage} failed: {err}"))
+}
 
 /// `Child` doesn't reap on drop. Attach this guard before any fallible pipe
 /// setup so even an error starting the next command can't leave a child behind.
@@ -569,9 +571,9 @@ fn collect_replace_refs(dir: &Path, replace_refs: &mut HashSet<String>) -> io::R
 /// Validate Git directory structure based on repository type
 ///
 /// Ensures that the Git directory structure matches the repository type.
-/// For bare repositories, GIT_DIR should be "." (the repository root).
-/// For non-bare repositories, GIT_DIR should be ".git" for the main worktree,
-/// or ".git/worktrees/<name>" for linked worktrees.
+/// For bare repositories, `GIT_DIR` should be `.` (the repository root).
+/// For non-bare repositories, `GIT_DIR` should be `.git` for the main worktree,
+/// or `.git/worktrees/<name>` for linked worktrees.
 ///
 /// # Arguments
 ///

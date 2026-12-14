@@ -1,0 +1,134 @@
+//! Internal rewrite failures. Keep the underlying error for callers of the
+//! application and add context only at the operation that failed.
+use std::error::Error;
+use std::{fmt, io};
+
+use crate::refs::DomainError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    OpenDumps,
+    OpenSession,
+    FlushOriginal,
+    FinishSession,
+    FlushFiltered,
+    Preview,
+    ReadMarks,
+    UpdateRefs,
+    UpdateHead,
+    WriteMaps,
+    Reset,
+    Report,
+    RemoveOrigin,
+    Cleanup,
+}
+
+impl Stage {
+    // Several operations already supply the complete diagnostic, including
+    // the specific Git command or exit status. Avoid a redundant prefix.
+    fn context(self) -> Option<&'static str> {
+        match self {
+            Self::FlushFiltered => Some("flushing debug stream"),
+            Self::Preview => Some("writing preview report"),
+            Self::ReadMarks => Some("reading target-marks"),
+            Self::UpdateRefs => Some("ref update"),
+            Self::UpdateHead => Some("HEAD update"),
+            Self::WriteMaps => Some("writing rewrite maps"),
+            Self::Report => Some("writing rewrite report"),
+            Self::OpenDumps
+            | Self::OpenSession
+            | Self::FlushOriginal
+            | Self::FinishSession
+            | Self::Reset
+            | Self::RemoveOrigin
+            | Self::Cleanup => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct AdapterError {
+    pub stage: Stage,
+    source: io::Error,
+}
+
+impl fmt::Display for AdapterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(context) = self.stage.context() {
+            write!(f, "{context} failed: ")?;
+        }
+        self.source.fmt(f)
+    }
+}
+
+impl Error for AdapterError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ApplicationError {
+    Domain(DomainError),
+    Stream(io::Error),
+    Adapter(AdapterError),
+}
+
+impl ApplicationError {
+    // Preserve raw OS errors and their cause chain for transparent failures.
+    // Contextual diagnostics already include the cause in their text.
+    pub(crate) fn into_compat_io(self) -> io::Error {
+        match self {
+            Self::Stream(source) => source,
+            Self::Adapter(AdapterError { stage, source }) if stage.context().is_none() => source,
+            other => io::Error::new(other.kind(), other.to_string()),
+        }
+    }
+
+    pub(crate) fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Domain(_) => io::ErrorKind::Other,
+            Self::Stream(err) => err.kind(),
+            Self::Adapter(err) => err.source.kind(),
+        }
+    }
+}
+
+impl fmt::Display for ApplicationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Domain(err @ DomainError::MissingCommitMark) => {
+                write!(f, "target-marks validation failed: {err}")
+            }
+            Self::Domain(err) => write!(f, "ref update failed: {err}"),
+            Self::Stream(err) => err.fmt(f),
+            Self::Adapter(err) => err.fmt(f),
+        }
+    }
+}
+
+impl Error for ApplicationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(match self {
+            Self::Domain(err) => err,
+            Self::Stream(err) => err,
+            Self::Adapter(err) => err,
+        })
+    }
+}
+
+impl From<DomainError> for ApplicationError {
+    fn from(err: DomainError) -> Self {
+        Self::Domain(err)
+    }
+}
+
+pub(crate) trait AtStage<T> {
+    fn at(self, stage: Stage) -> Result<T, ApplicationError>;
+}
+
+impl<T> AtStage<T> for io::Result<T> {
+    fn at(self, stage: Stage) -> Result<T, ApplicationError> {
+        self.map_err(|source| ApplicationError::Adapter(AdapterError { stage, source }))
+    }
+}

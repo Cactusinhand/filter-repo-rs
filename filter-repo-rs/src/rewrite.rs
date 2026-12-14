@@ -13,9 +13,9 @@ use crate::plan::RewritePlan;
 use crate::ports::RewritePorts;
 use crate::reports::Reports;
 use crate::strip_ids::StripShaLookup;
-use crate::Options;
+use crate::{FilterRepoResult, Options};
 
-pub(crate) fn run(opts: &Options, mut plan: RewritePlan) -> io::Result<()> {
+pub(crate) fn run(opts: &Options, mut plan: RewritePlan) -> FilterRepoResult<()> {
     let target_git_dir = git_dir(&opts.target).map_err(|e| {
         io::Error::other(format!("Target {:?} is not a git repo: {e}", opts.target))
     })?;

@@ -770,3 +770,19 @@ fn detect_pattern_runtime_failure_keeps_cause_chain() {
         stderr
     );
 }
+
+#[test]
+fn help_and_version_exit_before_loading_config_or_probing_git() {
+    let dir = tempfile::tempdir().unwrap();
+    for flag in ["--help", "--version"] {
+        let output = cli_command()
+            .current_dir(dir.path())
+            .env("PATH", dir.path())
+            .args([flag, "--config", "missing.toml"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flag}: {output:?}");
+        assert!(!output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+    }
+}

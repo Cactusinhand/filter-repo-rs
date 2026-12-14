@@ -1,131 +1,8 @@
-use std::fmt;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
+//! Opt-in diagnostics for preflight checks.
 use std::time::{Duration, Instant};
 
-use super::{SanityCheckContext, SanityCheckError};
-
-#[derive(Debug)]
-pub enum GitCommandError {
-    NotFound,
-    ExecutionFailed {
-        command: String,
-        stderr: String,
-        exit_code: i32,
-    },
-    Timeout {
-        command: String,
-        timeout: Duration,
-    },
-    IoError(String),
-    RetryExhausted {
-        command: String,
-        attempts: u32,
-        last_error: Box<GitCommandError>,
-    },
-}
-
-impl Clone for GitCommandError {
-    fn clone(&self) -> Self {
-        match self {
-            GitCommandError::NotFound => GitCommandError::NotFound,
-            GitCommandError::ExecutionFailed {
-                command,
-                stderr,
-                exit_code,
-            } => GitCommandError::ExecutionFailed {
-                command: command.clone(),
-                stderr: stderr.clone(),
-                exit_code: *exit_code,
-            },
-            GitCommandError::Timeout { command, timeout } => GitCommandError::Timeout {
-                command: command.clone(),
-                timeout: *timeout,
-            },
-            GitCommandError::IoError(msg) => GitCommandError::IoError(msg.clone()),
-            GitCommandError::RetryExhausted {
-                command,
-                attempts,
-                last_error,
-            } => GitCommandError::RetryExhausted {
-                command: command.clone(),
-                attempts: *attempts,
-                last_error: last_error.clone(),
-            },
-        }
-    }
-}
-
-impl fmt::Display for GitCommandError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            GitCommandError::NotFound => {
-                writeln!(f, "Git executable not found on PATH.")?;
-                writeln!(
-                    f,
-                    "Please install Git and ensure it's available in your PATH."
-                )?;
-                write!(
-                    f,
-                    "Visit https://git-scm.com/downloads for installation instructions."
-                )
-            }
-            GitCommandError::ExecutionFailed {
-                command,
-                stderr,
-                exit_code,
-            } => {
-                writeln!(f, "Git command failed: {}", command)?;
-                writeln!(f, "Exit code: {}", exit_code)?;
-                if !stderr.is_empty() {
-                    write!(f, "Error output: {}", stderr)
-                } else {
-                    write!(f, "No error output available.")
-                }
-            }
-            GitCommandError::Timeout { command, timeout } => {
-                writeln!(f, "Git command timed out after {:?}: {}", timeout, command)?;
-                writeln!(f, "The operation may be taking longer than expected.")?;
-                write!(
-                    f,
-                    "Consider checking your repository size or network connectivity."
-                )
-            }
-            GitCommandError::IoError(msg) => {
-                write!(f, "IO error during Git command execution: {}", msg)
-            }
-            GitCommandError::RetryExhausted {
-                command,
-                attempts,
-                last_error,
-            } => {
-                writeln!(
-                    f,
-                    "Git command failed after {} attempts: {}",
-                    attempts, command
-                )?;
-                write!(f, "Last error: {}", last_error)
-            }
-        }
-    }
-}
-
-impl std::error::Error for GitCommandError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            GitCommandError::RetryExhausted { last_error, .. } => Some(last_error.as_ref()),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for GitCommandError {
-    fn from(err: io::Error) -> Self {
-        GitCommandError::IoError(err.to_string())
-    }
-}
+use super::preflight::{Check, Event};
+use super::{GitCommandError, SanityCheckContext, SanityCheckError};
 
 pub struct DebugOutputManager {
     enabled: bool,
@@ -486,196 +363,48 @@ impl DebugOutputManager {
     }
 }
 
-pub struct GitCommandExecutor {
-    repo_path: PathBuf,
-    default_timeout: Duration,
-    default_retry_count: u32,
-}
-
-impl GitCommandExecutor {
-    pub fn new(repo_path: &Path) -> Self {
-        GitCommandExecutor {
-            repo_path: repo_path.to_path_buf(),
-            default_timeout: Duration::from_secs(30),
-            default_retry_count: 3,
-        }
-    }
-
-    pub fn with_settings(repo_path: &Path, timeout: Duration, retry_count: u32) -> Self {
-        GitCommandExecutor {
-            repo_path: repo_path.to_path_buf(),
-            default_timeout: timeout,
-            default_retry_count: retry_count,
-        }
-    }
-
-    pub fn run_command(&self, args: &[&str]) -> Result<String, GitCommandError> {
-        self.run_command_with_timeout(args, self.default_timeout)
-    }
-
-    pub fn run_command_with_timeout(
-        &self,
-        args: &[&str],
-        timeout: Duration,
-    ) -> Result<String, GitCommandError> {
-        self.check_git_availability()?;
-        let command_str = format!("git -C {} {}", self.repo_path.display(), args.join(" "));
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(&self.repo_path);
-        for arg in args {
-            cmd.arg(arg);
-        }
-        let start_time = Instant::now();
-        let result = self.execute_with_timeout(cmd, timeout);
-        match result {
-            Ok(output) => {
-                if output.status.success() {
-                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-                } else {
-                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                    let exit_code = output.status.code().unwrap_or(-1);
-                    Err(GitCommandError::ExecutionFailed {
-                        command: command_str,
-                        stderr,
-                        exit_code,
-                    })
-                }
-            }
-            Err(e) => {
-                if start_time.elapsed() >= timeout {
-                    Err(GitCommandError::Timeout {
-                        command: command_str,
-                        timeout,
-                    })
-                } else {
-                    Err(GitCommandError::IoError(e.to_string()))
-                }
-            }
-        }
-    }
-
-    pub fn run_command_with_retry(
-        &self,
-        args: &[&str],
-        max_retries: u32,
-    ) -> Result<String, GitCommandError> {
-        let mut last_error = None;
-        let mut backoff_ms = 100;
-        for attempt in 1..=max_retries {
-            match self.run_command_with_timeout(args, self.default_timeout) {
-                Ok(output) => return Ok(output),
-                Err(e) => {
-                    last_error = Some(e);
-                    if let Some(ref err) = last_error {
-                        match err {
-                            GitCommandError::NotFound => break,
-                            GitCommandError::ExecutionFailed { exit_code, .. } => {
-                                if *exit_code == 128 || *exit_code == 129 {
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if attempt < max_retries {
-                        thread::sleep(Duration::from_millis(backoff_ms));
-                        backoff_ms = (backoff_ms * 2).min(5000);
-                    }
-                }
-            }
-        }
-        let command_str = format!("git -C {} {}", self.repo_path.display(), args.join(" "));
-        Err(GitCommandError::RetryExhausted {
-            command: command_str,
-            attempts: max_retries,
-            last_error: Box::new(last_error.unwrap_or_else(|| {
-                GitCommandError::IoError(format!("no error captured (max_retries={})", max_retries))
-            })),
-        })
-    }
-
-    pub fn run_command_with_default_retry(&self, args: &[&str]) -> Result<String, GitCommandError> {
-        self.run_command_with_retry(args, self.default_retry_count)
-    }
-
-    pub fn check_git_availability(&self) -> Result<(), GitCommandError> {
-        match Command::new("git").arg("--version").output() {
-            Ok(output) => {
-                if output.status.success() {
-                    Ok(())
-                } else {
-                    Err(GitCommandError::NotFound)
-                }
-            }
-            Err(_) => Err(GitCommandError::NotFound),
-        }
-    }
-
-    fn execute_with_timeout(
-        &self,
-        mut cmd: Command,
-        timeout: Duration,
-    ) -> Result<std::process::Output, io::Error> {
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let mut stdout_reader = child.stdout.take().map(crate::gitutil::spawn_reader);
-        let mut stderr_reader = child.stderr.take().map(crate::gitutil::spawn_reader);
-        let start_time = Instant::now();
-        loop {
-            match child.try_wait()? {
-                Some(status) => {
-                    let stdout =
-                        crate::gitutil::join_optional_reader(stdout_reader.take(), "stdout")?;
-                    let stderr =
-                        crate::gitutil::join_optional_reader(stderr_reader.take(), "stderr")?;
-                    return Ok(std::process::Output {
-                        status,
-                        stdout,
-                        stderr,
-                    });
-                }
-                None => {
-                    if start_time.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ =
-                            crate::gitutil::join_optional_reader(stdout_reader.take(), "stdout");
-                        let _ =
-                            crate::gitutil::join_optional_reader(stderr_reader.take(), "stderr");
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "Command timed out"));
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
+impl Check {
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Marker => ("already_ran_detection", "Checking already ran detection"),
+            Self::Sensitive => (
+                "sensitive_mode_validation",
+                "Validating sensitive mode options",
+            ),
+            Self::Repository => ("quick_repo_checks", "Validating target git repository"),
+            Self::Worktree => (
+                "early_worktree_checks",
+                "Running quick worktree checks on target (cleanliness/untracked)",
+            ),
+            Self::Layout => ("git_dir_structure", "Checking Git directory structure"),
+            Self::References => ("reference_conflicts", "Checking reference conflicts"),
+            Self::Reflogs => ("reflog_entries", "Checking reflog entries"),
+            Self::Unpushed => ("unpushed_changes", "Checking unpushed changes"),
+            Self::Packing => (
+                "freshly_packed",
+                "Checking repository freshness (object packing)",
+            ),
+            Self::Remotes => ("remote_configuration", "Checking remote configuration"),
+            Self::Stash => ("stash_presence", "Checking stash presence"),
+            Self::Tracked => (
+                "working_tree_cleanliness",
+                "Checking working tree cleanliness",
+            ),
+            Self::Untracked => ("untracked_files", "Checking untracked files"),
+            Self::Worktrees => ("worktree_count", "Checking worktree count"),
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::GitCommandExecutor;
-    use std::path::Path;
-    use std::process::Command;
-    use std::time::Duration;
-
-    #[cfg(unix)]
-    #[test]
-    fn execute_with_timeout_drains_stdout_while_child_is_running() {
-        let executor = GitCommandExecutor::new(Path::new("."));
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(
-            "i=0; while [ \"$i\" -lt 80000 ]; do printf '0123456789abcdef\\n'; i=$((i + 1)); done",
-        );
-
-        let output = executor
-            .execute_with_timeout(cmd, Duration::from_secs(30))
-            .expect("large stdout command should finish without pipe backpressure timeout");
-
-        assert!(output.status.success(), "child command should succeed");
-        assert!(
-            output.stdout.len() > 1024 * 1024,
-            "expected large stdout capture, got {} bytes",
-            output.stdout.len()
-        );
+impl DebugOutputManager {
+    pub(super) fn observe(&self, event: Event<'_>) {
+        match event {
+            Event::Start => self.log_message("Starting preflight checks"),
+            Event::Checking(check) => self.log_message(check.labels().1),
+            // The command logger has already reported count-objects failures.
+            Event::Checked(Check::Packing, Err(SanityCheckError::IoError(_))) => {}
+            Event::Checked(check, result) => self.log_sanity_check(check.labels().0, result),
+            Event::ReadingSnapshot => self.log_message("Creating sanity check context"),
+        }
     }
 }

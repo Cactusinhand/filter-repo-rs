@@ -1,7 +1,55 @@
 //! Pure ref naming, update validation, and HEAD selection.
 use std::borrow::Cow;
 
-use crate::plan::{RefChanges, RefMap, RefPolicy, RefSnapshot, RefUpdates};
+use crate::plan::{CommitMap, RefChanges, RefMap, RefPolicy, RefSnapshot, RefUpdates, TargetMarks};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DomainError {
+    MissingCommitMark,
+    MissingReplacement,
+    EmptyResetTarget,
+    MissingResetMark,
+}
+
+impl std::fmt::Display for DomainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MissingCommitMark => "missing commit mark",
+            Self::MissingReplacement => "ref rename failed: missing replacement ref",
+            Self::EmptyResetTarget => "empty ref update target",
+            Self::MissingResetMark => "missing target mark for ref update",
+        })
+    }
+}
+
+impl std::error::Error for DomainError {}
+
+pub(crate) enum ResetTarget<'a> {
+    Object(Vec<u8>),
+    Revision(&'a [u8]),
+}
+
+/// Only a named revision needs a repository lookup.
+pub(crate) fn reset_target<'a>(
+    target: &'a [u8],
+    marks: &TargetMarks,
+) -> Result<ResetTarget<'a>, DomainError> {
+    if target.is_empty() {
+        return Err(DomainError::EmptyResetTarget);
+    }
+    if let Some(mark) = target.strip_prefix(b":") {
+        let oid = std::str::from_utf8(mark)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .and_then(|number| marks.get(&number))
+            .ok_or(DomainError::MissingResetMark)?;
+        return Ok(ResetTarget::Object(oid.to_vec()));
+    }
+    if matches!(target.len(), 40 | 64) && target.iter().all(u8::is_ascii_hexdigit) {
+        return Ok(ResetTarget::Object(target.to_ascii_lowercase()));
+    }
+    Ok(ResetTarget::Revision(target))
+}
 
 const HEADS: &[u8] = b"refs/heads/";
 const TAGS: &[u8] = b"refs/tags/";
@@ -39,7 +87,7 @@ impl RefUpdates {
         &mut self,
         before: &RefSnapshot,
         renames: &RefMap,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), DomainError> {
         for (old, new) in renames {
             if old == new || !before.contains_key(String::from_utf8_lossy(old).as_ref()) {
                 continue;
@@ -47,7 +95,7 @@ impl RefUpdates {
             if !before.contains_key(String::from_utf8_lossy(new).as_ref())
                 && !self.set.contains_key(new)
             {
-                return Err("ref rename failed: missing replacement ref");
+                return Err(DomainError::MissingReplacement);
             }
             self.delete.push(old.clone());
         }
@@ -71,6 +119,23 @@ impl RefUpdates {
 }
 
 impl RefChanges {
+    /// Resolve all retained commits before the first ref mutation. Only a
+    /// pruned commit has no destination, a missing import mark is an error.
+    pub(crate) fn resolve_commits(
+        &mut self,
+        marks: &TargetMarks,
+    ) -> Result<CommitMap, DomainError> {
+        std::mem::take(&mut self.commit_pairs)
+            .into_iter()
+            .map(|(old, mark)| {
+                let target = mark
+                    .map(|n| marks.get(&n).cloned().ok_or(DomainError::MissingCommitMark))
+                    .transpose()?;
+                Ok((old, target))
+            })
+            .collect()
+    }
+
     /// If the current branch still exists, leave HEAD alone. Otherwise prefer
     /// its explicit rename, then a rewritten branch, then a deterministic fallback.
     pub(crate) fn head_target<'a>(

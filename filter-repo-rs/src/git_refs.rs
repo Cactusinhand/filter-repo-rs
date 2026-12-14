@@ -3,8 +3,8 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use crate::error_core::stage_error;
 use crate::gitutil;
+use crate::gitutil::stage_error;
 use crate::migrate;
 use crate::plan::{RefSnapshot, RefUpdates};
 use crate::ports::RefStore;

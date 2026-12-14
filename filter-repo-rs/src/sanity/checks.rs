@@ -1,46 +1,130 @@
+//! Pure preflight rules. The caller supplies a snapshot and the observations
+//! that are only needed after cheap checks have passed.
 use std::collections::HashMap;
-use std::io;
-use std::path::Path;
-
 use unicode_normalization::UnicodeNormalization;
 
-use super::{
-    ConflictType, GitCommandError, GitCommandExecutor, SanityCheckContext, SanityCheckError,
-    UnpushedBranch,
-};
-use crate::gitutil;
+use crate::preflight_error::{ConflictType, SanityCheckError, UnpushedBranch};
 
-pub(super) fn check_git_dir_structure_with_context(
-    ctx: &SanityCheckContext,
-) -> Result<(), SanityCheckError> {
-    if gitutil::validate_git_dir_structure(&ctx.repo_path, ctx.is_bare).is_err() {
-        let git_dir = gitutil::git_dir(&ctx.repo_path).map_err(SanityCheckError::from)?;
-        let actual = if ctx.is_bare {
-            git_dir.display().to_string()
-        } else {
-            git_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("unknown")
-                .to_string()
-        };
-        let expected = if ctx.is_bare { "." } else { ".git" }.to_string();
+/// Only the facts shared by the ref and freshness checks. In particular
+/// neither the repository path nor remote URLs enter the rules.
+#[derive(Default)]
+pub(super) struct RepositorySnapshot {
+    pub is_bare: bool,
+    pub ignore_case: bool,
+    pub precompose_unicode: bool,
+    pub refs: HashMap<String, String>,
+    pub replace_refs_count: usize,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SensitiveInputs {
+    pub override_stream: bool,
+    pub custom_source: Option<String>,
+    pub custom_target: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SensitiveConflict {
+    Stream,
+    Source(String),
+    Target(String),
+}
+
+impl SensitiveInputs {
+    pub fn validate(&self) -> Result<(), SensitiveConflict> {
+        if self.override_stream {
+            return Err(SensitiveConflict::Stream);
+        }
+        if let Some(source) = &self.custom_source {
+            return Err(SensitiveConflict::Source(source.clone()));
+        }
+        if let Some(target) = &self.custom_target {
+            return Err(SensitiveConflict::Target(target.clone()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Worktree {
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
+impl Worktree {
+    pub fn validate(self) -> Result<(), SanityCheckError> {
+        if self.staged || self.unstaged {
+            return Err(SanityCheckError::WorkingTreeNotClean {
+                staged_dirty: self.staged,
+                unstaged_dirty: self.unstaged,
+            });
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn untracked(files: Vec<String>) -> Result<(), SanityCheckError> {
+    if files.is_empty() {
+        Ok(())
+    } else {
+        Err(SanityCheckError::UntrackedFiles { files })
+    }
+}
+
+pub(super) fn remotes(remotes: Vec<String>) -> Result<(), SanityCheckError> {
+    if remotes.is_empty() || remotes == ["origin"] {
+        return Ok(());
+    }
+    Err(SanityCheckError::InvalidRemotes { remotes })
+}
+
+pub(super) fn worktrees(count: usize) -> Result<(), SanityCheckError> {
+    if count > 1 {
+        Err(SanityCheckError::MultipleWorktrees { count })
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn stash(present: bool) -> Result<(), SanityCheckError> {
+    if present {
+        Err(SanityCheckError::StashedChanges)
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn reflogs(entries: Vec<(String, usize)>) -> Result<(), SanityCheckError> {
+    let problematic_reflogs: Vec<_> = entries
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .collect();
+    if problematic_reflogs.is_empty() {
+        Ok(())
+    } else {
+        Err(SanityCheckError::ReflogTooManyEntries {
+            problematic_reflogs,
+        })
+    }
+}
+
+pub(super) fn structure(is_bare: bool, mismatch: Option<String>) -> Result<(), SanityCheckError> {
+    if let Some(actual) = mismatch {
+        let expected = if is_bare { "." } else { ".git" }.to_string();
         return Err(SanityCheckError::GitDirStructure {
             expected,
             actual,
-            is_bare: ctx.is_bare,
+            is_bare,
         });
     }
     Ok(())
 }
 
-pub(super) fn check_reference_conflicts_with_context(
-    ctx: &SanityCheckContext,
-) -> Result<(), SanityCheckError> {
-    if ctx.config.ignore_case {
+pub(super) fn reference_conflicts(ctx: &RepositorySnapshot) -> Result<(), SanityCheckError> {
+    if ctx.ignore_case {
         check_case_insensitive_conflicts(&ctx.refs)?;
     }
-    if ctx.config.precompose_unicode {
+    if ctx.precompose_unicode {
         check_unicode_normalization_conflicts(&ctx.refs)?;
     }
     Ok(())
@@ -49,327 +133,85 @@ pub(super) fn check_reference_conflicts_with_context(
 pub(super) fn check_case_insensitive_conflicts(
     refs: &HashMap<String, String>,
 ) -> Result<(), SanityCheckError> {
-    let mut case_groups: HashMap<String, Vec<String>> = HashMap::new();
-    for refname in refs.keys() {
-        let lowercase = refname.to_lowercase();
-        case_groups
-            .entry(lowercase)
-            .or_default()
-            .push(refname.clone());
-    }
-    let mut conflicts = Vec::new();
-    for (normalized, group) in case_groups {
-        if group.len() > 1 {
-            conflicts.push((normalized, group));
-        }
-    }
-    if !conflicts.is_empty() {
-        return Err(SanityCheckError::ReferenceConflict {
-            conflict_type: ConflictType::CaseInsensitive,
-            conflicts,
-        });
-    }
-    Ok(())
+    conflicts(refs, ConflictType::CaseInsensitive, |name| {
+        name.to_lowercase()
+    })
 }
 
 pub(super) fn check_unicode_normalization_conflicts(
     refs: &HashMap<String, String>,
 ) -> Result<(), SanityCheckError> {
-    let mut normalization_groups: HashMap<String, Vec<String>> = HashMap::new();
-    for refname in refs.keys() {
-        let normalized: String = refname.nfc().collect();
-        normalization_groups
-            .entry(normalized)
-            .or_default()
-            .push(refname.clone());
+    conflicts(refs, ConflictType::UnicodeNormalization, |name| {
+        name.nfc().collect()
+    })
+}
+
+fn conflicts(
+    refs: &HashMap<String, String>,
+    conflict_type: ConflictType,
+    normalize: impl Fn(&str) -> String,
+) -> Result<(), SanityCheckError> {
+    let mut groups: HashMap<String, Vec<&str>> = HashMap::new();
+    for name in refs.keys() {
+        groups.entry(normalize(name)).or_default().push(name);
     }
-    let mut conflicts = Vec::new();
-    for (normalized, group) in normalization_groups {
-        if group.len() > 1 {
-            conflicts.push((normalized, group));
-        }
-    }
-    if !conflicts.is_empty() {
-        return Err(SanityCheckError::ReferenceConflict {
-            conflict_type: ConflictType::UnicodeNormalization,
+    let conflicts: Vec<_> = groups
+        .into_iter()
+        .filter(|(_, names)| names.len() > 1)
+        .map(|(key, names)| (key, names.into_iter().map(str::to_owned).collect()))
+        .collect();
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(SanityCheckError::ReferenceConflict {
+            conflict_type,
             conflicts,
-        });
+        })
     }
-    Ok(())
 }
 
-pub(super) fn check_reflog_entries_with_context(
-    ctx: &SanityCheckContext,
-) -> Result<(), SanityCheckError> {
-    let reflogs = gitutil::list_all_reflogs(&ctx.repo_path).map_err(SanityCheckError::from)?;
-    if reflogs.is_empty() {
+pub(super) fn unpushed_changes(ctx: &RepositorySnapshot) -> Result<(), SanityCheckError> {
+    const ORIGIN: &str = "refs/remotes/origin/";
+    if ctx.is_bare || !ctx.refs.keys().any(|name| name.starts_with(ORIGIN)) {
         return Ok(());
     }
-    let mut problematic_reflogs = Vec::new();
-    for reflog_name in &reflogs {
-        let entries = gitutil::get_reflog_entries(&ctx.repo_path, reflog_name)
-            .map_err(SanityCheckError::from)?;
-        if entries.len() > 1 {
-            problematic_reflogs.push((reflog_name.clone(), entries.len()));
-        }
-    }
-    if !problematic_reflogs.is_empty() {
-        return Err(SanityCheckError::ReflogTooManyEntries {
-            problematic_reflogs,
-        });
-    }
-    Ok(())
-}
 
-pub(super) fn check_unpushed_changes_with_context(
-    ctx: &SanityCheckContext,
-) -> Result<(), SanityCheckError> {
-    if ctx.is_bare {
-        return Ok(());
-    }
-    let branch_mappings = build_branch_mappings(&ctx.refs)?;
-    if branch_mappings.remote_branches.is_empty() {
-        return Ok(());
-    }
+    // The snapshot is already indexed by full ref name. Only copy names and
+    // object IDs for branches that need to appear in the failure report.
     let mut unpushed_branches = Vec::new();
-    for (local_branch, local_hash) in &branch_mappings.local_branches {
-        let remote_branch = format!(
-            "refs/remotes/origin/{}",
-            local_branch
-                .strip_prefix("refs/heads/")
-                .unwrap_or(local_branch)
-        );
-        if let Some(remote_hash) = branch_mappings.remote_branches.get(&remote_branch) {
-            if local_hash != remote_hash {
-                unpushed_branches.push(UnpushedBranch {
-                    branch_name: local_branch.clone(),
-                    local_hash: local_hash.clone(),
-                    remote_hash: Some(remote_hash.clone()),
-                });
-            }
-        } else {
+    for (branch, local_hash) in &ctx.refs {
+        let Some(name) = branch.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        let remote_hash = ctx.refs.get(&format!("{ORIGIN}{name}"));
+        if remote_hash != Some(local_hash) {
             unpushed_branches.push(UnpushedBranch {
-                branch_name: local_branch.clone(),
+                branch_name: branch.clone(),
                 local_hash: local_hash.clone(),
-                remote_hash: None,
+                remote_hash: remote_hash.cloned(),
             });
         }
     }
-    if !unpushed_branches.is_empty() {
-        return Err(SanityCheckError::UnpushedChanges { unpushed_branches });
+    if unpushed_branches.is_empty() {
+        Ok(())
+    } else {
+        Err(SanityCheckError::UnpushedChanges { unpushed_branches })
     }
-    Ok(())
 }
 
-pub(super) fn check_replace_refs_in_loose_objects_with_context(
-    ctx: &SanityCheckContext,
+pub(super) fn freshly_packed(
+    replace_refs_count: usize,
     packs: usize,
     loose_count: usize,
-) -> bool {
-    let replace_refs = &ctx.replace_refs;
-    if replace_refs.is_empty() {
-        return (packs == 1 && loose_count == 0) || (packs == 0 && loose_count < 100);
-    }
-    if loose_count <= replace_refs.len() {
-        return (packs <= 1) || (packs == 0 && 0 < 100);
-    }
-    let non_replace_loose_count = loose_count.saturating_sub(replace_refs.len());
-    (packs == 1 && non_replace_loose_count == 0) || (packs == 0 && non_replace_loose_count < 100)
-}
-
-pub(super) fn check_remote_configuration_with_context(
-    ctx: &SanityCheckContext,
 ) -> Result<(), SanityCheckError> {
-    let executor = GitCommandExecutor::new(&ctx.repo_path);
-    let remotes = match executor.run_command(&["remote"]) {
-        Ok(output) => output,
-        Err(GitCommandError::ExecutionFailed { stderr, .. }) if stderr.is_empty() => String::new(),
-        Err(e) => {
-            return Err(SanityCheckError::IoError(io::Error::other(format!(
-                "Failed to get remote configuration: {e}"
-            ))));
-        }
-    };
-    let remote_trim = remotes.trim();
-    if remote_trim != "origin" && !remote_trim.is_empty() {
-        let remote_list: Vec<String> = remotes.lines().map(|s| s.trim().to_string()).collect();
-        return Err(SanityCheckError::InvalidRemotes {
-            remotes: remote_list,
-        });
-    }
-    Ok(())
-}
-
-pub(super) fn check_stash_presence_with_context(
-    ctx: &SanityCheckContext,
-) -> Result<(), SanityCheckError> {
-    let executor = GitCommandExecutor::new(&ctx.repo_path);
-    match executor.run_command(&["rev-parse", "--verify", "--quiet", "refs/stash"]) {
-        Ok(_) => Err(SanityCheckError::StashedChanges),
-        Err(GitCommandError::ExecutionFailed { exit_code, .. }) if exit_code != 0 => Ok(()),
-        Err(e) => Err(SanityCheckError::IoError(io::Error::other(format!(
-            "Failed to check stash status: {e}"
-        )))),
-    }
-}
-
-pub(super) fn check_working_tree_cleanliness_with_context(
-    ctx: &SanityCheckContext,
-) -> Result<(), SanityCheckError> {
-    let executor = GitCommandExecutor::new(&ctx.repo_path);
-    let staged_dirty = match executor.run_command(&["diff", "--staged", "--quiet"]) {
-        Ok(_) => false,
-        Err(GitCommandError::ExecutionFailed { exit_code: 1, .. }) => true,
-        Err(e) => {
-            return Err(SanityCheckError::IoError(io::Error::other(format!(
-                "Failed to check staged changes: {e}"
-            ))));
-        }
-    };
-    let unstaged_dirty = match executor.run_command(&["diff", "--quiet"]) {
-        Ok(_) => false,
-        Err(GitCommandError::ExecutionFailed { exit_code: 1, .. }) => true,
-        Err(e) => {
-            return Err(SanityCheckError::IoError(io::Error::other(format!(
-                "Failed to check unstaged changes: {e}"
-            ))));
-        }
-    };
-    if staged_dirty || unstaged_dirty {
-        return Err(SanityCheckError::WorkingTreeNotClean {
-            staged_dirty,
-            unstaged_dirty,
-        });
-    }
-    Ok(())
-}
-
-pub(super) fn check_untracked_files_with_context(
-    ctx: &SanityCheckContext,
-) -> Result<(), SanityCheckError> {
-    if ctx.is_bare {
+    // Replace refs account for loose objects even in a freshly packed clone.
+    let other_loose = loose_count.saturating_sub(replace_refs_count);
+    if (packs == 1 && other_loose == 0) || (packs == 0 && other_loose < 100) {
         return Ok(());
     }
-    let executor = GitCommandExecutor::new(&ctx.repo_path);
-    match executor.run_command(&["ls-files", "-o", "--exclude-standard", "--directory"]) {
-        Ok(output) => {
-            let untracked_files: Vec<String> = output
-                .lines()
-                .map(|line| line.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
-            if !untracked_files.is_empty() {
-                return Err(SanityCheckError::UntrackedFiles {
-                    files: untracked_files,
-                });
-            }
-        }
-        Err(GitCommandError::ExecutionFailed { .. }) => {}
-        Err(e) => {
-            return Err(SanityCheckError::IoError(io::Error::other(format!(
-                "Failed to check untracked files: {e}"
-            ))));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn check_worktree_count_with_context(
-    ctx: &SanityCheckContext,
-) -> Result<(), SanityCheckError> {
-    let executor = GitCommandExecutor::new(&ctx.repo_path);
-    match executor.run_command(&["worktree", "list"]) {
-        Ok(output) => {
-            let worktree_count = output.lines().count();
-            if worktree_count > 1 {
-                return Err(SanityCheckError::MultipleWorktrees {
-                    count: worktree_count,
-                });
-            }
-        }
-        Err(GitCommandError::ExecutionFailed { .. }) => {}
-        Err(e) => {
-            return Err(SanityCheckError::IoError(io::Error::other(format!(
-                "Failed to check worktree count: {e}"
-            ))));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn quick_repo_checks(target: &Path) -> Result<(), SanityCheckError> {
-    let _ = gitutil::git_dir(target).map_err(SanityCheckError::from)?;
-    Ok(())
-}
-
-pub(super) fn early_worktree_checks(dir: &Path) -> Result<(), SanityCheckError> {
-    let is_bare = gitutil::is_bare_repository(dir).unwrap_or(false);
-    if is_bare {
-        return Ok(());
-    }
-    let executor = GitCommandExecutor::new(dir);
-    let staged_dirty = match executor.run_command(&["diff", "--staged", "--quiet"]) {
-        Ok(_) => false,
-        Err(GitCommandError::ExecutionFailed { exit_code: 1, .. }) => true,
-        Err(e) => {
-            return Err(SanityCheckError::IoError(io::Error::other(format!(
-                "Failed to check staged changes: {e}"
-            ))));
-        }
-    };
-    let unstaged_dirty = match executor.run_command(&["diff", "--quiet"]) {
-        Ok(_) => false,
-        Err(GitCommandError::ExecutionFailed { exit_code: 1, .. }) => true,
-        Err(e) => {
-            return Err(SanityCheckError::IoError(io::Error::other(format!(
-                "Failed to check unstaged changes: {e}"
-            ))));
-        }
-    };
-    if staged_dirty || unstaged_dirty {
-        return Err(SanityCheckError::WorkingTreeNotClean {
-            staged_dirty,
-            unstaged_dirty,
-        });
-    }
-    match executor.run_command(&["ls-files", "-o", "--exclude-standard", "--directory"]) {
-        Ok(output) => {
-            let files: Vec<String> = output
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
-            if !files.is_empty() {
-                return Err(SanityCheckError::UntrackedFiles { files });
-            }
-        }
-        Err(GitCommandError::ExecutionFailed { .. }) => {}
-        Err(e) => {
-            return Err(SanityCheckError::IoError(io::Error::other(format!(
-                "Failed to check untracked files: {e}"
-            ))));
-        }
-    }
-    Ok(())
-}
-
-pub(super) struct BranchMappings {
-    pub(super) local_branches: HashMap<String, String>,
-    pub(super) remote_branches: HashMap<String, String>,
-}
-
-pub(super) fn build_branch_mappings(refs: &HashMap<String, String>) -> io::Result<BranchMappings> {
-    let mut local_branches = HashMap::new();
-    let mut remote_branches = HashMap::new();
-    for (refname, hash) in refs {
-        if refname.starts_with("refs/heads/") {
-            local_branches.insert(refname.clone(), hash.clone());
-        } else if refname.starts_with("refs/remotes/origin/") {
-            remote_branches.insert(refname.clone(), hash.clone());
-        }
-    }
-    Ok(BranchMappings {
-        local_branches,
-        remote_branches,
+    Err(SanityCheckError::NotFreshlyPacked {
+        packs,
+        loose_count,
+        replace_refs_count,
     })
 }

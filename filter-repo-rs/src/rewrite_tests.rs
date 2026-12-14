@@ -9,6 +9,8 @@ use crate::plan::{
     RewriteResult, TargetMarks,
 };
 use crate::ports::*;
+use crate::refs::DomainError;
+use crate::rewrite_error::{ApplicationError, Stage};
 use crate::Options;
 
 // The reset also ends the preceding commit: replay it without duplicating
@@ -338,6 +340,7 @@ fn truncated_export_aborts_without_finishing_or_publishing() {
         ..Default::default()
     };
     let err = execute(&plan(), memory.ports(), None).unwrap_err();
+    assert!(matches!(err, ApplicationError::Stream(_)));
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     assert_eq!(*memory.stages.borrow(), ["open", "abort"]);
 }
@@ -385,6 +388,18 @@ fn publication_stops_at_the_first_failed_stage() {
             ..Default::default()
         };
         let err = execute(&rename_plan(), memory.ports(), None).unwrap_err();
+        let expected = match *stage {
+            "marks" => Stage::ReadMarks,
+            "snapshot" | "refs" => Stage::UpdateRefs,
+            "head" | "set_head" => Stage::UpdateHead,
+            "maps" => Stage::WriteMaps,
+            "reset" => Stage::Reset,
+            "report" => Stage::Report,
+            "origin" => Stage::RemoveOrigin,
+            "gc" => Stage::Cleanup,
+            _ => unreachable!(),
+        };
+        assert!(matches!(&err, ApplicationError::Adapter(adapter) if adapter.stage == expected));
         assert!(
             err.to_string()
                 .contains(&format!("injected {stage} failure")),
@@ -407,6 +422,10 @@ fn missing_mark_fails_before_touching_refs_but_preview_never_reads_marks() {
     };
     let mut plan = rename_plan();
     let err = execute(&plan, memory.ports(), None).unwrap_err();
+    assert!(matches!(
+        err,
+        ApplicationError::Domain(DomainError::MissingCommitMark)
+    ));
     assert_eq!(
         err.to_string(),
         "target-marks validation failed: missing commit mark"
@@ -475,6 +494,10 @@ fn empty_reset_target_never_reaches_revision_resolution_or_mutation() {
     };
     let err = crate::finalize::publish(&plan(), &memory.ports(), changes, RewriteResult::default())
         .unwrap_err();
+    assert!(matches!(
+        err,
+        ApplicationError::Domain(DomainError::EmptyResetTarget)
+    ));
     assert_eq!(
         err.to_string(),
         "ref update failed: empty ref update target"
@@ -574,4 +597,34 @@ tag release/1\nfrom :2\ndata 9\nreview-7\nreset refs/heads/next\ndone\n"
     assert_eq!(updates.set[b"refs/heads/next".as_slice()], vec![b'f'; 40]);
     assert_eq!(updates.delete, [b"refs/heads/main".to_vec()]);
     assert_eq!(memory.head.take().as_deref(), Some("refs/heads/next"));
+}
+
+#[test]
+fn typed_failure_keeps_its_cause_and_the_public_io_diagnostic() {
+    use crate::rewrite_error::AtStage;
+    use crate::FilterRepoError;
+    use std::error::Error;
+
+    let failed = || Err::<(), _>(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+    let err = failed().at(Stage::WriteMaps).unwrap_err();
+    let source = err.source().unwrap().source().unwrap();
+    assert_eq!(
+        source.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let public = FilterRepoError::from(err);
+    let FilterRepoError::Io(inner) = public else {
+        panic!("expected public I/O failure")
+    };
+    assert_eq!(inner.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(inner.to_string(), "writing rewrite maps failed: denied");
+    assert!(inner.source().is_none());
+
+    let os_error = io::Error::from_raw_os_error(2);
+    let err = Err::<(), _>(os_error).at(Stage::OpenSession).unwrap_err();
+    let public = FilterRepoError::from(err);
+    let FilterRepoError::Io(inner) = public else {
+        panic!("expected transparent I/O failure")
+    };
+    assert_eq!(inner.raw_os_error(), Some(2));
 }

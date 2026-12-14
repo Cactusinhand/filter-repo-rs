@@ -3,10 +3,7 @@ use std::fmt;
 use std::io;
 
 use crate::preflight_error::SanityCheckError;
-
-pub(crate) fn stage_error(stage: &str, err: io::Error) -> io::Error {
-    io::Error::new(err.kind(), format!("{stage} failed: {err}"))
-}
+use crate::rewrite_error::ApplicationError;
 
 /// Top-level error type for filter-repo-rs operations.
 ///
@@ -48,6 +45,12 @@ impl StdError for FilterRepoError {
             FilterRepoError::Detect { source, .. } => Some(source),
             FilterRepoError::Exit(_) => None,
         }
+    }
+}
+
+impl From<ApplicationError> for FilterRepoError {
+    fn from(err: ApplicationError) -> Self {
+        Self::Io(err.into_compat_io())
     }
 }
 

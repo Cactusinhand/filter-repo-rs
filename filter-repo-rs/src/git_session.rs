@@ -2,7 +2,7 @@
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process::{ChildStdin, ChildStdout, Command};
 
-use crate::error_core::stage_error;
+use crate::gitutil::stage_error;
 use crate::gitutil::ChildGuard;
 use crate::ports::{ImportChannel, RewriteSession, RewriteStreams};
 

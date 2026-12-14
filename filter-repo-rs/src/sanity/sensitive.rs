@@ -1,3 +1,7 @@
+//! Translate compatibility options and report the original CLI spelling.
+use std::path::Path;
+
+use super::checks::{SensitiveConflict, SensitiveInputs};
 use super::SanityCheckError;
 use crate::opts::Options;
 
@@ -5,43 +9,41 @@ pub struct SensitiveModeValidator;
 
 impl SensitiveModeValidator {
     pub fn validate_options(opts: &Options) -> Result<(), SanityCheckError> {
-        if !opts.sensitive {
-            return Ok(());
-        }
-        if opts.force {
-            return Ok(());
-        }
-        Self::check_stream_override_compatibility(opts)?;
-        Self::check_source_target_compatibility(opts)?;
-        Ok(())
+        Self::inputs(opts).validate().map_err(Into::into)
     }
 
-    fn check_stream_override_compatibility(opts: &Options) -> Result<(), SanityCheckError> {
-        if opts.fe_stream_override.is_some() {
-            return Err(SanityCheckError::SensitiveDataIncompatible {
-                option: "--fe_stream_override".to_string(),
-                suggestion: "Remove --fe_stream_override when using --sensitive mode, or use separate operations".to_string(),
-            });
+    pub(super) fn inputs(opts: &Options) -> SensitiveInputs {
+        if !opts.sensitive || opts.force {
+            return SensitiveInputs::default();
         }
-        Ok(())
+        let custom_path = |p: &Path| (p != Path::new(".")).then(|| p.display().to_string());
+        SensitiveInputs {
+            override_stream: opts.fe_stream_override.is_some(),
+            custom_source: custom_path(&opts.source),
+            custom_target: custom_path(&opts.target),
+        }
     }
+}
 
-    fn check_source_target_compatibility(opts: &Options) -> Result<(), SanityCheckError> {
-        let default_opts = Options::default();
-        if opts.source != default_opts.source {
-            return Err(SanityCheckError::SensitiveDataIncompatible {
-                option: format!("--source {}", opts.source.display()),
-                suggestion: "Use default source path (current directory) when in --sensitive mode"
-                    .to_string(),
-            });
+impl From<SensitiveConflict> for SanityCheckError {
+    fn from(conflict: SensitiveConflict) -> Self {
+        let (option, suggestion) = match conflict {
+            SensitiveConflict::Stream => (
+                "--fe_stream_override".to_owned(),
+                "Remove --fe_stream_override when using --sensitive mode, or use separate operations",
+            ),
+            SensitiveConflict::Source(path) => (
+                format!("--source {path}"),
+                "Use default source path (current directory) when in --sensitive mode",
+            ),
+            SensitiveConflict::Target(path) => (
+                format!("--target {path}"),
+                "Use default target path (current directory) when in --sensitive mode",
+            ),
+        };
+        Self::SensitiveDataIncompatible {
+            option,
+            suggestion: suggestion.to_owned(),
         }
-        if opts.target != default_opts.target {
-            return Err(SanityCheckError::SensitiveDataIncompatible {
-                option: format!("--target {}", opts.target.display()),
-                suggestion: "Use default target path (current directory) when in --sensitive mode"
-                    .to_string(),
-            });
-        }
-        Ok(())
     }
 }

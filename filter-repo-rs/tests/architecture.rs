@@ -1,11 +1,26 @@
 //! Guard the application and policy boundaries in the existing single-crate CI suite.
 use regex::Regex;
 
+fn assert_boundary(module: &str, forbidden: &[&Regex]) {
+    let source =
+        std::fs::read_to_string(format!("{}/src/{module}.rs", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    for (idx, line) in source.lines().enumerate() {
+        let code = line.split("//").next().unwrap();
+        assert!(
+            !forbidden.iter().any(|re| re.is_match(code)),
+            "{module}.rs:{} crosses its dependency boundary: {line}",
+            idx + 1
+        );
+    }
+}
+
 #[test]
 fn core_use_cases_have_no_cli_process_or_presentation_dependencies() {
     let adapters = Regex::new(concat!(
         r"\b(Options|opts|gitutil|git_session|git_objects|git_cleanup|git_refs|git_reader|git_inspect|pipes|",
-        r"colored|comfy_table|serde_json|Command|Child|ChildStdin|ChildStdout|Stdio)\b",
+        r"colored|comfy_table|serde_json|Command|Child|ChildStdin|ChildStdout|Stdio|",
+        r"GitRepository|GitCommandExecutor|SanityCheckContext|DebugOutputManager|",
+        r"preflight_output|FilterRepoError|error_core|git_config|env)\b",
         r"|\b(?:e?print(?:ln)?|dbg)\s*!|\b(?:stdin|stdout|stderr)\s*\(",
         r"|crate\s*::\s*(?:reports|rewrite|preview|migrate|backup|sanity|artifacts|analysis_output|detection_output|analysis|detect)\b",
     ))
@@ -16,6 +31,10 @@ fn core_use_cases_have_no_cli_process_or_presentation_dependencies() {
         Regex::new(r"crate\s*::\s*(?:application|finalize|stream|stream_io|ports|tag)\b").unwrap();
 
     for module in [
+        "preflight_error",
+        "sanity/preflight",
+        "sanity/checks",
+        "rewrite_error",
         "plan",
         "ports",
         "application",
@@ -34,12 +53,11 @@ fn core_use_cases_have_no_cli_process_or_presentation_dependencies() {
         "identity",
         "refs",
     ] {
-        let source =
-            std::fs::read_to_string(format!("{}/src/{module}.rs", env!("CARGO_MANIFEST_DIR")))
-                .unwrap();
         let policy = matches!(
             module,
             "plan"
+                | "sanity/checks"
+                | "preflight_error"
                 | "filechange"
                 | "pathutil"
                 | "commit"
@@ -51,16 +69,46 @@ fn core_use_cases_have_no_cli_process_or_presentation_dependencies() {
                 | "scanner"
                 | "inspection"
         );
-        for (idx, line) in source.lines().enumerate() {
-            let code = line.split("//").next().unwrap();
-            let violation = adapters.is_match(code)
-                || files.is_match(code)
-                || (policy && engine.is_match(code));
-            assert!(
-                !violation,
-                "{module}.rs:{} crosses the application boundary: {line}",
-                idx + 1
-            );
+        let mut forbidden = vec![&adapters];
+        // The public AlreadyRan variant carries the marker path as data.
+        if module != "preflight_error" {
+            forbidden.push(&files);
         }
+        if policy {
+            forbidden.push(&engine);
+        }
+        assert_boundary(module, &forbidden);
     }
+}
+
+#[test]
+fn argument_decoding_and_config_merging_do_not_touch_the_process() {
+    let effects = Regex::new(concat!(
+        r"\b(?:env|fs|File|OpenOptions|Command|Stdio|colored|comfy_table|probe_git_capabilities)\b",
+        r"|\b(?:e?print(?:ln)?|dbg)\s*!|\b(?:stdin|stdout|stderr)\s*\(",
+        r"|\b(?:warnings|help|cli)\s*::(?:present|parse_args|print_help|print_version)\s*\(",
+    ))
+    .unwrap();
+    let git = Regex::new(r"\b(?:gitutil|GitCapabilities|git_config)\b").unwrap();
+    // The compatibility DTO stores the resolved capabilities.
+    assert_boundary("opts", &[&effects]);
+    for module in ["opts/parser", "opts/values", "opts/config"] {
+        assert_boundary(module, &[&effects, &git]);
+    }
+}
+
+#[test]
+fn preflight_errors_and_rules_are_independent_of_adapters() {
+    let adapters = Regex::new(concat!(
+        r"\b(?:fs|File|OpenOptions|GitCommandError|AlreadyRanChecker|GitConfig|GitRepository)\b",
+        r"|\b(?:repository|already_ran|sensitive|command|debug)\s*::",
+        r"|::(?:from_file|read_from_repo|log_message|log_sanity_check)\b"
+    ))
+    .unwrap();
+    for module in ["preflight_error", "sanity/checks", "sanity/preflight"] {
+        assert_boundary(module, &[&adapters]);
+    }
+    let preflight_facade =
+        Regex::new(r"\b(?:sanity|preflight_output|opts|colored|Command)\b").unwrap();
+    assert_boundary("error_core", &[&preflight_facade]);
 }

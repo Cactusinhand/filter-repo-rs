@@ -38,10 +38,12 @@ mod pipes;
 mod plan;
 mod ports;
 mod preflight_error;
+mod preflight_output;
 mod preview;
 mod refs;
 mod reports;
 mod rewrite;
+mod rewrite_error;
 #[cfg(test)]
 mod rewrite_tests;
 pub mod sanity;
@@ -81,7 +83,7 @@ pub fn run(opts: &Options) -> FilterRepoResult<()> {
                 }
             }
             if plan.safety_policy.dry_run {
-                return Ok(crate::rewrite::run(opts, plan)?);
+                return crate::rewrite::run(opts, plan);
             }
 
             // From ref migration onward, failures may leave a partially updated clone.

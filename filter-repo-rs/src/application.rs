@@ -1,23 +1,22 @@
 //! Run the stream once, then publish its results only after the importer succeeds.
-use std::io;
-
-use crate::error_core::stage_error;
 use crate::message::ShortHashMapper;
 use crate::plan::{RewritePlan, RewriteResult};
 use crate::ports::RewritePorts;
+use crate::rewrite_error::{ApplicationError, AtStage, Stage};
 use crate::stream::{self, StreamOutcome};
 
 pub(crate) fn execute(
     plan: &RewritePlan,
     ports: RewritePorts<'_>,
     previous_map: Option<ShortHashMapper>,
-) -> io::Result<RewriteResult> {
+) -> Result<RewriteResult, ApplicationError> {
     let mut dumps = plan
         .output_policy
         .dump_streams
         .then(|| ports.artifacts.open_dumps())
-        .transpose()?;
-    let mut session = ports.history.open(plan)?;
+        .transpose()
+        .at(Stage::OpenDumps)?;
+    let mut session = ports.history.open(plan).at(Stage::OpenSession)?;
     let StreamOutcome {
         result,
         changes,
@@ -29,17 +28,15 @@ pub(crate) fn execute(
         ports.strip_ids,
         ports.history.blob_sizes(plan).as_mut(),
         dumps.as_mut(),
-    )?;
+    )
+    .map_err(ApplicationError::Stream)?;
 
     if let Some(dumps) = &mut dumps {
-        dumps.original.flush()?;
+        dumps.original.flush().at(Stage::FlushOriginal)?;
     }
-    session.finish(import_broken)?;
+    session.finish(import_broken).at(Stage::FinishSession)?;
     if let Some(dumps) = &mut dumps {
-        dumps
-            .filtered
-            .flush()
-            .map_err(|e| stage_error("flushing debug stream", e))?;
+        dumps.filtered.flush().at(Stage::FlushFiltered)?;
     }
     crate::finalize::publish(plan, &ports, changes, result)
 }
