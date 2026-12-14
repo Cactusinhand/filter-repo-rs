@@ -10,7 +10,10 @@ use serde::Deserialize;
 use crate::error::FilterRepoError;
 use crate::gitutil::{self, GitCapabilities};
 use crate::pathutil::{normalize_cli_glob_str, normalize_cli_path_str, PathCompatPolicy};
-use crate::plan::{CleanupPolicy, OutputPolicy, PathPolicy, RefScope, RewritePlan, SafetyPolicy};
+use crate::plan::{
+    CleanupPolicy, CommitPolicy, DatePolicy, ExportPolicy, OutputPolicy, PathPolicy, RefPolicy,
+    RefScope, RewritePlan, SafetyPolicy,
+};
 
 /// Stage-3 toggle: set to `false` to error out instead of accepting legacy cleanup syntax.
 const LEGACY_CLEANUP_SYNTAX_ALLOWED: bool = true;
@@ -305,7 +308,74 @@ impl Default for Options {
     }
 }
 
+fn validate_options(opts: &Options) -> Result<(), FilterRepoError> {
+    if opts.refs.is_empty() || opts.refs.iter().any(|r| !valid_ref_argument(r)) {
+        return Err(FilterRepoError::invalid_options(
+            "expected at least one non-empty ref or --all",
+        ));
+    }
+    if !opts.detect_secrets && !opts.detect_patterns.is_empty() {
+        return Err(FilterRepoError::invalid_options(
+            "--detect-pattern requires --detect-secrets",
+        ));
+    }
+
+    if let Some(max) = opts.max_blob_size {
+        if max == 0 || max == usize::MAX {
+            return Err(FilterRepoError::invalid_options(
+                "max-blob-size must be greater than zero and smaller than usize::MAX",
+            ));
+        }
+    }
+
+    const MAX_PATH_BYTES: usize = 4096;
+    for entry in &opts.paths {
+        if entry.len() > MAX_PATH_BYTES {
+            return Err(FilterRepoError::invalid_options(
+                "path filter entries exceed supported length",
+            ));
+        }
+    }
+
+    for (old, new_) in &opts.path_renames {
+        if old == new_ {
+            return Err(FilterRepoError::invalid_options(
+                "path rename source and destination must differ",
+            ));
+        }
+        if old.len() > MAX_PATH_BYTES || new_.len() > MAX_PATH_BYTES {
+            return Err(FilterRepoError::invalid_options(
+                "path rename entries exceed supported length",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 impl Options {
+    pub(crate) fn ref_policy(&self) -> RefPolicy {
+        RefPolicy {
+            tag_rename: self.tag_rename.clone(),
+            branch_rename: self.branch_rename.clone(),
+        }
+    }
+
+    pub(crate) fn commit_policy(&self) -> CommitPolicy {
+        CommitPolicy {
+            keep_empty: self.prune_empty == PruneMode::Never,
+            keep_degenerate: self.no_ff || self.prune_degenerate == PruneMode::Never,
+        }
+    }
+
+    pub(crate) fn date_policy(&self) -> DatePolicy {
+        match (self.date_set, self.date_shift) {
+            (Some(timestamp), _) => DatePolicy::Set(timestamp),
+            (_, Some(offset)) => DatePolicy::Shift(offset),
+            _ => DatePolicy::Preserve,
+        }
+    }
+
     pub(crate) fn path_policy(&self) -> PathPolicy {
         PathPolicy {
             paths: self.paths.clone(),
@@ -324,7 +394,32 @@ impl Options {
             ));
         }
 
+        validate_options(self)?;
+        if self.preview_json && !self.dry_run {
+            return Err(FilterRepoError::invalid_options(
+                "selector preview requires dry-run filter mode",
+            ));
+        }
+        // References are sufficient when the original object store is available
+        // and filtering doesn't require inspecting the blob contents.
+        let auto_no_data = self.source == self.target
+            && self.replace_text_file.is_none()
+            && (self.max_blob_size.is_some() || self.strip_blobs_with_ids.is_some());
+
         Ok(RewritePlan {
+            ref_policy: self.ref_policy(),
+            commit_policy: self.commit_policy(),
+            date_policy: self.date_policy(),
+            max_blob_size: self.max_blob_size,
+            export: ExportPolicy {
+                date_order: self.date_order,
+                no_data: self.no_data || auto_no_data,
+                quotepath: self.quotepath,
+                reencode: self.reencode,
+                require_reencode: self.reencode_requested == Some(true),
+                mark_tags: self.mark_tags,
+                require_mark_tags: self.mark_tags_requested == Some(true),
+            },
             scope: RefScope {
                 refs: self.refs.clone(),
                 partial: self.partial,
@@ -337,7 +432,7 @@ impl Options {
                 enforce_sanity: self.enforce_sanity,
                 dry_run: self.dry_run,
                 backup: self.backup,
-                backup_path: self.backup_path.clone(),
+                reset: self.reset,
                 cleanup: self.cleanup.into(),
             },
             output_policy: OutputPolicy {
@@ -347,7 +442,6 @@ impl Options {
                 dump_streams: self.dump_streams,
                 preview_json: self.preview_json,
                 debug_mode: self.debug_mode,
-                path_compat_policy: self.path_compat_policy,
             },
         })
     }
@@ -503,6 +597,52 @@ mod tests {
         );
         assert!(plan.safety_policy.dry_run);
         assert!(plan.safety_policy.force);
+    }
+
+    #[test]
+    fn rewrite_plan_keeps_blob_data_when_content_or_another_repository_needs_it() {
+        let mut opts = Options {
+            max_blob_size: Some(1024),
+            ..Options::default()
+        };
+        let plan = opts.to_rewrite_plan().unwrap();
+        assert_eq!(plan.max_blob_size, Some(1024));
+        assert!(plan.export.no_data);
+
+        opts.replace_text_file = Some("rules".into());
+        assert!(!opts.to_rewrite_plan().unwrap().export.no_data);
+        opts.replace_text_file = None;
+        opts.target = "other".into();
+        assert!(!opts.to_rewrite_plan().unwrap().export.no_data);
+        opts.no_data = true;
+        assert!(opts.to_rewrite_plan().unwrap().export.no_data);
+    }
+
+    #[test]
+    fn invalid_library_inputs_cannot_create_a_plan() {
+        for invalid in [
+            Options {
+                refs: vec![],
+                ..Options::default()
+            },
+            Options {
+                preview_json: true,
+                ..Options::default()
+            },
+            Options {
+                max_blob_size: Some(0),
+                ..Options::default()
+            },
+            Options {
+                path_renames: vec![(b"a".to_vec(), b"a".to_vec())],
+                ..Options::default()
+            },
+        ] {
+            assert!(matches!(
+                invalid.to_rewrite_plan(),
+                Err(FilterRepoError::InvalidOptions(_))
+            ));
+        }
     }
 
     #[test]

@@ -1,20 +1,21 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::ChildStdout;
 
 use aho_corasick::AhoCorasick;
 
+pub use crate::compat::{
+    handle_commit_data, rename_commit_header_ref, should_keep_commit, start_commit,
+};
 use crate::filechange;
-use crate::limits::parse_data_size_header;
 use crate::message::{msg_regex, MessageReplacer, ShortHashMapper};
-use crate::opts::Options;
-use crate::plan::PathPolicy;
+use crate::plan::{CommitPolicy, PathPolicy, RefPolicy};
+use crate::stream_io::StreamInput;
 
-pub fn rename_commit_header_ref(
+pub(crate) fn rename_header(
     line: &[u8],
-    opts: &Options,
+    policy: &RefPolicy,
     ref_renames: &mut BTreeSet<(Vec<u8>, Vec<u8>)>,
 ) -> Vec<u8> {
     if !line.starts_with(b"commit ") {
@@ -28,7 +29,7 @@ pub fn rename_commit_header_ref(
     }
     // tags
     if refname.starts_with(b"refs/tags/") {
-        if let Some((ref old, ref new_)) = opts.tag_rename {
+        if let Some((ref old, ref new_)) = policy.tag_rename {
             let name = &refname[b"refs/tags/".len()..];
             if name.starts_with(&old[..]) {
                 let mut rebuilt = Vec::with_capacity(
@@ -48,7 +49,7 @@ pub fn rename_commit_header_ref(
     }
     // branches
     if refname.starts_with(b"refs/heads/") {
-        if let Some((ref old, ref new_)) = opts.branch_rename {
+        if let Some((ref old, ref new_)) = policy.branch_rename {
             let name = &refname[b"refs/heads/".len()..];
             if name.starts_with(&old[..]) {
                 let mut rebuilt = Vec::with_capacity(
@@ -98,39 +99,13 @@ pub enum ParentKind {
     Merge,
 }
 
-#[allow(dead_code, clippy::too_many_arguments)]
-pub fn start_commit(
-    line: &[u8],
-    opts: &Options,
-    ref_renames: &mut BTreeSet<(Vec<u8>, Vec<u8>)>,
-    commit_buf: &mut Vec<u8>,
-    commit_has_changes: &mut bool,
-    commit_mark: &mut Option<u32>,
-    first_parent_mark: &mut Option<u32>,
-    parent_lines: &mut Vec<ParentLine>,
-) -> bool {
-    if !line.starts_with(b"commit ") {
-        return false;
-    }
-    *commit_has_changes = false;
-    *commit_mark = None;
-    *first_parent_mark = None;
-    parent_lines.clear();
-    commit_buf.clear();
-    let hdr = rename_commit_header_ref(line, opts, ref_renames);
-    commit_buf.extend_from_slice(&hdr);
-    true
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_commit_line(
     line: &[u8],
-    opts: &Options,
+    commit_policy: CommitPolicy,
     path_policy: &PathPolicy,
-    fe_out: &mut BufReader<ChildStdout>,
-    orig_file: Option<&mut dyn Write>,
-    filt_file: &mut dyn Write,
-    mut fi_in: Option<&mut dyn Write>,
+    input: &mut StreamInput<'_, '_>,
+    output: &mut dyn Write,
     replacer: &Option<MessageReplacer>,
     msg_regex: Option<&msg_regex::RegexReplacer>,
     short_mapper: Option<&ShortHashMapper>,
@@ -141,7 +116,6 @@ pub(crate) fn process_commit_line(
     commit_original_oid: &mut Option<Vec<u8>>,
     parent_count: &mut usize,
     commit_pairs: &mut Vec<(Vec<u8>, Option<u32>)>,
-    import_broken: &mut bool,
     parent_lines: &mut Vec<ParentLine>,
     alias_map: &mut HashMap<u32, u32>,
     emitted_marks: &std::collections::HashSet<u32>,
@@ -167,15 +141,7 @@ pub(crate) fn process_commit_line(
     }
     // commit message data
     if line.starts_with(b"data ") {
-        handle_commit_data(
-            line,
-            fe_out,
-            orig_file,
-            commit_buf,
-            replacer,
-            msg_regex,
-            short_mapper,
-        )?;
+        read_commit_data(line, input, commit_buf, replacer, msg_regex, short_mapper)?;
         return Ok(CommitAction::Consumed);
     }
     // parents
@@ -239,27 +205,18 @@ pub(crate) fn process_commit_line(
         *parent_count = kept_parents;
         let was_merge = original_parents >= 2;
         let is_degenerate = was_merge && kept_parents < 2;
-        if should_keep_commit(
+        if should_keep(
             *commit_has_changes,
             *first_parent_mark,
             *commit_mark,
             *parent_count,
             was_merge,
             is_degenerate,
-            opts,
+            commit_policy,
         ) {
             // keep commit
             commit_buf.extend_from_slice(b"\n");
-            filt_file.write_all(commit_buf)?;
-            if let Some(ref mut fi) = fi_in {
-                if let Err(e) = fi.write_all(commit_buf) {
-                    if e.kind() == io::ErrorKind::BrokenPipe {
-                        *import_broken = true;
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
+            output.write_all(commit_buf)?;
             // Record mark and original id for later resolution via marks file
             if let Some(old) = commit_original_oid.take() {
                 if let Some(m) = *commit_mark {
@@ -285,16 +242,7 @@ pub(crate) fn process_commit_line(
                         alias.extend_from_slice(name);
                         write!(&mut alias, "\nfrom :{canonical}\n\n")?;
                     }
-                    filt_file.write_all(&alias)?;
-                    if let Some(ref mut fi) = fi_in {
-                        if let Err(e) = fi.write_all(&alias) {
-                            if e.kind() == io::ErrorKind::BrokenPipe {
-                                *import_broken = true;
-                            } else {
-                                return Err(e);
-                            }
-                        }
-                    }
+                    output.write_all(&alias)?;
                 }
             }
             // If no alias possible, just skip the commit entirely (mark becomes invalid)
@@ -351,12 +299,10 @@ fn parse_merge_mark(line: &[u8]) -> Option<u32> {
     parse_mark_value(line, b"merge :".len())
 }
 
-// Handle a commit message 'data <n>' header line: read payload from fe_out,
-// mirror to orig_file, apply replacer, and append to commit_buf.
-pub fn handle_commit_data(
+// Read and rewrite a commit message payload before appending it to the header.
+pub(crate) fn read_commit_data(
     header_line: &[u8],
-    fe_out: &mut BufReader<ChildStdout>,
-    orig_file: Option<&mut dyn Write>,
+    input: &mut StreamInput<'_, '_>,
     commit_buf: &mut Vec<u8>,
     replacer: &Option<MessageReplacer>,
     msg_regex: Option<&msg_regex::RegexReplacer>,
@@ -365,12 +311,7 @@ pub fn handle_commit_data(
     if !header_line.starts_with(b"data ") {
         return Ok(());
     }
-    let n = parse_data_size_header(header_line)?;
-    let mut payload = vec![0u8; n];
-    fe_out.read_exact(&mut payload)?;
-    if let Some(f) = orig_file {
-        f.write_all(&payload)?;
-    }
+    let payload = input.read_data(header_line)?;
     let mut new_payload = if let Some(r) = replacer {
         r.apply(payload)
     } else {
@@ -389,14 +330,14 @@ pub fn handle_commit_data(
 }
 
 // Should the commit be kept based on observed properties
-pub fn should_keep_commit(
+pub(crate) fn should_keep(
     commit_has_changes: bool,
     first_parent_mark: Option<u32>,
     commit_mark: Option<u32>,
     parent_count: usize,
     was_merge: bool,
     is_degenerate: bool,
-    opts: &crate::opts::Options,
+    policy: CommitPolicy,
 ) -> bool {
     // Always keep roots and malformed commits for safety
     if first_parent_mark.is_none() || commit_mark.is_none() {
@@ -417,21 +358,9 @@ pub fn should_keep_commit(
 
     // If commit started as a merge but became degenerate
     if was_merge && is_degenerate {
-        if opts.no_ff {
-            // Respect --no-ff: keep degenerate merges
-            return true;
-        }
-        return match opts.prune_degenerate {
-            crate::opts::PruneMode::Never => true,
-            crate::opts::PruneMode::Auto | crate::opts::PruneMode::Always => false,
-        };
+        return policy.keep_degenerate;
     }
-
-    // Non-merge (0 or 1 parent) empty commit
-    match opts.prune_empty {
-        crate::opts::PruneMode::Never => true,
-        crate::opts::PruneMode::Auto | crate::opts::PruneMode::Always => false,
-    }
+    policy.keep_empty
 }
 
 // Build an alias stanza to map an old mark to its first parent mark

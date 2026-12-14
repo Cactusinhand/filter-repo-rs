@@ -1,6 +1,8 @@
 //! Optional reports and stream dumps. Plain previews need no output directory.
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, BufWriter};
+
+use crate::ports::{ArtifactStore, StreamDumps};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn directory(git_dir: &Path, preview: bool) -> PathBuf {
@@ -45,4 +47,18 @@ pub(crate) fn create_file(path: impl AsRef<Path>) -> io::Result<File> {
         options.mode(0o600);
     }
     options.write(true).create(true).truncate(true).open(path)
+}
+
+pub(crate) struct Artifacts<'a>(pub &'a Path);
+
+impl ArtifactStore for Artifacts<'_> {
+    fn open_dumps(&self) -> io::Result<StreamDumps> {
+        let dir = self.0.join("debug");
+        eprintln!("WARNING: --dump-streams saves potentially sensitive history in {}. Do not share these files.", dir.display());
+        let dump = |name: &str| create_file(dir.join(name)).map(BufWriter::new);
+        Ok(StreamDumps {
+            filtered: Box::new(dump("fast-export.filtered")?),
+            original: Box::new(dump("fast-export.original")?),
+        })
+    }
 }

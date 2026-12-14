@@ -1,4 +1,4 @@
-use crate::opts::Options;
+pub use crate::compat::handle_file_change_line;
 use crate::pathutil::{
     dequote_c_style_bytes, encode_path_for_fi_with_policy, needs_c_style_quote, PathCompatEvent,
 };
@@ -382,15 +382,6 @@ pub(crate) fn handle_file_change_with_policy(
     }
 }
 
-/// Compatibility wrapper for callers that still provide the legacy options DTO.
-#[doc(hidden)]
-pub fn handle_file_change_line(
-    line: &[u8],
-    opts: &Options,
-) -> Result<HandleFileChangeOutcome, String> {
-    handle_file_change_with_policy(line, &opts.path_policy())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,7 +391,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn passthrough_accepts_simple_modify_when_no_path_rules() {
-        let policy = Options::default().path_policy();
+        let policy = PathPolicy::default();
         assert!(can_passthrough_file_change_line(
             b"M 100644 :42 src/main.rs\n",
             &policy
@@ -410,7 +401,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn passthrough_disabled_on_windows_even_without_path_rules() {
-        let policy = Options::default().path_policy();
+        let policy = PathPolicy::default();
         assert!(!can_passthrough_file_change_line(
             b"M 100644 :42 src/main.rs\n",
             &policy
@@ -419,7 +410,7 @@ mod tests {
 
     #[test]
     fn passthrough_rejects_quoted_path() {
-        let policy = Options::default().path_policy();
+        let policy = PathPolicy::default();
         assert!(!can_passthrough_file_change_line(
             b"M 100644 :42 \"src/my module.rs\"\n",
             &policy
@@ -428,7 +419,7 @@ mod tests {
 
     #[test]
     fn passthrough_rejects_crlf_that_would_be_normalized() {
-        let policy = Options::default().path_policy();
+        let policy = PathPolicy::default();
         assert!(!can_passthrough_file_change_line(
             b"M 100644 :42 src/main.rs\r\n",
             &policy
@@ -437,11 +428,10 @@ mod tests {
 
     #[test]
     fn passthrough_rejects_when_path_rules_are_configured() {
-        let opts = Options {
+        let policy = PathPolicy {
             paths: vec![b"src/".to_vec()],
-            ..Options::default()
+            ..PathPolicy::default()
         };
-        let policy = opts.path_policy();
         assert!(!can_passthrough_file_change_line(
             b"M 100644 :42 src/main.rs\n",
             &policy

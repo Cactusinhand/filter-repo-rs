@@ -112,14 +112,21 @@ pub fn migrate_origin_to_heads(opts: &Options) -> io::Result<()> {
         .map_err(|e| io::Error::other(format!("origin ref migration failed: {e}")))
 }
 
-pub fn remove_origin_remote_if_applicable(opts: &Options) -> io::Result<()> {
-    if opts.sensitive || opts.partial || opts.dry_run || !has_origin(&opts.target)? {
+pub fn remove_origin_remote_if_applicable(
+    target: &Path,
+    plan: &crate::plan::RewritePlan,
+) -> io::Result<()> {
+    if plan.scope.sensitive
+        || plan.scope.partial
+        || plan.safety_policy.dry_run
+        || !has_origin(target)?
+    {
         return Ok(());
     }
     eprintln!("NOTICE: Removing 'origin' remote. See docs if you want to push back there.");
     let status = Command::new("git")
         .arg("-C")
-        .arg(&opts.target)
+        .arg(target)
         .args(["remote", "rm", "origin"])
         .stderr(Stdio::null())
         .status()
@@ -287,7 +294,11 @@ mod tests {
             sensitive: true,
             ..Options::default()
         };
-        remove_origin_remote_if_applicable(&sensitive).expect("sensitive mode should skip");
+        remove_origin_remote_if_applicable(
+            &sensitive.target,
+            &sensitive.to_rewrite_plan().unwrap(),
+        )
+        .expect("sensitive mode should skip");
         let (_, remotes, _) = git_output(repo.path(), &["remote"]);
         assert!(remotes.lines().any(|line| line.trim() == "origin"));
 
@@ -296,14 +307,16 @@ mod tests {
             partial: true,
             ..Options::default()
         };
-        remove_origin_remote_if_applicable(&partial).expect("partial mode should skip");
+        remove_origin_remote_if_applicable(&partial.target, &partial.to_rewrite_plan().unwrap())
+            .expect("partial mode should skip");
 
         let dry = Options {
             target: repo.path().to_path_buf(),
             dry_run: true,
             ..Options::default()
         };
-        remove_origin_remote_if_applicable(&dry).expect("dry-run should skip");
+        remove_origin_remote_if_applicable(&dry.target, &dry.to_rewrite_plan().unwrap())
+            .expect("dry-run should skip");
     }
 
     #[test]
@@ -315,7 +328,8 @@ mod tests {
             target: repo.path().to_path_buf(),
             ..Options::default()
         };
-        remove_origin_remote_if_applicable(&opts).expect("remove origin should succeed");
+        remove_origin_remote_if_applicable(&opts.target, &opts.to_rewrite_plan().unwrap())
+            .expect("remove origin should succeed");
         let (_, remotes, _) = git_output(repo.path(), &["remote"]);
         assert!(
             !remotes.lines().any(|line| line.trim() == "origin"),
@@ -334,7 +348,9 @@ mod tests {
             target: repo.path().to_path_buf(),
             ..Options::default()
         };
-        let err = remove_origin_remote_if_applicable(&opts).expect_err("rm failure should error");
+        let err =
+            remove_origin_remote_if_applicable(&opts.target, &opts.to_rewrite_plan().unwrap())
+                .expect_err("rm failure should error");
         assert!(
             err.to_string().contains("non-zero exit status"),
             "unexpected error: {err}"

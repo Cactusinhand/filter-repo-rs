@@ -1,16 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
 use crate::artifacts::create_file;
-use crate::error::Result;
 use crate::gitutil;
 use crate::migrate;
-use crate::opts::Options;
+use crate::plan::{CleanupPolicy, RefChanges, RewritePlan, RewriteResult};
+use crate::ports::Finalizer;
 
 #[derive(Debug, Serialize)]
 pub struct Summary {
@@ -74,146 +74,130 @@ pub struct ReportData {
     pub metadata: Metadata,
 }
 
-pub struct FinalizeContext<'a> {
-    pub opts: &'a Options,
+pub(crate) struct RepositoryFinalizer<'a> {
+    pub target: &'a Path,
     pub debug_dir: &'a Path,
-    pub ref_renames: BTreeSet<(Vec<u8>, Vec<u8>)>,
-    pub commit_pairs: Vec<(Vec<u8>, Option<u32>)>,
-    pub buffered_tag_resets: Vec<(Vec<u8>, Vec<u8>)>,
-    pub annotated_tag_refs: BTreeSet<Vec<u8>>,
-    pub updated_branch_refs: BTreeSet<Vec<u8>>,
-    pub branch_reset_targets: Vec<(Vec<u8>, Vec<u8>)>,
-    pub import_broken: bool,
-    pub allow_flush_tag_resets: bool,
 }
 
-// Flush buffered lightweight tag resets to outputs prior to sending 'done'.
-pub fn flush_lightweight_tag_resets(
-    buffered_tag_resets: &mut Vec<(Vec<u8>, Vec<u8>)>,
-    annotated_tag_refs: &BTreeSet<Vec<u8>>,
-    filt_file: &mut dyn Write,
-    mut fi_in: Option<&mut dyn Write>,
-    import_broken: &mut bool,
+impl Finalizer for RepositoryFinalizer<'_> {
+    fn finalize(
+        &self,
+        plan: &RewritePlan,
+        changes: RefChanges,
+        result: &RewriteResult,
+    ) -> io::Result<()> {
+        let rewritten = if plan.safety_policy.dry_run {
+            0
+        } else {
+            changes.ref_renames.len()
+        };
+        let report = build_report(result, rewritten);
+        finalize(self, plan, &changes, &report)
+    }
+}
+
+fn build_report(result: &RewriteResult, refs_rewritten: usize) -> ReportData {
+    let summary = &result.summary;
+    let path_compat_stats = &summary.path_compat;
+    let paths = |values: &[Vec<u8>]| {
+        values
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect()
+    };
+    ReportData {
+        summary: Summary {
+            blobs_stripped_by_size: summary.stripped_by_size,
+            blobs_stripped_by_sha: summary.stripped_by_sha,
+            blobs_modified: summary.modified,
+        },
+        statistics: Statistics {
+            commits_processed: result.statistics.commits_processed,
+            blobs_processed: result.statistics.blobs_processed,
+            refs_rewritten,
+        },
+        samples: Samples {
+            by_size: paths(&summary.size_samples),
+            by_sha: paths(&summary.sha_samples),
+            modified: paths(&summary.modified_samples),
+        },
+        windows_path: if path_compat_stats.sanitized + path_compat_stats.skipped > 0 {
+            Some(WindowsPathReport {
+                summary: WindowsPathSummary {
+                    policy: path_compat_stats.policy.clone(),
+                    sanitized: path_compat_stats.sanitized,
+                    skipped: path_compat_stats.skipped,
+                },
+                samples: if path_compat_stats.sanitized_samples.is_empty()
+                    && path_compat_stats.skipped_samples.is_empty()
+                {
+                    None
+                } else {
+                    Some(WindowsPathSamples {
+                        sanitized: path_compat_stats.sanitized_samples.clone(),
+                        skipped: path_compat_stats.skipped_samples.clone(),
+                    })
+                },
+            })
+        } else {
+            None
+        },
+        metadata: Metadata {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_default(),
+        },
+    }
+}
+
+/// Process statuses and the debug stream were checked by the caller.
+/// Preserve publication order: failures stop all subsequent mutations.
+fn finalize(
+    repo: &RepositoryFinalizer<'_>,
+    plan: &RewritePlan,
+    changes: &RefChanges,
+    report: &ReportData,
 ) -> io::Result<()> {
-    if buffered_tag_resets.is_empty() {
-        return Ok(());
-    }
-    let mut emitted: BTreeSet<Vec<u8>> = BTreeSet::new();
-    let items = std::mem::take(buffered_tag_resets);
-    for (ref_full, from_line) in items.into_iter() {
-        if annotated_tag_refs.contains(&ref_full) {
-            continue;
-        }
-        if emitted.contains(&ref_full) {
-            continue;
-        }
-        let mut reset_line = Vec::with_capacity(7 + ref_full.len() + 1);
-        reset_line.extend_from_slice(b"reset ");
-        reset_line.extend_from_slice(&ref_full);
-        reset_line.push(b'\n');
-        filt_file.write_all(&reset_line)?;
-        filt_file.write_all(&from_line)?;
-        if let Some(ref mut fi) = fi_in {
-            if let Err(e) = fi.write_all(&reset_line) {
-                if e.kind() == io::ErrorKind::BrokenPipe {
-                    *import_broken = true;
-                } else {
-                    return Err(e);
-                }
-            }
-            if let Err(e) = fi.write_all(&from_line) {
-                if e.kind() == io::ErrorKind::BrokenPipe {
-                    *import_broken = true;
-                } else {
-                    return Err(e);
-                }
-            }
-        }
-
-        emitted.insert(ref_full);
-    }
-    Ok(())
-}
-
-pub fn finalize(
-    mut ctx: FinalizeContext<'_>,
-    filt_file: &mut dyn Write,
-    mut fi_in: Option<Box<dyn Write>>,
-    fe: &mut Child,
-    fi: Option<&mut Child>,
-    report: Option<ReportData>,
-) -> Result<()> {
-    let opts = ctx.opts;
-    if ctx.allow_flush_tag_resets {
-        flush_lightweight_tag_resets(
-            &mut ctx.buffered_tag_resets,
-            &ctx.annotated_tag_refs,
-            filt_file,
-            fi_in.as_mut().map(|w| w.as_mut() as &mut dyn Write),
-            &mut ctx.import_broken,
-        )?;
-    }
-
-    // Explicitly flush before closing stdin. A BufWriter drop discards errors.
-    let flushed = fi_in.map(|mut stdin| stdin.flush()).transpose();
-    if ctx.import_broken || flushed.is_err() {
-        let _ = fe.kill();
-    }
-    let export_status = fe.wait();
-    let import_status = fi.map(Child::wait).transpose();
-    let export_status = export_status.map_err(|e| stage_error("waiting for fast-export", e))?;
-    let import_status = import_status.map_err(|e| stage_error("waiting for fast-import", e))?;
-    if !export_status.success() && !ctx.import_broken && flushed.is_ok() {
-        return Err(io::Error::other(format!("fast-export failed: {export_status}")).into());
-    }
-    if let Some(status) = import_status {
-        if !status.success() {
-            return Err(io::Error::other(format!("fast-import failed: {status}")).into());
-        }
-    }
-    flushed.map_err(|e| stage_error("flushing fast-import", e))?;
-    if ctx.import_broken {
-        return Err(io::Error::other("fast-import failed: broken pipe").into());
-    }
-    filt_file
-        .flush()
-        .map_err(|e| stage_error("flushing debug stream", e))?;
-
-    if opts.dry_run {
-        write_reports(opts, ctx.debug_dir, report.as_ref())
+    if plan.safety_policy.dry_run {
+        write_reports(plan, repo.debug_dir, report)
             .map_err(|e| stage_error("writing preview report", e))?;
         return Ok(());
     }
 
-    let marks = read_marks(ctx.debug_dir).map_err(|e| stage_error("reading target-marks", e))?;
-    if ctx
+    let marks = read_marks(repo.debug_dir).map_err(|e| stage_error("reading target-marks", e))?;
+    if changes
         .commit_pairs
         .iter()
         .filter_map(|(_, mark)| *mark)
         .any(|mark| !marks.contains_key(&mark))
     {
-        return Err(io::Error::other("target-marks validation failed: missing commit mark").into());
+        return Err(io::Error::other(
+            "target-marks validation failed: missing commit mark",
+        ));
     }
-    let refs_after = apply_ref_updates(&ctx, &marks).map_err(|e| stage_error("ref update", e))?;
-    finalize_head(&ctx, &refs_after).map_err(|e| stage_error("HEAD update", e))?;
-    write_maps(&ctx, &marks).map_err(|e| stage_error("writing rewrite maps", e))?;
+    let refs_after =
+        apply_ref_updates(repo, changes, &marks).map_err(|e| stage_error("ref update", e))?;
+    finalize_head(repo, changes, &refs_after).map_err(|e| stage_error("HEAD update", e))?;
+    write_maps(repo, changes, &marks).map_err(|e| stage_error("writing rewrite maps", e))?;
 
     // Resolve HEAD before resetting so a renamed branch is checked out correctly.
-    if opts.reset && !gitutil::is_bare_repository(&opts.target)? {
+    if plan.safety_policy.reset && !gitutil::is_bare_repository(repo.target)? {
         let mut reset = Command::new("git");
-        reset.arg("-C").arg(&opts.target).arg("reset");
-        if opts.quiet {
+        reset.arg("-C").arg(repo.target).arg("reset");
+        if plan.output_policy.quiet {
             reset.arg("--quiet");
         }
         run_required(reset.arg("--hard"), "git reset --hard")?;
     }
-    write_reports(opts, ctx.debug_dir, report.as_ref())
+    write_reports(plan, repo.debug_dir, report)
         .map_err(|e| stage_error("writing rewrite report", e))?;
-    migrate::remove_origin_remote_if_applicable(opts)?;
-    match opts.cleanup {
-        crate::opts::CleanupMode::None => {}
-        crate::opts::CleanupMode::Standard => run_repo_cleanup(&opts.target, false)?,
-        crate::opts::CleanupMode::Aggressive => run_repo_cleanup(&opts.target, true)?,
+    migrate::remove_origin_remote_if_applicable(repo.target, plan)?;
+    match plan.safety_policy.cleanup {
+        CleanupPolicy::None => {}
+        CleanupPolicy::Standard => run_repo_cleanup(repo.target, false)?,
+        CleanupPolicy::Aggressive => run_repo_cleanup(repo.target, true)?,
     }
     Ok(())
 }
@@ -258,15 +242,16 @@ fn read_marks(debug_dir: &Path) -> io::Result<HashMap<u32, Vec<u8>>> {
 }
 
 fn apply_ref_updates(
-    ctx: &FinalizeContext<'_>,
+    repo: &RepositoryFinalizer<'_>,
+    changes: &RefChanges,
     marks: &HashMap<u32, Vec<u8>>,
 ) -> io::Result<HashMap<String, String>> {
     let mut updates = BTreeMap::new();
-    for (refname, target) in &ctx.branch_reset_targets {
-        let oid = resolve_reset_target(target, marks, ctx.opts)?;
+    for (refname, target) in &changes.branch_reset_targets {
+        let oid = resolve_reset_target(target, marks, repo.target)?;
         updates.insert(refname.clone(), oid);
     }
-    let before = gitutil::get_all_refs(&ctx.opts.target)?;
+    let before = gitutil::get_all_refs(repo.target)?;
     let mut payload = Vec::new();
     let mut deleted = Vec::new();
     for (refname, oid) in &updates {
@@ -276,7 +261,7 @@ fn apply_ref_updates(
         payload.extend_from_slice(oid);
         payload.push(b'\n');
     }
-    for (old, new) in &ctx.ref_renames {
+    for (old, new) in &changes.ref_renames {
         // The original ref can be absent when importing to another repository.
         let old_ref = String::from_utf8_lossy(old);
         if old == new || !before.contains_key(old_ref.as_ref()) {
@@ -293,15 +278,19 @@ fn apply_ref_updates(
         payload.push(b'\n');
         deleted.push(old_ref.into_owned());
     }
-    migrate::update_refs(&ctx.opts.target, &payload)?;
+    migrate::update_refs(repo.target, &payload)?;
     // Only derive the next snapshot after Git confirms the entire batch.
     Ok(derive_refs_after(&before, &updates, &deleted))
 }
 
-fn write_maps(ctx: &FinalizeContext<'_>, marks: &HashMap<u32, Vec<u8>>) -> io::Result<()> {
-    if !ctx.ref_renames.is_empty() {
-        let mut f = create_file(ctx.debug_dir.join("ref-map"))?;
-        for (old, new) in &ctx.ref_renames {
+fn write_maps(
+    repo: &RepositoryFinalizer<'_>,
+    changes: &RefChanges,
+    marks: &HashMap<u32, Vec<u8>>,
+) -> io::Result<()> {
+    if !changes.ref_renames.is_empty() {
+        let mut f = create_file(repo.debug_dir.join("ref-map"))?;
+        for (old, new) in &changes.ref_renames {
             f.write_all(old)?;
             f.write_all(b" ")?;
             f.write_all(new)?;
@@ -310,8 +299,8 @@ fn write_maps(ctx: &FinalizeContext<'_>, marks: &HashMap<u32, Vec<u8>>) -> io::R
     }
 
     // Only current stream pairs are authoritative. A debug export may be stale.
-    let mut f = create_file(ctx.debug_dir.join("commit-map"))?;
-    for (old, mark) in &ctx.commit_pairs {
+    let mut f = create_file(repo.debug_dir.join("commit-map"))?;
+    for (old, mark) in &changes.commit_pairs {
         f.write_all(old)?;
         f.write_all(b" ")?;
         if let Some(m) = mark {
@@ -324,146 +313,136 @@ fn write_maps(ctx: &FinalizeContext<'_>, marks: &HashMap<u32, Vec<u8>>) -> io::R
     Ok(())
 }
 
-fn write_reports(opts: &Options, debug_dir: &Path, report: Option<&ReportData>) -> io::Result<()> {
+fn write_reports(plan: &RewritePlan, debug_dir: &Path, r: &ReportData) -> io::Result<()> {
     // Always emit windows path compatibility report when policy had hits.
-    if let Some(r) = report {
-        if let Some(ref wp) = r.windows_path {
-            let total_hits = wp.summary.sanitized + wp.summary.skipped;
-            if total_hits > 0 {
-                let path_report = debug_dir.join("windows-path-report.txt");
-                let mut f = create_file(&path_report)?;
-                writeln!(f, "=== Windows Path Compatibility Report ===")?;
-                writeln!(f, "Policy: {}", wp.summary.policy)?;
-                writeln!(f, "Sanitized: {}", wp.summary.sanitized)?;
-                writeln!(f, "Skipped: {}", wp.summary.skipped)?;
-                if let Some(samples) = &wp.samples {
-                    if !samples.sanitized.is_empty() {
-                        writeln!(f, "\n=== Sanitized paths ===")?;
-                        for s in &samples.sanitized {
-                            writeln!(f, "{}", s)?;
-                        }
-                    }
-                    if !samples.skipped.is_empty() {
-                        writeln!(f, "\n=== Skipped paths ===")?;
-                        for s in &samples.skipped {
-                            writeln!(f, "{}", s)?;
-                        }
+    if let Some(ref wp) = r.windows_path {
+        let total_hits = wp.summary.sanitized + wp.summary.skipped;
+        if total_hits > 0 {
+            let path_report = debug_dir.join("windows-path-report.txt");
+            let mut f = create_file(&path_report)?;
+            writeln!(f, "=== Windows Path Compatibility Report ===")?;
+            writeln!(f, "Policy: {}", wp.summary.policy)?;
+            writeln!(f, "Sanitized: {}", wp.summary.sanitized)?;
+            writeln!(f, "Skipped: {}", wp.summary.skipped)?;
+            if let Some(samples) = &wp.samples {
+                if !samples.sanitized.is_empty() {
+                    writeln!(f, "\n=== Sanitized paths ===")?;
+                    for s in &samples.sanitized {
+                        writeln!(f, "{}", s)?;
                     }
                 }
-                eprintln!(
-                    "warning: path compatibility policy '{}' (sanitized: {}, skipped: {}); details: {}",
-                    wp.summary.policy,
-                    wp.summary.sanitized,
-                    wp.summary.skipped,
-                    path_report.display()
-                );
+                if !samples.skipped.is_empty() {
+                    writeln!(f, "\n=== Skipped paths ===")?;
+                    for s in &samples.skipped {
+                        writeln!(f, "{}", s)?;
+                    }
+                }
             }
+            eprintln!(
+                "warning: path compatibility policy '{}' (sanitized: {}, skipped: {}); details: {}",
+                wp.summary.policy,
+                wp.summary.sanitized,
+                wp.summary.skipped,
+                path_report.display()
+            );
         }
     }
 
     // Optional reporting (use only stream-collected data; no rescans)
-    if opts.write_report || opts.write_report_json {
+    if plan.output_policy.write_report || plan.output_policy.write_report_json {
         // Write text report
-        if opts.write_report {
+        if plan.output_policy.write_report {
             let mut f = create_file(debug_dir.join("report.txt"))?;
-            if let Some(r) = report {
-                if opts.dry_run {
-                    writeln!(f, "Preview (dry run). No history written.")?;
+            if plan.safety_policy.dry_run {
+                writeln!(f, "Preview (dry run). No history written.")?;
+            }
+            writeln!(f, "=== Summary ===")?;
+            writeln!(
+                f,
+                "Blobs stripped by size: {}",
+                r.summary.blobs_stripped_by_size
+            )?;
+            writeln!(
+                f,
+                "Blobs stripped by SHA: {}",
+                r.summary.blobs_stripped_by_sha
+            )?;
+            writeln!(
+                f,
+                "Blobs modified by replace-text: {}",
+                r.summary.blobs_modified
+            )?;
+            writeln!(f, "\n=== Statistics ===")?;
+            writeln!(
+                f,
+                "Total commits processed: {}",
+                r.statistics.commits_processed
+            )?;
+            writeln!(f, "Total blobs processed: {}", r.statistics.blobs_processed)?;
+            writeln!(f, "Total refs rewritten: {}", r.statistics.refs_rewritten)?;
+            if !r.samples.by_size.is_empty() {
+                writeln!(f, "\n=== Sample paths (size) ===")?;
+                for p in &r.samples.by_size {
+                    writeln!(f, "{}", p)?;
                 }
-                writeln!(f, "=== Summary ===")?;
-                writeln!(
-                    f,
-                    "Blobs stripped by size: {}",
-                    r.summary.blobs_stripped_by_size
-                )?;
-                writeln!(
-                    f,
-                    "Blobs stripped by SHA: {}",
-                    r.summary.blobs_stripped_by_sha
-                )?;
-                writeln!(
-                    f,
-                    "Blobs modified by replace-text: {}",
-                    r.summary.blobs_modified
-                )?;
-                writeln!(f, "\n=== Statistics ===")?;
-                writeln!(
-                    f,
-                    "Total commits processed: {}",
-                    r.statistics.commits_processed
-                )?;
-                writeln!(f, "Total blobs processed: {}", r.statistics.blobs_processed)?;
-                writeln!(f, "Total refs rewritten: {}", r.statistics.refs_rewritten)?;
-                if !r.samples.by_size.is_empty() {
-                    writeln!(f, "\n=== Sample paths (size) ===")?;
-                    for p in &r.samples.by_size {
-                        writeln!(f, "{}", p)?;
-                    }
+            }
+            if !r.samples.by_sha.is_empty() {
+                writeln!(f, "\n=== Sample paths (sha) ===")?;
+                for p in &r.samples.by_sha {
+                    writeln!(f, "{}", p)?;
                 }
-                if !r.samples.by_sha.is_empty() {
-                    writeln!(f, "\n=== Sample paths (sha) ===")?;
-                    for p in &r.samples.by_sha {
-                        writeln!(f, "{}", p)?;
-                    }
+            }
+            if !r.samples.modified.is_empty() {
+                writeln!(f, "\n=== Sample paths (modified) ===")?;
+                for p in &r.samples.modified {
+                    writeln!(f, "{}", p)?;
                 }
-                if !r.samples.modified.is_empty() {
-                    writeln!(f, "\n=== Sample paths (modified) ===")?;
-                    for p in &r.samples.modified {
-                        writeln!(f, "{}", p)?;
-                    }
-                }
-                if let Some(ref wp) = r.windows_path {
-                    let total_hits = wp.summary.sanitized + wp.summary.skipped;
-                    if total_hits > 0 {
-                        writeln!(f, "\n=== Windows path compatibility ===")?;
-                        writeln!(f, "Policy: {}", wp.summary.policy)?;
-                        writeln!(f, "Sanitized: {}", wp.summary.sanitized)?;
-                        writeln!(f, "Skipped: {}", wp.summary.skipped)?;
-                        if let Some(samples) = &wp.samples {
-                            if !samples.sanitized.is_empty() {
-                                writeln!(f, "\n=== Sample paths (path-compat sanitized) ===")?;
-                                for p in &samples.sanitized {
-                                    writeln!(f, "{}", p)?;
-                                }
+            }
+            if let Some(ref wp) = r.windows_path {
+                let total_hits = wp.summary.sanitized + wp.summary.skipped;
+                if total_hits > 0 {
+                    writeln!(f, "\n=== Windows path compatibility ===")?;
+                    writeln!(f, "Policy: {}", wp.summary.policy)?;
+                    writeln!(f, "Sanitized: {}", wp.summary.sanitized)?;
+                    writeln!(f, "Skipped: {}", wp.summary.skipped)?;
+                    if let Some(samples) = &wp.samples {
+                        if !samples.sanitized.is_empty() {
+                            writeln!(f, "\n=== Sample paths (path-compat sanitized) ===")?;
+                            for p in &samples.sanitized {
+                                writeln!(f, "{}", p)?;
                             }
-                            if !samples.skipped.is_empty() {
-                                writeln!(f, "\n=== Sample paths (path-compat skipped) ===")?;
-                                for p in &samples.skipped {
-                                    writeln!(f, "{}", p)?;
-                                }
+                        }
+                        if !samples.skipped.is_empty() {
+                            writeln!(f, "\n=== Sample paths (path-compat skipped) ===")?;
+                            for p in &samples.skipped {
+                                writeln!(f, "{}", p)?;
                             }
                         }
                     }
                 }
-            } else {
-                writeln!(f, "No report data collected.")?;
             }
         }
         // Write JSON report
-        if opts.write_report_json {
+        if plan.output_policy.write_report_json {
             let json_path = debug_dir.join("report.json");
             let mut f = create_file(json_path)?;
-            if let Some(r) = report {
-                let json = serde_json::to_string_pretty(r)
-                    .map_err(|e| io::Error::other(format!("JSON serialization failed: {e}")))?;
-                f.write_all(json.as_bytes())?;
-            } else {
-                let empty = serde_json::to_string_pretty(&serde_json::json!({
-                    "error": "No report data collected"
-                }))
+            let json = serde_json::to_string_pretty(r)
                 .map_err(|e| io::Error::other(format!("JSON serialization failed: {e}")))?;
-                f.write_all(empty.as_bytes())?;
-            }
+            f.write_all(json.as_bytes())?;
         }
     }
 
     Ok(())
 }
 
-fn finalize_head(ctx: &FinalizeContext<'_>, refs: &HashMap<String, String>) -> io::Result<()> {
+fn finalize_head(
+    repo: &RepositoryFinalizer<'_>,
+    changes: &RefChanges,
+    refs: &HashMap<String, String>,
+) -> io::Result<()> {
     let head = Command::new("git")
         .arg("-C")
-        .arg(&ctx.opts.target)
+        .arg(repo.target)
         .args(["symbolic-ref", "-q", "HEAD"])
         .output()?;
     let replacement = match head.status.code() {
@@ -472,7 +451,8 @@ fn finalize_head(ctx: &FinalizeContext<'_>, refs: &HashMap<String, String>) -> i
             if refs.contains_key(current.trim()) {
                 return Ok(());
             }
-            ctx.ref_renames
+            changes
+                .ref_renames
                 .iter()
                 .find(|(old, _)| old.as_slice() == current.trim().as_bytes())
                 .map(|(_, new)| String::from_utf8_lossy(new).into_owned())
@@ -488,7 +468,8 @@ fn finalize_head(ctx: &FinalizeContext<'_>, refs: &HashMap<String, String>) -> i
     let fallback = replacement
         .filter(|name| refs.contains_key(name))
         .or_else(|| {
-            ctx.updated_branch_refs
+            changes
+                .updated_branch_refs
                 .iter()
                 .map(|name| String::from_utf8_lossy(name).into_owned())
                 .find(|name| refs.contains_key(name))
@@ -505,11 +486,10 @@ fn finalize_head(ctx: &FinalizeContext<'_>, refs: &HashMap<String, String>) -> i
         });
     if let Some(branch) = fallback {
         run_required(
-            Command::new("git").arg("-C").arg(&ctx.opts.target).args([
-                "symbolic-ref",
-                "HEAD",
-                &branch,
-            ]),
+            Command::new("git")
+                .arg("-C")
+                .arg(repo.target)
+                .args(["symbolic-ref", "HEAD", &branch]),
             "git symbolic-ref HEAD",
         )?;
     }
@@ -545,7 +525,7 @@ fn run_repo_cleanup(target: &Path, aggressive: bool) -> io::Result<()> {
 fn resolve_reset_target(
     target: &[u8],
     mark_to_id: &HashMap<u32, Vec<u8>>,
-    opts: &Options,
+    repo: &Path,
 ) -> io::Result<Vec<u8>> {
     if target.is_empty() {
         return Err(io::Error::other("empty ref update target"));
@@ -562,7 +542,7 @@ fn resolve_reset_target(
     }
     let output = Command::new("git")
         .arg("-C")
-        .arg(&opts.target)
+        .arg(repo)
         .args(["rev-parse", "--verify"])
         .arg(String::from_utf8_lossy(target).as_ref())
         .output()
@@ -603,6 +583,8 @@ fn derive_refs_after(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Options;
+    use std::collections::BTreeSet;
     use tempfile::TempDir;
 
     fn refs_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -657,21 +639,6 @@ mod tests {
         assert_eq!(after, before);
     }
 
-    struct BrokenPipeWriter;
-
-    impl Write for BrokenPipeWriter {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "simulated broken pipe",
-            ))
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
     fn run_git(repo: &Path, args: &[&str]) -> std::process::ExitStatus {
         Command::new("git")
             .arg("-C")
@@ -703,85 +670,26 @@ mod tests {
     }
 
     #[test]
-    fn flush_lightweight_tag_resets_deduplicates_and_skips_annotated_tags() {
-        let mut buffered = vec![
-            (b"refs/tags/v1".to_vec(), b"from :1\n".to_vec()),
-            (b"refs/tags/v1".to_vec(), b"from :2\n".to_vec()),
-            (b"refs/tags/v2".to_vec(), b"from :3\n".to_vec()),
-            (b"refs/tags/v3".to_vec(), b"from :4\n".to_vec()),
-        ];
-        let annotated = BTreeSet::from([b"refs/tags/v2".to_vec()]);
-        let mut out = Vec::new();
-        let mut import_broken = false;
-
-        flush_lightweight_tag_resets(
-            &mut buffered,
-            &annotated,
-            &mut out,
-            None,
-            &mut import_broken,
-        )
-        .expect("flush should succeed");
-
-        assert!(buffered.is_empty(), "buffer should be consumed");
-        let text = String::from_utf8(out).expect("output should be utf8");
-        assert!(text.contains("reset refs/tags/v1\nfrom :1\n"));
-        assert!(
-            !text.contains("from :2\n"),
-            "duplicate reset should be suppressed"
-        );
-        assert!(
-            !text.contains("refs/tags/v2"),
-            "annotated tag should be skipped"
-        );
-        assert!(text.contains("reset refs/tags/v3\nfrom :4\n"));
-        assert!(!import_broken);
-    }
-
-    #[test]
-    fn flush_lightweight_tag_resets_marks_import_broken_on_broken_pipe() {
-        let mut buffered = vec![(b"refs/tags/v1".to_vec(), b"from :1\n".to_vec())];
-        let annotated = BTreeSet::new();
-        let mut out = Vec::new();
-        let mut pipe = BrokenPipeWriter;
-        let mut import_broken = false;
-
-        flush_lightweight_tag_resets(
-            &mut buffered,
-            &annotated,
-            &mut out,
-            Some(&mut pipe),
-            &mut import_broken,
-        )
-        .expect("broken pipe should not fail flush");
-
-        assert!(import_broken, "broken pipe should be tracked");
-    }
-
-    #[test]
     fn resolve_reset_target_handles_mark_hex_and_empty_inputs() {
         let repo = init_repo();
-        let opts = Options {
-            target: repo.path().to_path_buf(),
-            ..Options::default()
-        };
         let mark_map =
             HashMap::from([(7_u32, b"1234567890abcdef1234567890abcdef12345678".to_vec())]);
 
-        assert!(resolve_reset_target(b"", &mark_map, &opts).is_err());
+        assert!(resolve_reset_target(b"", &mark_map, repo.path()).is_err());
 
-        let by_mark = resolve_reset_target(b":7", &mark_map, &opts).expect("mark should resolve");
+        let by_mark =
+            resolve_reset_target(b":7", &mark_map, repo.path()).expect("mark should resolve");
         assert_eq!(
             by_mark,
             b"1234567890abcdef1234567890abcdef12345678".to_vec()
         );
 
-        assert!(resolve_reset_target(b":999", &mark_map, &opts).is_err());
+        assert!(resolve_reset_target(b":999", &mark_map, repo.path()).is_err());
 
         let by_hex = resolve_reset_target(
             b"ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD",
             &mark_map,
-            &opts,
+            repo.path(),
         )
         .expect("hex target should resolve");
         assert_eq!(by_hex, b"abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_vec());
@@ -790,20 +698,18 @@ mod tests {
     #[test]
     fn resolve_reset_target_resolves_refspec_with_rev_parse() {
         let repo = init_repo();
-        let opts = Options {
-            target: repo.path().to_path_buf(),
-            ..Options::default()
-        };
         let mark_map = HashMap::new();
 
         let head = git_output(repo.path(), &["rev-parse", "HEAD"])
             .trim()
             .to_string();
         let resolved =
-            resolve_reset_target(b"HEAD", &mark_map, &opts).expect("HEAD should produce oid");
+            resolve_reset_target(b"HEAD", &mark_map, repo.path()).expect("HEAD should produce oid");
         assert_eq!(String::from_utf8_lossy(&resolved), head);
 
-        assert!(resolve_reset_target(b"refs/heads/does-not-exist", &mark_map, &opts).is_err());
+        assert!(
+            resolve_reset_target(b"refs/heads/does-not-exist", &mark_map, repo.path()).is_err()
+        );
     }
 
     #[test]
@@ -860,33 +766,19 @@ mod tests {
             },
         };
 
-        let mut fe = Command::new("git")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("spawn git --version");
-        let mut filtered = Vec::<u8>::new();
+        let changes = RefChanges {
+            ref_renames: BTreeSet::from([(b"refs/heads/old".to_vec(), b"refs/heads/new".to_vec())]),
+            commit_pairs: vec![(old1, Some(1)), (old2, None)],
+            ..Default::default()
+        };
         finalize(
-            FinalizeContext {
-                opts: &opts,
+            &RepositoryFinalizer {
+                target: repo.path(),
                 debug_dir: &debug_dir,
-                ref_renames: BTreeSet::from([(
-                    b"refs/heads/old".to_vec(),
-                    b"refs/heads/new".to_vec(),
-                )]),
-                commit_pairs: vec![(old1.clone(), Some(1)), (old2.clone(), None)],
-                buffered_tag_resets: vec![(b"refs/tags/v1".to_vec(), b"from :1\n".to_vec())],
-                annotated_tag_refs: BTreeSet::new(),
-                updated_branch_refs: BTreeSet::new(),
-                branch_reset_targets: Vec::new(),
-                import_broken: false,
-                allow_flush_tag_resets: true,
             },
-            &mut filtered,
-            Some(Box::new(Vec::<u8>::new())),
-            &mut fe,
-            None,
-            Some(report),
+            &opts.to_rewrite_plan().unwrap(),
+            &changes,
+            &report,
         )
         .expect("finalize should succeed");
 
@@ -904,9 +796,6 @@ mod tests {
         assert!(report_json.contains("\"blobs_stripped_by_size\": 2"));
         assert!(report_json.contains("\"samples\""));
         assert!(report_json.contains("\"modified\""));
-
-        let filtered_out = String::from_utf8(filtered).expect("filtered bytes should be utf8");
-        assert!(filtered_out.contains("reset refs/tags/v1\nfrom :1\n"));
     }
 
     #[test]
@@ -936,30 +825,14 @@ mod tests {
             ..Default::default()
         };
 
-        let mut fe = Command::new("git")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("spawn git --version");
-        let mut filtered_out = Vec::<u8>::new();
-        finalize(
-            FinalizeContext {
-                opts: &opts,
-                debug_dir: &debug_dir,
-                ref_renames: BTreeSet::new(),
-                commit_pairs: Vec::new(),
-                buffered_tag_resets: Vec::new(),
-                annotated_tag_refs: BTreeSet::new(),
-                updated_branch_refs: BTreeSet::new(),
-                branch_reset_targets: Vec::new(),
-                import_broken: false,
-                allow_flush_tag_resets: false,
-            },
-            &mut filtered_out,
-            None,
-            &mut fe,
-            None,
-            None,
+        RepositoryFinalizer {
+            target: repo.path(),
+            debug_dir: &debug_dir,
+        }
+        .finalize(
+            &opts.to_rewrite_plan().unwrap(),
+            RefChanges::default(),
+            &RewriteResult::default(),
         )
         .expect("finalize should succeed");
 

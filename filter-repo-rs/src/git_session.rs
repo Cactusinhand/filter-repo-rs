@@ -1,0 +1,319 @@
+//! Own the Git subprocesses for one rewrite, including partially opened sessions.
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus};
+
+use crate::ports::{ImportChannel, RewriteSession, RewriteStreams};
+
+/// `Child` doesn't reap on drop. Attach this guard before any fallible pipe
+/// setup so even an error starting the next command can't leave a child behind.
+pub(crate) struct ChildGuard {
+    child: Child,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    pub(crate) fn new(child: Child) -> Self {
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    pub(crate) fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+pub(crate) struct GitRewriteSession {
+    exporter: ChildGuard,
+    export: BufReader<ChildStdout>,
+    import: Option<(ChildGuard, GitImportChannel)>,
+}
+
+impl GitRewriteSession {
+    pub(crate) fn open(mut export: Command, import: Option<Command>) -> io::Result<Self> {
+        let mut exporter = ChildGuard::new(
+            export
+                .spawn()
+                .map_err(|e| io::Error::other(format!("failed to spawn git fast-export: {e}")))?,
+        );
+        let stdout = exporter
+            .child_mut()
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("git fast-export produced no stdout"))?;
+        let import = if let Some(mut command) = import {
+            let mut importer =
+                ChildGuard::new(command.spawn().map_err(|e| {
+                    io::Error::other(format!("failed to spawn git fast-import: {e}"))
+                })?);
+            let input = importer
+                .child_mut()
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("git fast-import produced no stdin"))?;
+            let output = importer
+                .child_mut()
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("git fast-import produced no stdout"))?;
+            Some((
+                importer,
+                GitImportChannel {
+                    input: BufWriter::new(input),
+                    output: BufReader::new(output),
+                },
+            ))
+        } else {
+            None
+        };
+        Ok(Self {
+            exporter,
+            export: BufReader::new(stdout),
+            import,
+        })
+    }
+}
+
+impl Drop for GitRewriteSession {
+    fn drop(&mut self) {
+        // The stream processor aborted. Stop the importer before closing its
+        // stdin, and don't let BufWriter publish a buffered, partial command.
+        if let Some((importer, channel)) = self.import.take() {
+            drop(importer);
+            drop(channel.input.into_parts());
+        }
+    }
+}
+
+impl RewriteSession for GitRewriteSession {
+    fn split(&mut self) -> RewriteStreams<'_> {
+        RewriteStreams {
+            export: &mut self.export,
+            import: self
+                .import
+                .as_mut()
+                .map(|(_, channel)| channel as &mut dyn ImportChannel),
+        }
+    }
+
+    fn finish(mut self: Box<Self>, import_broken: bool) -> io::Result<()> {
+        let (importer, flushed) = match self.import.take() {
+            Some((child, mut channel)) => {
+                drop(channel.output);
+                let result = channel.input.flush();
+                // Close stdin before waiting; don't retry a failed flush on drop.
+                drop(channel.input.into_parts());
+                (Some(child), result)
+            }
+            None => (None, Ok(())),
+        };
+        let stop_export = import_broken || flushed.is_err();
+        if stop_export {
+            let _ = self.exporter.child_mut().kill();
+        }
+
+        // Always reap both before reporting the first failure. An exporter
+        // killed because of a broken importer must not hide the import error.
+        let export_status = self.exporter.wait();
+        let import_status = importer.map(|mut child| child.wait()).transpose();
+        let export_status = export_status.map_err(|e| stage_error("waiting for fast-export", e))?;
+        let import_status = import_status.map_err(|e| stage_error("waiting for fast-import", e))?;
+        if !export_status.success() && !stop_export {
+            return Err(io::Error::other(format!(
+                "fast-export failed: {export_status}"
+            )));
+        }
+        if let Some(status) = import_status {
+            if !status.success() {
+                return Err(io::Error::other(format!("fast-import failed: {status}")));
+            }
+        }
+        flushed.map_err(|e| stage_error("flushing fast-import", e))?;
+        if import_broken {
+            return Err(io::Error::other("fast-import failed: broken pipe"));
+        }
+        Ok(())
+    }
+}
+
+fn stage_error(stage: &str, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{stage} failed: {err}"))
+}
+
+struct GitImportChannel {
+    input: BufWriter<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+impl Write for GitImportChannel {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.input.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.input.flush()
+    }
+}
+
+impl ImportChannel for GitImportChannel {
+    fn resolve_mark(&mut self, mark: u32) -> io::Result<Option<Vec<u8>>> {
+        writeln!(self.input, "get-mark :{mark}")?;
+        self.input.flush()?;
+        let mut line = Vec::with_capacity(64);
+        loop {
+            line.clear();
+            if self.output.read_until(b'\n', &mut line)? == 0 {
+                return Ok(None);
+            }
+            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                line.pop();
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let oid = if let Some(rest) = line.strip_prefix(b"mark ") {
+                let mut idx = 0;
+                let mut value = 0_u32;
+                while idx < rest.len() && rest[idx].is_ascii_digit() {
+                    value = value
+                        .saturating_mul(10)
+                        .saturating_add((rest[idx] - b'0') as u32);
+                    idx += 1;
+                }
+                if idx == 0 || value != mark {
+                    continue;
+                }
+                while idx < rest.len() && rest[idx] == b' ' {
+                    idx += 1;
+                }
+                &rest[idx..]
+            } else {
+                &line[..]
+            };
+            if oid.iter().all(u8::is_ascii_hexdigit) {
+                return Ok(Some(oid.to_ascii_lowercase()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    // A portable command with no output and a predictable exit status.
+    fn check_ref(name: &str) -> Command {
+        let mut command = Command::new("git");
+        command
+            .args(["check-ref-format", name])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn live_mark_lookup_and_buffered_done_reach_the_same_importer() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(repo.path())
+                .args(args)
+                .stdout(Stdio::piped());
+            cmd
+        };
+        assert!(git(&["init", "--quiet"]).status().unwrap().success());
+        let expected = git(&["hash-object", "--stdin"]).output().unwrap();
+        assert!(expected.status.success());
+        let export = git(&["fast-export", "--all", "--use-done-feature"]);
+        let mut import = git(&["fast-import", "--quiet"]);
+        import.stdin(Stdio::piped());
+        let mut session = GitRewriteSession::open(export, Some(import)).unwrap();
+        let streams = session.split();
+        let mut stream = String::new();
+        streams.export.read_to_string(&mut stream).unwrap();
+        assert!(stream.ends_with("done\n"));
+        let channel = streams.import.unwrap();
+        channel
+            .write_all(b"feature done\nblob\nmark :1\ndata 0\n\n")
+            .unwrap();
+        let oid = channel.resolve_mark(1).unwrap().unwrap();
+        assert_eq!(oid, expected.stdout.trim_ascii_end());
+        // With 'feature done' fast-import fails on EOF if finish drops the buffer.
+        channel.write_all(b"done\n").unwrap();
+        Box::new(session).finish(false).unwrap();
+    }
+
+    #[test]
+    fn preview_only_waits_for_export_and_reports_its_failure() {
+        let mut session = GitRewriteSession::open(check_ref("invalid"), None).unwrap();
+        assert!(session.split().import.is_none());
+        let err = Box::new(session).finish(false).unwrap_err();
+        assert!(err.to_string().starts_with("fast-export failed:"));
+    }
+
+    #[test]
+    fn broken_import_reports_its_own_failure_not_the_stopped_exporter() {
+        let session =
+            GitRewriteSession::open(check_ref("refs/heads/main"), Some(check_ref("invalid")))
+                .unwrap();
+        let err = Box::new(session).finish(true).unwrap_err();
+        assert!(err.to_string().starts_with("fast-import failed:"));
+        assert!(!err.to_string().contains("broken pipe"));
+    }
+
+    #[test]
+    fn closed_pipe_is_not_lost_when_flushing_the_last_buffer() {
+        let mut session = GitRewriteSession::open(
+            check_ref("refs/heads/main"),
+            Some(check_ref("refs/heads/main")),
+        )
+        .unwrap();
+        // Force the reader to exit successfully before the buffered write.
+        let (child, channel) = session.import.as_mut().unwrap();
+        assert!(child.wait().unwrap().success());
+        channel.write_all(b"done\n").unwrap();
+        let err = Box::new(session).finish(false).unwrap_err();
+        assert!(err.to_string().starts_with("flushing fast-import failed:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_import_spawn_reaps_a_blocked_exporter_before_returning() {
+        use std::io::Read;
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+        // Keep the peer open so the exporter cannot finish by reading EOF.
+        let (mut peer, input) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut export = Command::new("git");
+        export
+            .args(["hash-object", "--stdin"])
+            .stdin(Stdio::from(OwnedFd::from(input)))
+            .stdout(Stdio::piped());
+        let repo = tempfile::tempdir().unwrap();
+        let import = Command::new(repo.path().join("does-not-exist"));
+        let err = GitRewriteSession::open(export, Some(import)).err().unwrap();
+        assert!(err
+            .to_string()
+            .starts_with("failed to spawn git fast-import:"));
+        // A stranded child would still hold the other end (WouldBlock).
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+}

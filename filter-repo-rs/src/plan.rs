@@ -4,6 +4,8 @@
 //! application layer consumes the smaller, validated types in this module so
 //! policy code does not need to know about argument parsing or Git processes.
 
+use std::collections::BTreeSet;
+
 use regex::bytes::Regex;
 
 use crate::pathutil::PathCompatPolicy;
@@ -22,7 +24,7 @@ pub(crate) struct SafetyPolicy {
     pub enforce_sanity: bool,
     pub dry_run: bool,
     pub backup: bool,
-    pub backup_path: Option<std::path::PathBuf>,
+    pub reset: bool,
     pub cleanup: CleanupPolicy,
 }
 
@@ -41,10 +43,9 @@ pub(crate) struct OutputPolicy {
     pub dump_streams: bool,
     pub preview_json: bool,
     pub debug_mode: bool,
-    pub path_compat_policy: PathCompatPolicy,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct PathPolicy {
     pub paths: Vec<Vec<u8>>,
     pub path_globs: Vec<Vec<u8>>,
@@ -95,10 +96,46 @@ impl PathPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum DatePolicy {
+    #[default]
+    Preserve,
+    Shift(i64),
+    Set(i64),
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RefPolicy {
+    pub tag_rename: Option<(Vec<u8>, Vec<u8>)>,
+    pub branch_rename: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CommitPolicy {
+    pub keep_empty: bool,
+    pub keep_degenerate: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExportPolicy {
+    pub date_order: bool,
+    pub no_data: bool,
+    pub quotepath: bool,
+    pub reencode: bool,
+    pub require_reencode: bool,
+    pub mark_tags: bool,
+    pub require_mark_tags: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RewritePlan {
     pub scope: RefScope,
     pub path_policy: PathPolicy,
+    pub ref_policy: RefPolicy,
+    pub commit_policy: CommitPolicy,
+    pub date_policy: DatePolicy,
+    pub max_blob_size: Option<usize>,
+    pub export: ExportPolicy,
     pub safety_policy: SafetyPolicy,
     pub output_policy: OutputPolicy,
 }
@@ -112,8 +149,46 @@ pub(crate) struct RewriteStatistics {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RewriteResult {
     pub statistics: RewriteStatistics,
-    pub preview: Option<crate::preview::Preview>,
+    pub summary: StreamSummary,
+    pub preview: Option<Preview>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PathCompatStats {
+    pub policy: String,
+    pub sanitized: usize,
+    pub skipped: usize,
+    pub sanitized_samples: Vec<String>,
+    pub skipped_samples: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct StreamSummary {
+    pub stripped_by_size: usize,
+    pub stripped_by_sha: usize,
+    pub modified: usize,
+    pub size_samples: Vec<Vec<u8>>,
+    pub sha_samples: Vec<Vec<u8>>,
+    pub modified_samples: Vec<Vec<u8>>,
+    pub path_compat: PathCompatStats,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Preview {
+    pub refs: BTreeSet<String>,
+    pub total: usize,
+    pub selected: usize,
+}
+
+/// The importer writes the final object IDs only when it exits. Keep marks
+/// and pending ref changes separate from committed repository state.
+#[derive(Default)]
+pub(crate) struct RefChanges {
+    pub ref_renames: BTreeSet<(Vec<u8>, Vec<u8>)>,
+    pub commit_pairs: Vec<(Vec<u8>, Option<u32>)>,
+    pub updated_branch_refs: BTreeSet<Vec<u8>>,
+    pub branch_reset_targets: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 #[cfg(test)]
@@ -153,12 +228,17 @@ mod tests {
                 path_renames: Vec::new(),
                 path_compat_policy: PathCompatPolicy::default(),
             },
+            ref_policy: RefPolicy::default(),
+            commit_policy: CommitPolicy::default(),
+            date_policy: DatePolicy::Preserve,
+            max_blob_size: None,
+            export: ExportPolicy::default(),
             safety_policy: SafetyPolicy {
                 force: true,
                 enforce_sanity: true,
                 dry_run: true,
                 backup: false,
-                backup_path: None,
+                reset: true,
                 cleanup: CleanupPolicy::None,
             },
             output_policy: OutputPolicy {
@@ -168,7 +248,6 @@ mod tests {
                 dump_streams: false,
                 preview_json: false,
                 debug_mode: false,
-                path_compat_policy: PathCompatPolicy::default(),
             },
         };
         assert_eq!(plan.scope.refs, vec!["refs/heads/main"]);

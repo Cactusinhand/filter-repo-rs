@@ -498,7 +498,14 @@ fn fe_stream_override_requires_debug_mode() {
     )
     .expect("write dummy stream");
 
+    let debug = repo.join(".git/filter-repo/preview/debug");
+    std::fs::create_dir_all(&debug).unwrap();
+    let previous = debug.join("fast-export.filtered");
+    std::fs::write(&previous, "previous preview").unwrap();
+
     let err = run_tool(&repo, |o| {
+        o.dry_run = true;
+        o.dump_streams = true;
         #[allow(deprecated)]
         {
             o.fe_stream_override = Some(stream_path.clone());
@@ -506,6 +513,8 @@ fn fe_stream_override_requires_debug_mode() {
     })
     .expect_err("fe_stream_override without debug should error");
 
+    assert_eq!(std::fs::read(previous).unwrap(), b"previous preview");
+    assert!(!debug.join("fast-export.original").exists());
     let msg = format!("{}", err);
     assert!(
         msg.contains("FRRS_DEBUG"),

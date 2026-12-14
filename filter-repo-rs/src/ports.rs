@@ -1,31 +1,50 @@
-//! Application boundary markers and the transitional rewrite backend seam.
-//!
-//! The first migration step keeps the existing Git subprocess implementation
-//! behind one backend.  The marker traits make the intended split explicit;
-//! their concrete operations will be introduced as the stream and finalize
-//! paths move out of the legacy backend.
+//! Dependencies of a single rewrite. No process handles cross this boundary.
+use std::io::{self, BufRead, Write};
 
-use crate::error::Result;
-use crate::plan::{RewritePlan, RewriteResult};
-
-pub(crate) trait FastExportPort {}
-pub(crate) trait FastImportPort {}
-pub(crate) trait RefStore {}
-pub(crate) trait ArtifactStore {}
-pub(crate) trait EventSink {}
-
-pub(crate) trait RewriteBackend:
-    FastExportPort + FastImportPort + RefStore + ArtifactStore + EventSink
-{
-    fn rewrite(&self, plan: &RewritePlan) -> Result<RewriteResult>;
+use crate::plan::{RefChanges, RewritePlan, RewriteResult};
+pub(crate) trait ImportChannel: Write {
+    /// Query the same live importer that received the commit, not the source repo.
+    fn resolve_mark(&mut self, mark: u32) -> io::Result<Option<Vec<u8>>>;
 }
 
-pub(crate) struct RewritePorts<'a> {
-    pub backend: &'a dyn RewriteBackend,
+pub(crate) struct RewriteStreams<'a> {
+    pub export: &'a mut dyn BufRead,
+    pub import: Option<&'a mut dyn ImportChannel>,
 }
 
-impl<'a> RewritePorts<'a> {
-    pub(crate) fn new(backend: &'a dyn RewriteBackend) -> Self {
-        Self { backend }
-    }
+pub(crate) trait RewriteSession {
+    fn split(&mut self) -> RewriteStreams<'_>;
+    /// Success requires both ends to finish. Dropping an unfinished session aborts it.
+    fn finish(self: Box<Self>, import_broken: bool) -> io::Result<()>;
+}
+
+pub(crate) trait HistorySource {
+    fn open(&self, plan: &RewritePlan) -> io::Result<Box<dyn RewriteSession>>;
+    fn blob_sizes(&self, plan: &RewritePlan) -> Box<dyn BlobSizes>;
+}
+
+pub(crate) trait BlobSizes {
+    fn is_oversize(&mut self, sha: &[u8]) -> bool;
+}
+
+pub(crate) trait StripIds {
+    fn contains_hex(&self, sha_hex: &[u8]) -> io::Result<bool>;
+}
+
+pub(crate) struct StreamDumps {
+    pub original: Box<dyn Write>,
+    pub filtered: Box<dyn Write>,
+}
+
+pub(crate) trait ArtifactStore {
+    fn open_dumps(&self) -> io::Result<StreamDumps>;
+}
+
+pub(crate) trait Finalizer {
+    fn finalize(
+        &self,
+        plan: &RewritePlan,
+        changes: RefChanges,
+        result: &RewriteResult,
+    ) -> io::Result<()>;
 }
