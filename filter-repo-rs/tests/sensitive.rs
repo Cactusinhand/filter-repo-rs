@@ -185,3 +185,49 @@ fn sensitive_mode_validation_rejects_custom_paths() {
         "unexpected error: {error_msg}"
     );
 }
+
+#[test]
+fn failed_fetch_keeps_backup_and_stops_before_migration_or_import() {
+    let repo = init_repo();
+    assert_eq!(
+        run_git(
+            &repo,
+            &["remote", "add", "origin", "./missing-private-remote"]
+        )
+        .0,
+        0
+    );
+    let (out, log) = run_cli_with_git_spy(
+        &repo,
+        &[
+            "--force",
+            "--sensitive",
+            "--backup",
+            "--backup-path",
+            "before.bundle",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let commands = git_commands_for_repo(&repo, &log);
+    let index = |name| {
+        commands
+            .iter()
+            .position(|args| args.iter().any(|arg| arg == name))
+    };
+    assert!(index("bundle").unwrap() < index("fetch").unwrap());
+    assert!(
+        index("update-ref").is_none()
+            && index("fast-export").is_none()
+            && index("fast-import").is_none()
+    );
+    assert!(repo.join("before.bundle").is_file());
+    assert!(!repo.join(".git/filter-repo/already_ran").exists());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Backup bundle saved to "));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Fetching all refs") && stderr.contains("partially rewritten"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("missing-private-remote"), "{stderr}");
+    assert!(!stderr.contains("New history written"), "{stderr}");
+}

@@ -277,6 +277,17 @@ impl Options {
         }
     }
 
+    pub(crate) fn safety_policy(&self) -> SafetyPolicy {
+        SafetyPolicy {
+            force: self.force,
+            enforce_sanity: self.enforce_sanity,
+            dry_run: self.dry_run,
+            backup: self.backup,
+            reset: self.reset,
+            cleanup: self.cleanup.into(),
+        }
+    }
+
     pub(crate) fn to_rewrite_plan(&self) -> Result<RewritePlan, FilterRepoError> {
         if self.mode != Mode::Filter || self.detect_secrets {
             return Err(FilterRepoError::invalid_options(
@@ -319,14 +330,7 @@ impl Options {
                 no_fetch: self.no_fetch,
             },
             path_policy: self.path_policy(),
-            safety_policy: SafetyPolicy {
-                force: self.force,
-                enforce_sanity: self.enforce_sanity,
-                dry_run: self.dry_run,
-                backup: self.backup,
-                reset: self.reset,
-                cleanup: self.cleanup.into(),
-            },
+            safety_policy: self.safety_policy(),
             output_policy: OutputPolicy {
                 quiet: self.quiet,
                 write_report: self.write_report,

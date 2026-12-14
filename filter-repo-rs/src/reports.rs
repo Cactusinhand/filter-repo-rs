@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::artifacts::create_file;
 use crate::plan::{OutputPolicy, RewriteResult};
-use crate::ports::ReportSink;
+use crate::ports::{EventSink, ReportSink, RewriteEvent};
 
 pub(crate) struct Reports<'a>(pub &'a Path);
 
@@ -16,6 +16,7 @@ impl ReportSink for Reports<'_> {
         output: &OutputPolicy,
         dry_run: bool,
         result: &RewriteResult,
+        events: EventSink<'_>,
     ) -> io::Result<()> {
         let paths = &result.summary.path_compat;
         if !output.write_report
@@ -34,13 +35,12 @@ impl ReportSink for Reports<'_> {
             let mut file = create_file(&path)?;
             writeln!(file, "=== Windows Path Compatibility Report ===")?;
             windows.write(&mut file, "Sanitized paths", "Skipped paths")?;
-            eprintln!(
-                "warning: path compatibility policy '{}' (sanitized: {}, skipped: {}); details: {}",
-                windows.summary.policy,
-                windows.summary.sanitized,
-                windows.summary.skipped,
-                path.display()
-            );
+            events(RewriteEvent::PathCompatibility {
+                policy: windows.summary.policy.clone(),
+                sanitized: windows.summary.sanitized,
+                skipped: windows.summary.skipped,
+                report: path.display().to_string(),
+            });
         }
         if output.write_report {
             let mut file = create_file(self.0.join("report.txt"))?;
@@ -287,7 +287,7 @@ mod tests {
         paths.sanitized_samples.push("bad? -> bad_".into());
 
         Reports(&target)
-            .write_reports(&output(true, true), false, &result)
+            .write_reports(&output(true, true), false, &result, &|_| {})
             .unwrap();
         let text = fs::read_to_string(target.join("report.txt")).unwrap();
         assert_eq!(
@@ -344,13 +344,29 @@ bad? -> bad_
         let reports = Reports(&target);
         let mut result = RewriteResult::default();
         let policy = output(false, false);
-        reports.write_reports(&policy, true, &result).unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
+        let record = |event| events.borrow_mut().push(event);
+        reports
+            .write_reports(&policy, true, &result, &record)
+            .unwrap();
+        assert!(events.borrow().is_empty());
         assert!(!target.exists());
         let paths = &mut result.summary.path_compat;
         paths.policy = "skip".into();
         paths.skipped = 1;
         paths.skipped_samples.push("bad?".into());
-        reports.write_reports(&policy, true, &result).unwrap();
+        reports
+            .write_reports(&policy, true, &result, &record)
+            .unwrap();
+        assert_eq!(
+            events.take(),
+            [RewriteEvent::PathCompatibility {
+                policy: "skip".into(),
+                sanitized: 0,
+                skipped: 1,
+                report: target.join("windows-path-report.txt").display().to_string(),
+            }]
+        );
         let text = fs::read_to_string(target.join("windows-path-report.txt")).unwrap();
         assert_eq!(text, "=== Windows Path Compatibility Report ===\nPolicy: skip\nSanitized: 0\nSkipped: 1\n\n=== Skipped paths ===\nbad?\n");
         assert!(!target.join("report.json").exists());
@@ -367,7 +383,7 @@ bad? -> bad_
             serde_json::from_slice::<Value>(&fs::read(target.join("report.json")).unwrap()).unwrap()
         };
         reports
-            .write_reports(&output(true, true), true, &result)
+            .write_reports(&output(true, true), true, &result, &|_| {})
             .unwrap();
         assert!(fs::read_to_string(target.join("report.txt"))
             .unwrap()
@@ -377,7 +393,7 @@ bad? -> bad_
         assert_eq!(report["samples"], json!({}));
         result.summary.path_compat.skipped = 1;
         reports
-            .write_reports(&output(false, true), true, &result)
+            .write_reports(&output(false, true), true, &result, &|_| {})
             .unwrap();
         let windows = &read_json()["windows_path"];
         assert_eq!(windows["summary"]["skipped"], 1);

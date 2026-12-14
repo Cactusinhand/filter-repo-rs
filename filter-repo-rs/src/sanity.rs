@@ -37,11 +37,13 @@
 //! ```
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Instant;
 
 use crate::error_core::Result as FilterRepoResult;
 use crate::git_config::GitConfig;
 use crate::opts::Options;
+use crate::plan::SafetyPolicy;
 pub use crate::preflight_error::{ConflictType, SanityCheckError, UnpushedBranch};
 
 mod already_ran;
@@ -93,18 +95,29 @@ pub struct SanityCheckContext {
     pub replace_refs: std::collections::HashSet<String>,
 }
 
-impl From<&Options> for PreflightPlan {
-    fn from(opts: &Options) -> Self {
-        let mode = if opts.force || !opts.enforce_sanity {
+impl PreflightPlan {
+    fn new(
+        safety: &SafetyPolicy,
+        sensitive: bool,
+        source: &Path,
+        target: &Path,
+        override_stream: bool,
+    ) -> Self {
+        let mode = if safety.force || !safety.enforce_sanity {
             Mode::Skip
-        } else if opts.dry_run {
+        } else if safety.dry_run {
             Mode::Preview
         } else {
             Mode::Rewrite
         };
         Self {
             mode,
-            sensitive: SensitiveModeValidator::inputs(opts),
+            sensitive: SensitiveModeValidator::inputs(
+                sensitive && mode != Mode::Skip,
+                source,
+                target,
+                override_stream,
+            ),
         }
     }
 }
@@ -158,10 +171,32 @@ impl From<&Options> for PreflightPlan {
 /// }
 /// ```
 pub fn preflight(opts: &Options) -> FilterRepoResult<()> {
+    // Standalone preflight deliberately accepts callers without a complete
+    // or valid rewrite, for example when only the repository is being checked.
+    check(
+        &opts.safety_policy(),
+        opts.sensitive,
+        &opts.source,
+        &opts.target,
+        opts.fe_stream_override.is_some(),
+        opts.debug_mode,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn check(
+    safety: &SafetyPolicy,
+    sensitive: bool,
+    source: &Path,
+    target: &Path,
+    override_stream: bool,
+    debug_mode: bool,
+) -> Result<(), SanityCheckError> {
+    let plan = PreflightPlan::new(safety, sensitive, source, target, override_stream);
     let start = Instant::now();
-    let debug = DebugOutputManager::new(opts.debug_mode);
-    let repo = repository::GitRepository::new(&opts.target, &debug);
-    let count = preflight::run(opts.into(), &repo, |event| debug.observe(event))?;
+    let debug = DebugOutputManager::new(debug_mode);
+    let repo = repository::GitRepository::new(target, &debug);
+    let count = preflight::run(plan, &repo, |event| debug.observe(event))?;
     if count > 0 {
         debug.log_preflight_summary(start.elapsed(), count);
     }

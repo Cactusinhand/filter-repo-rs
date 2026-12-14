@@ -1,9 +1,13 @@
 //! Compatibility entry points for existing library clients and benchmarks.
 //! Production stream processing uses the policy-based functions directly.
-use crate::commit::{self, AuthorRewriter, MailmapRewriter};
-use crate::filechange::{self, HandleFileChangeOutcome};
-use crate::identity::{rewrite_commit_identity_line, rewrite_timestamp_line};
+use crate::commit_policy as commit;
+use crate::file_changes::{self, HandleFileChangeOutcome};
+use crate::identity::{
+    rewrite_commit_identity_line, rewrite_timestamp_line, AuthorRewriter, MailmapRewriter,
+};
 use crate::message::{blob_regex, msg_regex, rewrite_message, MessageReplacer, ShortHashMapper};
+use crate::pipes::GitSettings;
+use crate::rewrite::{RewriteInputs, RuleFiles};
 use crate::Options;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -11,6 +15,31 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::path::Path;
 use std::process::ChildStdout;
+
+// Borrow external locations once at the compatibility boundary. Behavior
+// and the selected refs come exclusively from the validated plan.
+impl<'a> From<&'a Options> for RewriteInputs<'a> {
+    fn from(opts: &'a Options) -> Self {
+        Self {
+            git: GitSettings {
+                source: &opts.source,
+                target: &opts.target,
+                caps: &opts.git_caps,
+                stream_override: opts.fe_stream_override.as_deref(),
+            },
+            backup_path: opts.backup_path.as_deref(),
+            rules: RuleFiles {
+                message: opts.replace_message_file.as_deref(),
+                text: opts.replace_text_file.as_deref(),
+                author: opts.author_rewrite_file.as_deref(),
+                committer: opts.committer_rewrite_file.as_deref(),
+                email: opts.email_rewrite_file.as_deref(),
+                mailmap: opts.mailmap_file.as_deref(),
+                strip_ids: opts.strip_blobs_with_ids.as_deref(),
+            },
+        }
+    }
+}
 
 pub fn rename_commit_header_ref(
     line: &[u8],
@@ -95,7 +124,7 @@ pub fn handle_file_change_line(
     line: &[u8],
     opts: &Options,
 ) -> Result<HandleFileChangeOutcome, String> {
-    filechange::handle_file_change_with_policy(line, &opts.path_policy())
+    file_changes::handle_file_change_with_policy(line, &opts.path_policy())
 }
 
 #[doc(hidden)]

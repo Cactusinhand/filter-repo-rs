@@ -19,7 +19,7 @@ pub(crate) fn publish(
     if plan.safety_policy.dry_run {
         ports
             .reports
-            .write_reports(&plan.output_policy, true, &result)
+            .write_reports(&plan.output_policy, true, &result, ports.events)
             .at(Stage::Preview)?;
         return Ok(result);
     }
@@ -47,10 +47,13 @@ pub(crate) fn publish(
     }
     ports
         .reports
-        .write_reports(&plan.output_policy, false, &result)
+        .write_reports(&plan.output_policy, false, &result, ports.events)
         .at(Stage::Report)?;
     if !plan.scope.sensitive && !plan.scope.partial {
-        ports.cleanup.remove_origin().at(Stage::RemoveOrigin)?;
+        ports
+            .cleanup
+            .remove_origin(ports.events)
+            .at(Stage::RemoveOrigin)?;
     }
     let cleanup = plan.safety_policy.cleanup;
     if cleanup != CleanupPolicy::None {

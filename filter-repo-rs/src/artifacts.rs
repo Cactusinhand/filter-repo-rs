@@ -6,7 +6,7 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 
 use crate::plan::{CommitMap, RefMap, TargetMarks};
-use crate::ports::{ArtifactStore, StreamDumps};
+use crate::ports::{ArtifactStore, EventSink, RewriteEvent, StreamDumps};
 
 pub(crate) fn directory(git_dir: &Path, preview: bool) -> PathBuf {
     let mut dir = git_dir.join("filter-repo");
@@ -55,9 +55,9 @@ pub(crate) fn create_file(path: impl AsRef<Path>) -> io::Result<File> {
 pub(crate) struct Artifacts<'a>(pub &'a Path);
 
 impl ArtifactStore for Artifacts<'_> {
-    fn open_dumps(&self) -> io::Result<StreamDumps> {
+    fn open_dumps(&self, events: EventSink<'_>) -> io::Result<StreamDumps> {
         let dir = self.0.join("debug");
-        eprintln!("WARNING: --dump-streams saves potentially sensitive history in {}. Do not share these files.", dir.display());
+        events(RewriteEvent::DumpStreams(dir.display().to_string()));
         let dump = |name: &str| create_file(dir.join(name)).map(BufWriter::new);
         Ok(StreamDumps {
             filtered: Box::new(dump("fast-export.filtered")?),

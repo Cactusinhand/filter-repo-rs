@@ -40,7 +40,7 @@ pub(crate) enum CleanupPolicy {
     Aggressive,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OutputPolicy {
     pub quiet: bool,
     pub write_report: bool,
@@ -206,6 +206,43 @@ pub(crate) struct RefUpdates {
     pub delete: Vec<Vec<u8>>,
 }
 
+/// A full rewrite of all refs for tests that exercise the engine directly.
+#[cfg(test)]
+impl RewritePlan {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            scope: RefScope {
+                refs: vec!["--all".into()],
+                partial: false,
+                sensitive: false,
+                no_fetch: false,
+            },
+            safety_policy: SafetyPolicy {
+                force: false,
+                enforce_sanity: true,
+                dry_run: false,
+                backup: false,
+                reset: true,
+                cleanup: CleanupPolicy::None,
+            },
+            output_policy: OutputPolicy::default(),
+            path_policy: PathPolicy::default(),
+            ref_policy: RefPolicy::default(),
+            commit_policy: CommitPolicy::default(),
+            date_policy: DatePolicy::Preserve,
+            blob_policy: BlobPolicy::default(),
+            message_policy: MessagePolicy::default(),
+            identity_policy: IdentityPolicy::default(),
+            export: ExportPolicy {
+                reencode: true,
+                quotepath: true,
+                mark_tags: true,
+                ..Default::default()
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,45 +265,11 @@ mod tests {
 
     #[test]
     fn rewrite_plan_preserves_scope_and_safety_intent() {
-        let plan = RewritePlan {
-            scope: RefScope {
-                refs: vec!["refs/heads/main".to_string()],
-                partial: true,
-                sensitive: false,
-                no_fetch: false,
-            },
-            path_policy: PathPolicy {
-                paths: Vec::new(),
-                path_globs: Vec::new(),
-                path_regexes: Vec::new(),
-                invert_paths: false,
-                path_renames: Vec::new(),
-                path_compat_policy: PathCompatPolicy::default(),
-            },
-            ref_policy: RefPolicy::default(),
-            commit_policy: CommitPolicy::default(),
-            date_policy: DatePolicy::Preserve,
-            blob_policy: BlobPolicy::default(),
-            message_policy: MessagePolicy::default(),
-            identity_policy: IdentityPolicy::default(),
-            export: ExportPolicy::default(),
-            safety_policy: SafetyPolicy {
-                force: true,
-                enforce_sanity: true,
-                dry_run: true,
-                backup: false,
-                reset: true,
-                cleanup: CleanupPolicy::None,
-            },
-            output_policy: OutputPolicy {
-                quiet: false,
-                write_report: false,
-                write_report_json: false,
-                dump_streams: false,
-                preview_json: false,
-                debug_mode: false,
-            },
-        };
+        let mut plan = RewritePlan::for_test();
+        plan.scope.refs = vec!["refs/heads/main".to_string()];
+        plan.scope.partial = true;
+        plan.safety_policy.force = true;
+        plan.safety_policy.dry_run = true;
         assert_eq!(plan.scope.refs, vec!["refs/heads/main"]);
         assert!(plan.scope.partial);
         assert!(plan.safety_policy.dry_run);

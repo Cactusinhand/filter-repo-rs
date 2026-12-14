@@ -7,8 +7,8 @@ Layout
 - `common/` — shared helpers (mktemp, init_repo, run_git, run_tool, etc.)
 - `analyze.rs` — analyze mode and JSON report
 - `already_ran_integration.rs` — noninteractive safety and marker compatibility
-- `architecture.rs` — dependency checks for [argument parsing, preflight, rewrite, analysis and detection](../../docs/rewrite-architecture.md)
-- `backup.rs` — backup bundle behavior (see Windows note)
+- `architecture.rs` — dependency checks for [argument parsing, preflight, rewrite adapters, policies, analysis and detection](../../docs/rewrite-architecture.md)
+- `backup.rs` — bundle scope, source and target separation, and failures before migration (see Windows note)
 - `blobs.rs` — core max-blob-size checks
 - `blobs_more.rs` — extended blob-size scenarios and edge cases
 - `detect_secrets.rs` — draft output, custom rules, concurrent pipe handling and interrupted scans

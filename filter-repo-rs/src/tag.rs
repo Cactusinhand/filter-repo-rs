@@ -68,7 +68,7 @@ pub(crate) fn process_tag_block(
     ctx.output.write_all(b"\n")?;
     for header in headers {
         ctx.output.write_all(&header)?;
-        if let Some(mark) = crate::commit::parse_mark_number(&header) {
+        if let Some(mark) = crate::commit_policy::parse_mark_number(&header) {
             ctx.emitted_marks.insert(mark);
         }
     }

@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
 
 use crate::blob::{BlobPolicy, BlobRewrite, Suppression};
-use crate::commit::{self, Commit};
+use crate::commit_policy::{self as commit, Commit};
 use crate::message::ShortHashMapper;
 use crate::plan::{
     PathCompatStats, PathPolicy, Preview, RefChanges, RewritePlan, RewriteResult,
@@ -173,7 +173,7 @@ impl Preview {
     }
 
     fn observe_change(&mut self, line: &[u8], policy: &PathPolicy) {
-        if let Some(selected) = crate::filechange::selected_change(line, policy) {
+        if let Some(selected) = crate::file_changes::selected_change(line, policy) {
             self.total += 1;
             self.selected += usize::from(selected);
         }
@@ -397,7 +397,7 @@ impl CommitContext<'_> {
             .rewrite(line, self.plan.date_policy);
         let line = line.as_ref();
         if matches!(line, [b'M' | b'D' | b'C' | b'R', b' ', ..] | b"deleteall\n") {
-            let outcome = crate::filechange::handle_file_change_with_policy(line, paths)
+            let outcome = crate::file_changes::handle_file_change_with_policy(line, paths)
                 .map_err(io::Error::other)?;
             for event in outcome.path_compat_events {
                 record_path_compat_event(&mut self.blobs.summary.path_compat, event);
@@ -600,11 +600,8 @@ pub(crate) fn process(
                     ParseState::Idle
                 } else if current_line.starts_with(b"commit ") {
                     statistics.commits_processed += 1;
-                    let hdr = crate::commit::rename_header(
-                        &current_line,
-                        &plan.ref_policy,
-                        &mut ref_renames,
-                    );
+                    let hdr =
+                        commit::rename_header(&current_line, &plan.ref_policy, &mut ref_renames);
                     let commit = Commit::new(hdr);
                     if commit.name.starts_with(b"refs/heads/") {
                         updated_branch_refs.insert(commit.name.clone());

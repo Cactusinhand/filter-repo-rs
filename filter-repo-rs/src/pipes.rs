@@ -5,9 +5,8 @@ use std::process::{Command, Stdio};
 use crate::git_objects::BlobSizeTracker;
 use crate::git_session::GitRewriteSession;
 use crate::gitutil::GitCapabilities;
-use crate::opts::Options;
-use crate::plan::RewritePlan;
-use crate::ports::{BlobSizes, HistorySource, RewriteSession};
+use crate::plan::{ExportPolicy, OutputPolicy};
+use crate::ports::{BlobSizes, EventSink, HistorySource, RewriteSession};
 
 /// fast-export may treat a misspelled revision as a path if a file has that
 /// name, even with a final `--`. Validate the revision list without walking it.
@@ -32,26 +31,40 @@ pub(crate) fn validate_refs(source: &Path, refs: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+/// Transport details stay outside the path-free rewrite plan.
+#[derive(Clone, Copy)]
+pub(crate) struct GitSettings<'a> {
+    pub source: &'a Path,
+    pub target: &'a Path,
+    pub caps: &'a GitCapabilities,
+    pub stream_override: Option<&'a Path>,
+}
+
 pub(crate) struct GitHistory<'a> {
-    source: &'a Path,
-    target: &'a Path,
+    git: GitSettings<'a>,
     target_git_dir: &'a Path,
-    caps: &'a GitCapabilities,
-    stream_override: Option<&'a Path>,
+    policy: &'a ExportPolicy,
+    refs: &'a [String],
+    quiet: bool,
 }
 
 impl HistorySource for GitHistory<'_> {
-    fn open(&self, plan: &RewritePlan) -> io::Result<Box<dyn RewriteSession>> {
-        let export = self.fast_export(plan);
-        let import = (!plan.safety_policy.dry_run).then(|| self.fast_import());
+    fn open(&self, dry_run: bool) -> io::Result<Box<dyn RewriteSession>> {
+        let export = self.fast_export();
+        let import = (!dry_run).then(|| self.fast_import());
         Ok(Box::new(GitRewriteSession::open(export, import)?))
     }
 
-    fn blob_sizes(&self, plan: &RewritePlan) -> Box<dyn BlobSizes> {
+    fn blob_sizes<'a>(
+        &self,
+        max_size: Option<usize>,
+        events: EventSink<'a>,
+    ) -> Box<dyn BlobSizes + 'a> {
         Box::new(BlobSizeTracker::new(
-            self.source,
-            plan.blob_policy.max_size,
-            plan.output_policy.quiet,
+            self.git.source,
+            max_size,
+            self.quiet,
+            events,
         ))
     }
 }
@@ -59,12 +72,14 @@ impl HistorySource for GitHistory<'_> {
 impl<'a> GitHistory<'a> {
     // Reject invalid command settings before any debug files are opened.
     pub fn prepare(
-        opts: &'a Options,
+        git: GitSettings<'a>,
         target_git_dir: &'a Path,
-        plan: &RewritePlan,
+        policy: &'a ExportPolicy,
+        refs: &'a [String],
+        output: &OutputPolicy,
     ) -> io::Result<Self> {
-        if opts.fe_stream_override.is_some() {
-            if !plan.output_policy.debug_mode {
+        if git.stream_override.is_some() {
+            if !output.debug_mode {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     concat!(
@@ -74,35 +89,32 @@ impl<'a> GitHistory<'a> {
                 ));
             }
         } else {
-            let policy = &plan.export;
             if (policy.reencode || policy.require_reencode)
-                && !(policy.reencode && opts.git_caps.fast_export_reencode)
+                && !(policy.reencode && git.caps.fast_export_reencode)
             {
                 return Err(io::Error::other(
                     "error: git fast-export lacks --reencode; need git >= 2.23.0",
                 ));
             }
-            if policy.require_mark_tags
-                && !(policy.mark_tags && opts.git_caps.fast_export_mark_tags)
-            {
+            if policy.require_mark_tags && !(policy.mark_tags && git.caps.fast_export_mark_tags) {
                 return Err(io::Error::other(
                     "error: git fast-export lacks --mark-tags; need git >= 2.24.0",
                 ));
             }
         }
         Ok(Self {
-            source: &opts.source,
-            target: &opts.target,
+            git,
             target_git_dir,
-            caps: &opts.git_caps,
-            stream_override: opts.fe_stream_override.as_deref(),
+            policy,
+            refs,
+            quiet: output.quiet,
         })
     }
 
-    fn fast_export(&self, plan: &RewritePlan) -> Command {
-        let policy = &plan.export;
+    fn fast_export(&self) -> Command {
+        let policy = self.policy;
         // Test override: if provided, read a prebuilt stream from that file
-        if let Some(stream_path) = self.stream_override {
+        if let Some(stream_path) = self.git.stream_override {
             #[cfg(windows)]
             let mut cmd = {
                 let mut cmd = Command::new("cmd");
@@ -113,7 +125,7 @@ impl<'a> GitHistory<'a> {
             let mut cmd = Command::new("cat");
             cmd.arg(stream_path);
             cmd.stdout(Stdio::piped());
-            cmd.stderr(if plan.output_policy.quiet {
+            cmd.stderr(if self.quiet {
                 Stdio::null()
             } else {
                 Stdio::inherit()
@@ -121,14 +133,12 @@ impl<'a> GitHistory<'a> {
             return cmd;
         }
         let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(self.source);
+        cmd.arg("-C").arg(self.git.source);
         if policy.quotepath {
             cmd.arg("-c").arg("core.quotepath=false");
         }
         cmd.arg("fast-export");
-        for r in &plan.scope.refs {
-            cmd.arg(r);
-        }
+        cmd.args(self.refs);
         cmd.arg("--show-original-ids")
             .arg("--signed-tags=strip")
             .arg("--tag-of-filtered-object=rewrite")
@@ -144,7 +154,7 @@ impl<'a> GitHistory<'a> {
         if policy.reencode {
             cmd.arg("--reencode=yes");
         }
-        if policy.mark_tags && self.caps.fast_export_mark_tags {
+        if policy.mark_tags && self.git.caps.fast_export_mark_tags {
             cmd.arg("--mark-tags");
         }
         cmd.stdout(Stdio::piped());
@@ -154,12 +164,12 @@ impl<'a> GitHistory<'a> {
 
     fn fast_import(&self) -> Command {
         let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(self.target);
+        cmd.arg("-C").arg(self.git.target);
         // Config overrides must precede subcommand
         cmd.arg("-c").arg("core.ignorecase=false");
         cmd.arg("fast-import");
         cmd.arg("--force").arg("--quiet");
-        if self.caps.fast_export_anonymize_map {
+        if self.git.caps.fast_export_anonymize_map {
             cmd.arg("--date-format=raw-permissive");
         }
         // Export marks so we can build commit-map without in-stream get-mark.
@@ -178,112 +188,135 @@ impl<'a> GitHistory<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opts::Options;
-    use tempfile::TempDir;
 
-    fn build_fast_export_cmd(opts: &Options) -> io::Result<Command> {
-        let plan = opts.to_rewrite_plan().unwrap();
-        Ok(GitHistory::prepare(opts, Path::new("."), &plan)?.fast_export(&plan))
+    fn git(caps: &GitCapabilities) -> GitSettings<'_> {
+        GitSettings {
+            source: Path::new("source"),
+            target: Path::new("target"),
+            caps,
+            stream_override: None,
+        }
     }
 
-    fn args_as_strings(cmd: &Command) -> Vec<String> {
-        cmd.get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect()
+    fn export(policy: &ExportPolicy, caps: &GitCapabilities) -> io::Result<Command> {
+        Ok(GitHistory::prepare(
+            git(caps),
+            Path::new("target/.git"),
+            policy,
+            &["--all".into()],
+            &OutputPolicy::default(),
+        )?
+        .fast_export())
+    }
+
+    fn has_arg(command: &Command, name: &str) -> bool {
+        command.get_args().any(|arg| arg == name)
     }
 
     #[test]
     fn fast_export_skips_flags_without_capability() {
-        let opts = Options {
-            reencode: false,
-            mark_tags: true,
-            git_caps: crate::gitutil::GitCapabilities {
-                fast_export_reencode: false,
-                fast_export_mark_tags: false,
-                ..Default::default()
-            },
-            ..Options::default()
+        let caps = GitCapabilities {
+            fast_export_reencode: false,
+            fast_export_mark_tags: false,
+            ..Default::default()
         };
-
-        let cmd = build_fast_export_cmd(&opts).expect("command");
-        let args = args_as_strings(&cmd);
-        assert!(
-            !args.iter().any(|arg| arg == "--reencode=yes"),
-            "expected --reencode=yes to be omitted"
-        );
-        assert!(
-            !args.iter().any(|arg| arg == "--mark-tags"),
-            "expected --mark-tags to be omitted"
-        );
+        let policy = ExportPolicy {
+            mark_tags: true,
+            ..Default::default()
+        };
+        let cmd = export(&policy, &caps).unwrap();
+        assert!(!has_arg(&cmd, "--reencode=yes"));
+        assert!(!has_arg(&cmd, "--mark-tags"));
     }
 
     #[test]
     fn fast_export_errors_when_mark_tags_requested_without_support() {
-        let mut opts = Options::default();
-        opts.git_caps.fast_export_mark_tags = false;
-        opts.mark_tags_requested = Some(true);
-
-        let err = build_fast_export_cmd(&opts).expect_err("should fail");
-        let msg = err.to_string();
-        assert!(msg.contains("git >= 2.24.0"), "unexpected msg: {msg}");
+        let caps = GitCapabilities {
+            fast_export_mark_tags: false,
+            ..Default::default()
+        };
+        let policy = ExportPolicy {
+            mark_tags: true,
+            require_mark_tags: true,
+            ..Default::default()
+        };
+        let err = export(&policy, &caps).unwrap_err();
+        assert!(err.to_string().contains("git >= 2.24.0"), "{err}");
     }
 
     #[test]
     fn fast_export_errors_when_reencode_requested_without_support() {
-        let mut opts = Options::default();
-        opts.git_caps.fast_export_reencode = false;
-        opts.reencode_requested = Some(true);
+        let caps = GitCapabilities {
+            fast_export_reencode: false,
+            ..Default::default()
+        };
+        let policy = ExportPolicy {
+            reencode: true,
+            require_reencode: true,
+            ..Default::default()
+        };
+        let err = export(&policy, &caps).unwrap_err();
+        assert!(err.to_string().contains("git >= 2.23.0"), "{err}");
+    }
 
-        let err = build_fast_export_cmd(&opts).expect_err("should fail");
-        let msg = err.to_string();
-        assert!(msg.contains("git >= 2.23.0"), "unexpected msg: {msg}");
+    #[test]
+    fn stream_override_requires_debug_and_bypasses_git_export_checks() {
+        let caps = GitCapabilities {
+            fast_export_reencode: false,
+            ..Default::default()
+        };
+        let transport = GitSettings {
+            stream_override: Some(Path::new("export.data")),
+            ..git(&caps)
+        };
+        let policy = ExportPolicy {
+            reencode: true,
+            ..Default::default()
+        };
+        let prepare = |debug_mode| {
+            GitHistory::prepare(
+                transport,
+                Path::new("meta"),
+                &policy,
+                &[],
+                &OutputPolicy {
+                    debug_mode,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(matches!(prepare(false), Err(e) if e.kind()==io::ErrorKind::PermissionDenied));
+        let export = prepare(true).unwrap().fast_export();
+        assert!(has_arg(&export, "export.data"));
+        assert!(!has_arg(&export, "fast-export"));
     }
 
     #[test]
     fn fast_import_respects_raw_permissive_capability() {
-        let temp = TempDir::new().unwrap();
-        std::process::Command::new("git")
-            .arg("init")
-            .arg(".")
-            .current_dir(temp.path())
-            .status()
-            .expect("git init");
-
-        let opts = Options {
-            target: temp.path().to_path_buf(),
-            git_caps: crate::gitutil::GitCapabilities {
-                fast_export_anonymize_map: true,
+        let refs = ["refs/heads/a".into(), "refs/heads/b".into()];
+        let policy = ExportPolicy::default();
+        let dir = Path::new("resolved-target");
+        for enabled in [true, false] {
+            let caps = GitCapabilities {
+                fast_export_anonymize_map: enabled,
                 ..Default::default()
-            },
-            ..Options::default()
-        };
-        let git_dir = crate::gitutil::git_dir(temp.path()).expect("resolve git dir");
-        let with_cap = GitHistory::prepare(&opts, &git_dir, &opts.to_rewrite_plan().unwrap())
-            .unwrap()
-            .fast_import();
-        let args_with = args_as_strings(&with_cap);
-        assert!(
-            args_with
-                .iter()
-                .any(|arg| arg == "--date-format=raw-permissive"),
-            "expected raw-permissive when supported"
-        );
-
-        let mut opts_without = opts.clone();
-        opts_without.git_caps.fast_export_anonymize_map = false;
-        let without_cap = GitHistory::prepare(
-            &opts_without,
-            &git_dir,
-            &opts_without.to_rewrite_plan().unwrap(),
-        )
-        .unwrap()
-        .fast_import();
-        let args_without = args_as_strings(&without_cap);
-        assert!(
-            !args_without
-                .iter()
-                .any(|arg| arg == "--date-format=raw-permissive"),
-            "expected raw-permissive to be skipped"
-        );
+            };
+            let history =
+                GitHistory::prepare(git(&caps), dir, &policy, &refs, &OutputPolicy::default())
+                    .unwrap();
+            let export = history.fast_export();
+            assert!(has_arg(&export, "source"));
+            for name in &refs {
+                assert!(has_arg(&export, name));
+            }
+            let import = history.fast_import();
+            assert!(has_arg(&import, "target"));
+            assert_eq!(has_arg(&import, "--date-format=raw-permissive"), enabled);
+            let marks = dir.join("filter-repo").join("target-marks");
+            assert!(has_arg(
+                &import,
+                &format!("--export-marks={}", marks.display())
+            ));
+        }
     }
 }

@@ -9,18 +9,30 @@ pub struct SensitiveModeValidator;
 
 impl SensitiveModeValidator {
     pub fn validate_options(opts: &Options) -> Result<(), SanityCheckError> {
-        Self::inputs(opts).validate().map_err(Into::into)
+        Self::inputs(
+            opts.sensitive && !opts.force,
+            &opts.source,
+            &opts.target,
+            opts.fe_stream_override.is_some(),
+        )
+        .validate()
+        .map_err(Into::into)
     }
 
-    pub(super) fn inputs(opts: &Options) -> SensitiveInputs {
-        if !opts.sensitive || opts.force {
+    pub(super) fn inputs(
+        enabled: bool,
+        source: &Path,
+        target: &Path,
+        override_stream: bool,
+    ) -> SensitiveInputs {
+        if !enabled {
             return SensitiveInputs::default();
         }
         let custom_path = |p: &Path| (p != Path::new(".")).then(|| p.display().to_string());
         SensitiveInputs {
-            override_stream: opts.fe_stream_override.is_some(),
-            custom_source: custom_path(&opts.source),
-            custom_target: custom_path(&opts.target),
+            override_stream,
+            custom_source: custom_path(source),
+            custom_target: custom_path(target),
         }
     }
 }

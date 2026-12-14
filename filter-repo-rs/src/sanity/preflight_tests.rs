@@ -4,7 +4,9 @@ use std::io;
 
 use super::checks::{self, RepositorySnapshot, Worktree};
 use super::preflight::{self, Check, Event, Mode, PreflightPlan, Repository};
-use super::{Options, SanityCheckError};
+use super::SanityCheckError;
+use crate::plan::RewritePlan;
+use std::path::Path;
 
 #[derive(Default)]
 struct Fake {
@@ -105,12 +107,11 @@ fn rewrite() -> PreflightPlan {
 fn bypass_has_no_observations_or_events() {
     let repo = Fake::default();
     for (force, enforce_sanity) in [(true, true), (false, false)] {
-        let opts = Options {
-            force,
-            enforce_sanity,
-            ..Default::default()
-        };
-        let count = preflight::run((&opts).into(), &repo, |_| panic!("unexpected event")).unwrap();
+        let mut safety = RewritePlan::for_test().safety_policy;
+        safety.force = force;
+        safety.enforce_sanity = enforce_sanity;
+        let plan = PreflightPlan::new(&safety, true, Path::new("src"), Path::new("dst"), true);
+        let count = preflight::run(plan, &repo, |_| panic!("unexpected event")).unwrap();
         assert_eq!(count, 0);
     }
     assert!(repo.calls.borrow().is_empty());
@@ -119,17 +120,20 @@ fn bypass_has_no_observations_or_events() {
 #[test]
 fn preview_checks_marker_and_sensitive_flags_without_a_full_scan() {
     let repo = Fake::default();
-    let mut opts = Options {
-        dry_run: true,
-        enforce_sanity: true,
-        ..Default::default()
+    let mut safety = RewritePlan::for_test().safety_policy;
+    safety.dry_run = true;
+    let plan = |sensitive| {
+        PreflightPlan::new(
+            &safety,
+            sensitive,
+            Path::new("source"),
+            Path::new("target"),
+            false,
+        )
     };
-    assert_eq!(preflight::run((&opts).into(), &repo, |_| {}).unwrap(), 3);
+    assert_eq!(preflight::run(plan(false), &repo, |_| {}).unwrap(), 3);
     assert_eq!(repo.calls.take(), ["preview_marker", "repository"]);
-    opts.sensitive = true;
-    opts.source = "source".into();
-    opts.target = "target".into();
-    let result = preflight::run((&opts).into(), &repo, |_| {});
+    let result = preflight::run(plan(true), &repo, |_| {});
     assert!(
         matches!(result, Err(SanityCheckError::SensitiveDataIncompatible {option, ..}) if option == "--source source")
     );

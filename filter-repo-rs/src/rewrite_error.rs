@@ -7,6 +7,12 @@ use crate::refs::DomainError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage {
+    ValidateRefs,
+    Backup,
+    Fetch,
+    Migrate,
+    Prepare,
+    MarkSuccess,
     OpenDumps,
     OpenSession,
     FlushOriginal,
@@ -35,7 +41,13 @@ impl Stage {
             Self::UpdateHead => Some("HEAD update"),
             Self::WriteMaps => Some("writing rewrite maps"),
             Self::Report => Some("writing rewrite report"),
-            Self::OpenDumps
+            Self::MarkSuccess => Some("writing already_ran"),
+            Self::ValidateRefs
+            | Self::Backup
+            | Self::Fetch
+            | Self::Migrate
+            | Self::Prepare
+            | Self::OpenDumps
             | Self::OpenSession
             | Self::FlushOriginal
             | Self::FinishSession
@@ -69,12 +81,17 @@ impl Error for AdapterError {
 
 #[derive(Debug)]
 pub(crate) enum ApplicationError {
+    Partial(Box<ApplicationError>),
     Domain(DomainError),
     Stream(io::Error),
     Adapter(AdapterError),
 }
 
 impl ApplicationError {
+    pub(crate) fn partial(cause: Self) -> Self {
+        Self::Partial(Box::new(cause))
+    }
+
     // Preserve raw OS errors and their cause chain for transparent failures.
     // Contextual diagnostics already include the cause in their text.
     pub(crate) fn into_compat_io(self) -> io::Error {
@@ -87,7 +104,7 @@ impl ApplicationError {
 
     pub(crate) fn kind(&self) -> io::ErrorKind {
         match self {
-            Self::Domain(_) => io::ErrorKind::Other,
+            Self::Partial(_) | Self::Domain(_) => io::ErrorKind::Other,
             Self::Stream(err) => err.kind(),
             Self::Adapter(err) => err.source.kind(),
         }
@@ -97,6 +114,7 @@ impl ApplicationError {
 impl fmt::Display for ApplicationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Partial(err) => write!(f, "{err}\nThe repository may be partially rewritten. Inspect refs and the working tree before continuing."),
             Self::Domain(err @ DomainError::MissingCommitMark) => {
                 write!(f, "target-marks validation failed: {err}")
             }
@@ -110,6 +128,7 @@ impl fmt::Display for ApplicationError {
 impl Error for ApplicationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(match self {
+            Self::Partial(err) => err.as_ref(),
             Self::Domain(err) => err,
             Self::Stream(err) => err,
             Self::Adapter(err) => err,

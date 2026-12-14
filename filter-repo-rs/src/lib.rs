@@ -5,16 +5,16 @@ mod application;
 mod artifacts;
 mod backup;
 mod blob;
-#[doc(hidden)]
-pub mod commit;
+#[path = "commit.rs"]
+mod commit_policy;
 mod compat;
 #[doc(hidden)]
 pub mod detect;
 mod detection_output;
 pub mod error;
 mod error_core;
-#[doc(hidden)]
-pub mod filechange;
+#[path = "filechange.rs"]
+mod file_changes;
 mod finalize;
 mod git_cleanup;
 pub mod git_config;
@@ -44,6 +44,7 @@ mod refs;
 mod reports;
 mod rewrite;
 mod rewrite_error;
+mod rewrite_output;
 #[cfg(test)]
 mod rewrite_tests;
 pub mod sanity;
@@ -52,6 +53,28 @@ mod stream;
 mod stream_io;
 mod strip_ids;
 mod tag;
+
+// Preserve the original module paths for library callers and benchmarks.
+// The engine imports the policy modules directly, without the CLI wrappers.
+#[doc(hidden)]
+pub mod commit {
+    pub use crate::commit_policy::{
+        build_alias, parse_from_mark, parse_mark_number, CommitAction, ParentKind, ParentLine,
+    };
+    pub use crate::compat::{
+        handle_commit_data, rename_commit_header_ref, should_keep_commit, start_commit,
+    };
+    pub use crate::identity::{
+        rewrite_author_line, rewrite_email_line, rewrite_mailmap_line, AuthorRewriter,
+        MailmapRewriter,
+    };
+}
+
+#[doc(hidden)]
+pub mod filechange {
+    pub use crate::compat::handle_file_change_line;
+    pub use crate::file_changes::HandleFileChangeOutcome;
+}
 
 pub use self::error::{FilterRepoError, Result as FilterRepoResult};
 #[doc(hidden)]
@@ -73,39 +96,7 @@ pub fn run(opts: &Options) -> FilterRepoResult<()> {
     }
 
     match opts.mode {
-        Mode::Filter => {
-            let plan = opts.to_rewrite_plan()?;
-            crate::sanity::preflight(opts)?;
-            crate::pipes::validate_refs(&opts.source, &plan.scope.refs)?;
-            if plan.safety_policy.backup {
-                if let Some(bundle_path) = crate::backup::create_backup(opts)? {
-                    println!("Backup bundle saved to {}", bundle_path.display());
-                }
-            }
-            if plan.safety_policy.dry_run {
-                return crate::rewrite::run(opts, plan);
-            }
-
-            // From ref migration onward, failures may leave a partially updated clone.
-            let rewrite = || -> FilterRepoResult<()> {
-                crate::migrate::fetch_all_refs_if_needed(opts)?;
-                crate::migrate::migrate_origin_to_heads(opts)?;
-                crate::rewrite::run(opts, plan)?;
-                sanity::AlreadyRanChecker::new(&opts.target)
-                    .and_then(|checker| checker.mark_as_ran())
-                    .map_err(|e| {
-                        std::io::Error::other(format!("writing already_ran failed: {e}"))
-                    })?;
-                Ok(())
-            };
-            rewrite().map_err(|err| std::io::Error::other(format!(
-                "{err}\nThe repository may be partially rewritten. Inspect refs and the working tree before continuing."
-            )))?;
-            if !opts.quiet {
-                eprintln!("New history written ({}).", env!("CARGO_PKG_VERSION"));
-            }
-            Ok(())
-        }
+        Mode::Filter => rewrite::run(opts.to_rewrite_plan()?, opts.into()),
         Mode::Analyze => Ok(analysis::run(opts)?),
     }
 }

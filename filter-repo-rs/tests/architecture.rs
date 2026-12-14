@@ -20,9 +20,9 @@ fn core_use_cases_have_no_cli_process_or_presentation_dependencies() {
         r"\b(Options|opts|gitutil|git_session|git_objects|git_cleanup|git_refs|git_reader|git_inspect|pipes|",
         r"colored|comfy_table|serde_json|Command|Child|ChildStdin|ChildStdout|Stdio|",
         r"GitRepository|GitCommandExecutor|SanityCheckContext|DebugOutputManager|",
-        r"preflight_output|FilterRepoError|error_core|git_config|env)\b",
+        r"rewrite_output|preflight_output|FilterRepoError|error_core|git_config|env)\b",
         r"|\b(?:e?print(?:ln)?|dbg)\s*!|\b(?:stdin|stdout|stderr)\s*\(",
-        r"|crate\s*::\s*(?:reports|rewrite|preview|migrate|backup|sanity|artifacts|analysis_output|detection_output|analysis|detect)\b",
+        r"|crate\s*::\s*(?:compat|commit|filechange|reports|rewrite|preview|migrate|backup|sanity|artifacts|analysis_output|detection_output|analysis|detect)\b",
     ))
     .unwrap();
     let files = Regex::new(r"\b(fs|File|OpenOptions|PathBuf)\b|::from_(file|debug_dir)\b").unwrap();
@@ -35,6 +35,7 @@ fn core_use_cases_have_no_cli_process_or_presentation_dependencies() {
         "sanity/preflight",
         "sanity/checks",
         "rewrite_error",
+        "rewrite_tests",
         "plan",
         "ports",
         "application",
@@ -44,6 +45,7 @@ fn core_use_cases_have_no_cli_process_or_presentation_dependencies() {
         "finalize",
         "stream",
         "stream_io",
+        "limits",
         "tag",
         "filechange",
         "pathutil",
@@ -111,4 +113,43 @@ fn preflight_errors_and_rules_are_independent_of_adapters() {
     let preflight_facade =
         Regex::new(r"\b(?:sanity|preflight_output|opts|colored|Command)\b").unwrap();
     assert_boundary("error_core", &[&preflight_facade]);
+}
+
+#[test]
+fn rewrite_adapters_receive_only_their_own_inputs() {
+    let cli = Regex::new(r"\b(?:Options|opts|parse_args|to_rewrite_plan)\b").unwrap();
+    for module in [
+        "backup",
+        "migrate",
+        "pipes",
+        "rewrite",
+        "git_session",
+        "git_objects",
+        "git_refs",
+        "git_cleanup",
+        "artifacts",
+        "strip_ids",
+        "reports",
+    ] {
+        assert_boundary(module, &[&cli]);
+    }
+    let terminal = Regex::new(r"\b(?:e?print(?:ln)?|dbg)\s*!").unwrap();
+    for module in [
+        "backup",
+        "migrate",
+        "pipes",
+        "rewrite",
+        "git_cleanup",
+        "lib",
+        "git_objects",
+        "artifacts",
+        "reports",
+    ] {
+        assert_boundary(module, &[&terminal]);
+    }
+    let operations = Regex::new(
+        r"\b(?:migrate|backup|pipes|AlreadyRanChecker|GitHistory|GitCleanup|application)\s*::",
+    )
+    .unwrap();
+    assert_boundary("lib", &[&operations]);
 }

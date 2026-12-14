@@ -11,7 +11,6 @@ use crate::plan::{
 use crate::ports::*;
 use crate::refs::DomainError;
 use crate::rewrite_error::{ApplicationError, Stage};
-use crate::Options;
 
 // The reset also ends the preceding commit: replay it without duplicating
 // bytes in the original dump. Payloads can contain arbitrary bytes.
@@ -48,6 +47,7 @@ impl Write for Buffer {
 struct Memory {
     input: &'static [u8],
     fault: Fault,
+    missing_origin: bool,
     original: Buffer,
     filtered: Buffer,
     imported: Buffer,
@@ -68,6 +68,7 @@ impl Memory {
 
     fn ports(&self) -> RewritePorts<'_> {
         RewritePorts {
+            events: &|_| {},
             history: self,
             artifacts: self,
             refs: self,
@@ -138,12 +139,42 @@ impl Drop for Session {
     }
 }
 
+impl RewriteRepository for Memory {
+    fn validate_refs(&self, refs: &[String]) -> io::Result<()> {
+        assert_eq!(refs, ["refs/heads/main"]);
+        self.record("validate")
+    }
+
+    fn backup(&self, refs: &[String]) -> io::Result<String> {
+        assert_eq!(refs, ["refs/heads/main"]);
+        self.record("backup")?;
+        Ok("before.bundle".into())
+    }
+
+    fn has_origin(&self) -> io::Result<bool> {
+        self.record("has_origin")?;
+        Ok(!self.missing_origin)
+    }
+
+    fn fetch_origin(&self) -> io::Result<()> {
+        self.record("fetch")
+    }
+
+    fn migrate_origin(&self) -> io::Result<()> {
+        self.record("migrate")
+    }
+
+    fn mark_success(&self) -> io::Result<()> {
+        self.record("marker")
+    }
+}
+
 impl HistorySource for Memory {
-    fn open(&self, plan: &RewritePlan) -> io::Result<Box<dyn RewriteSession>> {
+    fn open(&self, dry_run: bool) -> io::Result<Box<dyn RewriteSession>> {
         self.stages.borrow_mut().push("open");
         Ok(Box::new(Session {
             input: self.input,
-            import: (!plan.safety_policy.dry_run).then(|| Importer {
+            import: (!dry_run).then(|| Importer {
                 buffer: self.imported.clone(),
                 broken: self.fault == Fault::BrokenPipe,
             }),
@@ -153,7 +184,7 @@ impl HistorySource for Memory {
         }))
     }
 
-    fn blob_sizes(&self, _: &RewritePlan) -> Box<dyn BlobSizes> {
+    fn blob_sizes<'a>(&self, _: Option<usize>, _: EventSink<'a>) -> Box<dyn BlobSizes + 'a> {
         Box::new(Sizes)
     }
 }
@@ -172,7 +203,7 @@ impl StripIds for Memory {
 }
 
 impl ArtifactStore for Memory {
-    fn open_dumps(&self) -> io::Result<StreamDumps> {
+    fn open_dumps(&self, _: EventSink<'_>) -> io::Result<StreamDumps> {
         self.stages.borrow_mut().push("dumps");
         Ok(StreamDumps {
             original: Box::new(self.original.clone()),
@@ -230,6 +261,7 @@ impl ReportSink for Memory {
         _: &OutputPolicy,
         dry_run: bool,
         result: &RewriteResult,
+        _: EventSink<'_>,
     ) -> io::Result<()> {
         if dry_run {
             assert_eq!(result.statistics.refs_rewritten, 0);
@@ -246,7 +278,8 @@ impl Cleanup for Memory {
     fn reset_worktree(&self, _: bool) -> io::Result<()> {
         self.record("reset")
     }
-    fn remove_origin(&self) -> io::Result<()> {
+    fn remove_origin(&self, events: EventSink<'_>) -> io::Result<()> {
+        events(RewriteEvent::RemovingOrigin);
         self.record("origin")
     }
     fn cleanup(&self, aggressive: bool) -> io::Result<()> {
@@ -255,13 +288,12 @@ impl Cleanup for Memory {
 }
 
 fn plan() -> RewritePlan {
-    Options {
-        paths: vec![b"src/".to_vec()],
-        path_renames: vec![(b"src/".to_vec(), b"app/".to_vec())],
-        ..Default::default()
-    }
-    .to_rewrite_plan()
-    .unwrap()
+    let mut plan = RewritePlan::for_test();
+    plan.path_policy.paths.push(b"src/".to_vec());
+    plan.path_policy
+        .path_renames
+        .push((b"src/".to_vec(), b"app/".to_vec()));
+    plan
 }
 
 #[test]
@@ -599,32 +631,196 @@ tag release/1\nfrom :2\ndata 9\nreview-7\nreset refs/heads/next\ndone\n"
     assert_eq!(memory.head.take().as_deref(), Some("refs/heads/next"));
 }
 
-#[test]
-fn typed_failure_keeps_its_cause_and_the_public_io_diagnostic() {
+fn run_with_repository(
+    memory: &Memory,
+    mut plan: RewritePlan,
+) -> Result<RewriteResult, ApplicationError> {
     use crate::rewrite_error::AtStage;
-    use crate::FilterRepoError;
-    use std::error::Error;
 
-    let failed = || Err::<(), _>(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
-    let err = failed().at(Stage::WriteMaps).unwrap_err();
-    let source = err.source().unwrap().source().unwrap();
+    plan.scope.refs = vec!["refs/heads/main".into()];
+    let events = |event| {
+        memory.stages.borrow_mut().push(match event {
+            RewriteEvent::BackupSaved(path) => {
+                assert_eq!(path, "before.bundle");
+                "backup_notice"
+            }
+            RewriteEvent::DumpStreams(_)
+            | RewriteEvent::InvalidBlobSize(_)
+            | RewriteEvent::BlobSizeFallback(_)
+            | RewriteEvent::PathCompatibility { .. } => panic!("unexpected adapter warning"),
+            RewriteEvent::FetchingOrigin => "fetch_notice",
+            RewriteEvent::MissingOrigin => "missing_notice",
+            RewriteEvent::RemovingOrigin => "remove_notice",
+            RewriteEvent::Completed => "completed",
+        });
+    };
+    crate::application::run(&mut plan, memory, &events, |plan, events| {
+        memory.record("prepare").at(Stage::Prepare)?;
+        let ports = RewritePorts {
+            events,
+            ..memory.ports()
+        };
+        execute(plan, ports, None)
+    })
+}
+
+#[test]
+fn preview_validates_refs_but_skips_backup_origin_changes_and_marker() {
+    let memory = Memory {
+        input: RENAMED_HISTORY,
+        ..Default::default()
+    };
+    let mut preview = rename_plan();
+    preview.safety_policy.backup = true;
+    preview.safety_policy.dry_run = true;
+    preview.scope.sensitive = true;
+    let result = run_with_repository(&memory, preview).unwrap();
+    assert_eq!(result.statistics.commits_processed, 1);
     assert_eq!(
-        source.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::PermissionDenied
+        memory.stages.take(),
+        ["validate", "prepare", "open", "finish", "preview"]
     );
-    let public = FilterRepoError::from(err);
-    let FilterRepoError::Io(inner) = public else {
-        panic!("expected public I/O failure")
-    };
-    assert_eq!(inner.kind(), io::ErrorKind::PermissionDenied);
-    assert_eq!(inner.to_string(), "writing rewrite maps failed: denied");
-    assert!(inner.source().is_none());
+}
 
-    let os_error = io::Error::from_raw_os_error(2);
-    let err = Err::<(), _>(os_error).at(Stage::OpenSession).unwrap_err();
-    let public = FilterRepoError::from(err);
-    let FilterRepoError::Io(inner) = public else {
-        panic!("expected transparent I/O failure")
+#[test]
+fn sensitive_fetch_depends_on_origin_and_no_fetch_independently_of_partial_mode() {
+    for (partial, no_fetch, missing_origin, expected) in [
+        (
+            false,
+            false,
+            false,
+            &["has_origin", "fetch_notice", "fetch", "migrate"][..],
+        ),
+        (
+            true,
+            false,
+            false,
+            &["has_origin", "fetch_notice", "fetch"][..],
+        ),
+        (
+            false,
+            false,
+            true,
+            &["has_origin", "missing_notice", "migrate"][..],
+        ),
+        (false, true, false, &["migrate"][..]),
+        (true, true, false, &[][..]),
+    ] {
+        let memory = Memory {
+            input: RENAMED_HISTORY,
+            missing_origin,
+            ..Default::default()
+        };
+        let mut plan = rename_plan();
+        plan.scope.sensitive = true;
+        plan.scope.no_fetch = no_fetch;
+        plan.scope.partial = partial;
+        plan.output_policy.quiet = true;
+        plan.safety_policy.backup = true;
+        run_with_repository(&memory, plan).unwrap();
+        let calls = memory.stages.take();
+        assert_eq!(&calls[..3], ["validate", "backup", "backup_notice"]);
+        let prepare = calls.iter().position(|s| *s == "prepare").unwrap();
+        assert_eq!(&calls[3..prepare], expected);
+        assert!(!calls.contains(&"origin"));
+        assert!(calls.ends_with(&["report", "gc", "marker"]));
+    }
+}
+
+#[test]
+fn success_is_announced_only_after_cleanup_and_marker() {
+    let memory = Memory {
+        input: RENAMED_HISTORY,
+        ..Default::default()
     };
-    assert_eq!(inner.raw_os_error(), Some(2));
+    run_with_repository(&memory, rename_plan()).unwrap();
+    let calls = memory.stages.take();
+    assert!(calls.starts_with(&["validate", "migrate", "prepare", "open"]));
+    assert!(calls.ends_with(&[
+        "report",
+        "remove_notice",
+        "origin",
+        "gc",
+        "marker",
+        "completed"
+    ]));
+}
+
+#[test]
+fn failures_stop_at_the_first_error_and_only_writes_warn_about_partial_results() {
+    let expected = [
+        "validate",
+        "backup",
+        "backup_notice",
+        "has_origin",
+        "fetch_notice",
+        "fetch",
+        "migrate",
+        "prepare",
+        "open",
+        "finish",
+        "marks",
+        "snapshot",
+        "refs",
+        "head",
+        "set_head",
+        "maps",
+        "reset",
+        "report",
+        "gc",
+        "marker",
+    ];
+    for (failure, stage) in [
+        ("validate", Stage::ValidateRefs),
+        ("backup", Stage::Backup),
+        ("has_origin", Stage::Fetch),
+        ("fetch", Stage::Fetch),
+        ("migrate", Stage::Migrate),
+        ("prepare", Stage::Prepare),
+        ("report", Stage::Report),
+        ("gc", Stage::Cleanup),
+        ("marker", Stage::MarkSuccess),
+    ] {
+        let memory = Memory {
+            input: RENAMED_HISTORY,
+            fault: Fault::Publication(failure),
+            ..Default::default()
+        };
+        let mut plan = rename_plan();
+        plan.scope.sensitive = true;
+        plan.safety_policy.backup = true;
+        let err = run_with_repository(&memory, plan).unwrap_err();
+        let stop = expected.iter().position(|s| *s == failure).unwrap();
+        assert_eq!(memory.stages.take(), &expected[..=stop]);
+        let partial = !matches!(stage, Stage::ValidateRefs | Stage::Backup);
+        assert_eq!(
+            err.to_string().matches("partially rewritten").count(),
+            usize::from(partial)
+        );
+        let cause = match &err {
+            ApplicationError::Partial(inner) if partial => inner.as_ref(),
+            other => other,
+        };
+        assert!(
+            matches!(cause, ApplicationError::Adapter(adapter) if adapter.stage == stage),
+            "{err}"
+        );
+        if stage == Stage::MarkSuccess {
+            assert!(err.to_string().starts_with("writing already_ran failed: "));
+        }
+    }
+
+    let memory = Memory {
+        fault: Fault::Finish,
+        input: RENAMED_HISTORY,
+        ..Default::default()
+    };
+    let mut plan = rename_plan();
+    plan.safety_policy.dry_run = true;
+    let err = run_with_repository(&memory, plan).unwrap_err();
+    assert_eq!(err.to_string(), "import rejected");
+    assert_eq!(
+        memory.stages.take(),
+        ["validate", "prepare", "open", "finish"]
+    );
 }

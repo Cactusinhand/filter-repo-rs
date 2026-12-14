@@ -6,13 +6,22 @@ are internal to the crate.
 
 ## Who owns what
 
-- The façade converts validated arguments into a `RewritePlan` and handles
-  preflight, backup, ref migration and the success marker. `rewrite.rs` resolves
-  repository paths, completes the plan with compiled rules, loads the previous
-  commit map and wires the adapters. `preview.rs` presents dry-run results.
+- The public façade dispatches the command. For Filter it builds a validated
+  `RewritePlan` and borrows the paths and Git capabilities as `RewriteInputs`.
+  Only the compatibility layer reads `Options` during this conversion.
+- `rewrite.rs` assembles the real repository, preflight checks, rule files,
+  and stream adapters. `application::run` sequences repository operations
+  through `RewriteRepository`. It invokes the stream callback once, after
+  the applicable checks and source operations succeed.
 - `application::execute` opens optional dumps and a rewrite session, runs the
-  engine, checks completion, then calls `finalize::publish`. `ports.rs` defines the
-  interfaces that production and in-memory adapters implement.
+  engine, checks completion, then calls `finalize::publish`. The session
+  takes a preview flag. The Git adapter already holds the selected refs,
+  export policy and transport settings.
+- `ports.rs` defines the repository and stream interfaces and the
+  `RewriteEvent` callback. `rewrite_output.rs` formats backup, remote,
+  dump, blob lookup, path compatibility and success messages. The public
+  entry point retains its original stdout and stderr behavior.
+  `preview.rs` presents dry-run results.
 - `stream::process` parses the export and applies the immutable plan.
   Its output is a `RewriteResult` plus pending `RefChanges`. A commit mark is
   not a final object ID. The importer publishes those IDs on exit.
@@ -22,7 +31,7 @@ are internal to the crate.
   Source object sizes are a separate lookup, implemented with `git cat-file`.
 - `finalize::publish` sequences the post-import work through ports. The internal
   result contains the resolved commit and ref maps, statistics and samples.
-  Only the façade writes `already_ran`, after every required step succeeds.
+  The application requests the target success marker only after publication.
 
 ## Arguments and configuration
 
@@ -42,7 +51,9 @@ Git capabilities are resolved after configuration and preview validation.
 
 ## Repository preflight
 
-`sanity::preflight` converts the compatibility flags into a `PreflightPlan`.
+Filter passes the resolved safety policy and repository inputs to `sanity::check`.
+The standalone `sanity::preflight(&Options)` entry point constructs the same
+`PreflightPlan` without requiring a complete rewrite request.
 `sanity/preflight.rs` only needs a repository port and a callback for check
 events. `sanity/repository.rs` implements the port and `sanity/debug.rs`
 renders events. The public `SanityCheckContext` remains available to callers.
@@ -55,6 +66,24 @@ in `sanity/checks.rs`, leaving out the path and remote URL.
 - A rewrite also checks the worktree before scanning refs or reflogs.
   Later checks reuse the snapshot and re-read the worktree to catch changes
   during the scan. The first failure stops all subsequent checks.
+
+## Rewrite order and failure boundary
+
+1. Run target preflight and validate the selected source revisions. Preview
+   proceeds directly to stream preparation, skipping the next two steps.
+2. If requested, create the backup from those same source revisions. Emit the
+   bundle path immediately, even in quiet mode. A failure here or during
+   validation leaves the rewrite unstarted.
+3. For sensitive rewrites, fetch from the source origin unless `--no-fetch`
+   was selected. A missing origin emits a warning. Partial mode skips migration
+   of origin tracking refs but can still fetch. Full mode migrates those refs
+   before the export. From this step onward a failure can leave partial changes.
+4. Resolve Git directories, read external rules and the previous commit map,
+   and validate transport capabilities. Then execute the stream and publish.
+   A preview can write its own reports and dumps but never writes the marker.
+5. After successful publication, write `already_ran` in the target. Only then
+   announce completion, unless quiet. A marker failure carries the same
+   partial-rewrite warning as a failed import.
 
 ## Policy inputs and ordering
 
@@ -137,13 +166,36 @@ session. `inspection.rs` defines their shared read-only contracts.
   truncated batch fails before the presenter can publish partial results.
   `git_inspect.rs` supplies ref names, disk usage and checkout entries.
 
+## Crate extraction assessment
+
+The rewrite, analysis and detection modules can compile and run their in-memory
+tests together with only `aho-corasick`, `rayon`, `regex` and `serde` as direct
+dependencies. The compatibility exports for `commit` and `filechange` live in
+`lib.rs`. The engine uses `commit_policy` and `file_changes` directly.
+
+Keep the current Cargo package until the following contracts are resolved.
+
+- Decide which plan, result and port types must cross the crate boundary.
+  These types currently have crate-local visibility.
+- Preserve inherent constructors such as `MessageReplacer::from_file` and
+  `ShortHashMapper::from_debug_dir`. Their implementations in `compat.rs`
+  need to stay with the owning types or use local wrappers. The private
+  `Preview::report` formatter can become a presenter function.
+- Keep preflight's public error paths, formatting and cause chain intact.
+  The isolated build covers Filter after preflight, Analyze and Detect.
+- Verify the package and installation order for versioned dependencies
+  while keeping `cargo install filter-repo-rs --locked` and the existing
+  binary name working.
+
 ## Verification
 
 ```sh
 cargo test -p filter-repo-rs --lib -- opts:: sanity::preflight_tests preflight_output::tests
 cargo test -p filter-repo-rs --test cli --test config --test config_integration --test already_ran_integration --test sanity_quick -- --test-threads=1
 cargo test -p filter-repo-rs --lib rewrite_tests
-cargo test -p filter-repo-rs --lib -- blob::tests message::tests identity::tests commit::tests refs::tests
+cargo test -p filter-repo-rs --lib -- backup::tests migrate::tests pipes::tests git_objects::tests
+cargo test -p filter-repo-rs --test backup --test sensitive --test paths_refs_integration -- --test-threads=1
+cargo test -p filter-repo-rs --lib -- blob::tests message::tests identity::tests commit_policy::tests refs::tests
 cargo test -p filter-repo-rs --lib git_session
 cargo test -p filter-repo-rs --lib -- artifacts::maps git_refs::tests git_cleanup::tests reports::tests
 cargo test -p filter-repo-rs --lib -- analyze::tests scanner::tests inspection_tests git_reader::tests git_inspect::tests

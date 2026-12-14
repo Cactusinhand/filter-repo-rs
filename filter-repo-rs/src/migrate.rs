@@ -1,9 +1,9 @@
+//! Git transport for source ref migration and atomic ref batches.
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::gitutil;
-use crate::opts::Options;
 
 pub(crate) fn has_origin(repo: &Path) -> io::Result<bool> {
     let remotes = Command::new("git")
@@ -23,17 +23,9 @@ pub(crate) fn has_origin(repo: &Path) -> io::Result<bool> {
         .any(|name| name.trim() == "origin"))
 }
 
-pub fn fetch_all_refs_if_needed(opts: &Options) -> io::Result<()> {
-    if !opts.sensitive || opts.no_fetch || opts.dry_run {
-        return Ok(());
-    }
-    if !has_origin(&opts.source)? {
-        eprintln!("WARNING: --sensitive: no 'origin' remote found, skipping ref fetch");
-        return Ok(());
-    }
-    eprintln!("NOTICE: Fetching all refs from origin to ensure full sensitive-history coverage");
+pub(crate) fn fetch_all_refs(source: &Path) -> io::Result<()> {
     let mut fetch = Command::new("git");
-    fetch.arg("-C").arg(&opts.source).args([
+    fetch.arg("-C").arg(source).args([
         "fetch",
         "-q",
         "--prune",
@@ -92,11 +84,8 @@ pub(crate) fn update_refs(repo: &Path, payload: &[u8]) -> io::Result<()> {
     written.map_err(|e| io::Error::other(format!("failed to write to git update-ref: {e}")))
 }
 
-pub fn migrate_origin_to_heads(opts: &Options) -> io::Result<()> {
-    if opts.partial || opts.dry_run {
-        return Ok(());
-    }
-    let refs = gitutil::get_all_refs(&opts.source)?;
+pub(crate) fn migrate_origin_to_heads(source: &Path) -> io::Result<()> {
+    let refs = gitutil::get_all_refs(source)?;
     let mut payload = Vec::new();
     for (refname, hash) in &refs {
         let Some(suffix) = refname.strip_prefix("refs/remotes/origin/") else {
@@ -108,7 +97,7 @@ pub fn migrate_origin_to_heads(opts: &Options) -> io::Result<()> {
         }
         writeln!(payload, "delete {refname} {hash}")?;
     }
-    update_refs(&opts.source, &payload)
+    update_refs(source, &payload)
         .map_err(|e| io::Error::other(format!("origin ref migration failed: {e}")))
 }
 
@@ -152,49 +141,6 @@ mod tests {
     }
 
     #[test]
-    fn fetch_all_refs_returns_early_when_disabled() {
-        let repo = init_repo_with_commit();
-
-        let plain = Options {
-            source: repo.path().to_path_buf(),
-            sensitive: false,
-            ..Options::default()
-        };
-        assert!(fetch_all_refs_if_needed(&plain).is_ok());
-
-        let no_fetch = Options {
-            source: repo.path().to_path_buf(),
-            sensitive: true,
-            no_fetch: true,
-            ..Options::default()
-        };
-        assert!(fetch_all_refs_if_needed(&no_fetch).is_ok());
-
-        let dry = Options {
-            source: repo.path().to_path_buf(),
-            sensitive: true,
-            dry_run: true,
-            ..Options::default()
-        };
-        assert!(fetch_all_refs_if_needed(&dry).is_ok());
-    }
-
-    #[test]
-    fn fetch_all_refs_skips_when_origin_missing() {
-        let repo = init_repo_with_commit();
-        let opts = Options {
-            source: repo.path().to_path_buf(),
-            sensitive: true,
-            ..Options::default()
-        };
-
-        assert!(
-            fetch_all_refs_if_needed(&opts).is_ok(),
-            "missing origin should be treated as non-fatal"
-        );
-    }
-
-    #[test]
     fn fetch_all_refs_returns_error_when_fetch_fails() {
         let repo = init_repo_with_commit();
         assert!(git_status(
@@ -202,13 +148,8 @@ mod tests {
             &["remote", "add", "origin", "/path/that/does/not/exist"]
         )
         .success());
-        let opts = Options {
-            source: repo.path().to_path_buf(),
-            sensitive: true,
-            ..Options::default()
-        };
 
-        let err = fetch_all_refs_if_needed(&opts).expect_err("fetch should fail");
+        let err = fetch_all_refs(repo.path()).expect_err("fetch should fail");
         assert!(
             err.to_string().contains("non-zero exit status"),
             "unexpected error: {err}"
@@ -231,11 +172,7 @@ mod tests {
         )
         .success());
 
-        let opts = Options {
-            source: repo.path().to_path_buf(),
-            ..Options::default()
-        };
-        migrate_origin_to_heads(&opts).expect("migration should succeed");
+        migrate_origin_to_heads(repo.path()).expect("migration should succeed");
 
         let (feature_code, _, _) = git_output(repo.path(), &["show-ref", "refs/heads/feature"]);
         assert_eq!(feature_code, 0, "expected refs/heads/feature to be created");
@@ -250,10 +187,6 @@ mod tests {
     #[test]
     fn migrate_origin_to_heads_fails_if_ref_inventory_is_unavailable() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let opts = Options {
-            source: dir.path().to_path_buf(),
-            ..Options::default()
-        };
-        assert!(migrate_origin_to_heads(&opts).is_err());
+        assert!(migrate_origin_to_heads(dir.path()).is_err());
     }
 }

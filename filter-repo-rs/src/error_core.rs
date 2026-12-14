@@ -95,3 +95,35 @@ impl FilterRepoError {
 
 /// Convenience result alias using [`FilterRepoError`].
 pub type Result<T> = std::result::Result<T, FilterRepoError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rewrite_error::{AtStage, Stage};
+
+    #[test]
+    fn typed_failure_keeps_its_cause_and_the_public_io_diagnostic() {
+        let failed = || Err::<(), _>(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+        let err = failed().at(Stage::WriteMaps).unwrap_err();
+        let source = err.source().unwrap().source().unwrap();
+        assert_eq!(
+            source.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let public = FilterRepoError::from(err);
+        let FilterRepoError::Io(inner) = public else {
+            panic!("expected public I/O failure")
+        };
+        assert_eq!(inner.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(inner.to_string(), "writing rewrite maps failed: denied");
+        assert!(inner.source().is_none());
+
+        let os_error = io::Error::from_raw_os_error(2);
+        let err = Err::<(), _>(os_error).at(Stage::OpenSession).unwrap_err();
+        let public = FilterRepoError::from(err);
+        let FilterRepoError::Io(inner) = public else {
+            panic!("expected transparent I/O failure")
+        };
+        assert_eq!(inner.raw_os_error(), Some(2));
+    }
+}

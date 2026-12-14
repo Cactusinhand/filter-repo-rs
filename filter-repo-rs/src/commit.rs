@@ -2,12 +2,6 @@
 //! the policy decides whether the resulting commit belongs in the history.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub use crate::compat::{
-    handle_commit_data, rename_commit_header_ref, should_keep_commit, start_commit,
-};
-pub use crate::identity::{
-    rewrite_author_line, rewrite_email_line, rewrite_mailmap_line, AuthorRewriter, MailmapRewriter,
-};
 use crate::plan::{CommitPolicy, RefPolicy};
 
 pub(crate) fn rename_header(

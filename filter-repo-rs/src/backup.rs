@@ -1,24 +1,22 @@
+//! Create a Git bundle without consulting command-line or execution flags.
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use time::macros::format_description;
 
 use crate::gitutil::git_dir;
-use crate::opts::Options;
 
-pub fn create_backup(opts: &Options) -> io::Result<Option<PathBuf>> {
-    if opts.dry_run {
-        return Ok(None);
-    }
-
-    let git_dir = git_dir(&opts.source).map_err(|e| {
-        io::Error::other(format!(
-            "failed to resolve git dir for {:?}: {e}",
-            opts.source
-        ))
+/// Bundle the selected source refs. The caller decides when a backup is needed.
+pub(crate) fn create_backup(
+    source: &Path,
+    refs: &[String],
+    destination: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let git_dir = git_dir(source).map_err(|e| {
+        io::Error::other(format!("failed to resolve git dir for {:?}: {e}", source))
     })?;
 
     let timestamp = SystemTime::now()
@@ -35,12 +33,12 @@ pub fn create_backup(opts: &Options) -> io::Result<Option<PathBuf>> {
     let formatted = format!("{}-{:09}", date_str, nanos);
     let bundle_name = format!("backup-{formatted}.bundle");
 
-    let bundle_path = match &opts.backup_path {
+    let bundle_path = match destination {
         Some(path) => {
             let resolved = if path.is_absolute() {
-                path.clone()
+                path.to_path_buf()
             } else {
-                opts.source.join(path)
+                source.join(path)
             };
             if resolved.is_dir() || resolved.extension().is_none() {
                 fs::create_dir_all(&resolved)?;
@@ -61,7 +59,7 @@ pub fn create_backup(opts: &Options) -> io::Result<Option<PathBuf>> {
         }
     };
 
-    if opts.refs.is_empty() {
+    if refs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "no refs specified for backup",
@@ -70,11 +68,11 @@ pub fn create_backup(opts: &Options) -> io::Result<Option<PathBuf>> {
 
     let status = Command::new("git")
         .arg("-C")
-        .arg(&opts.source)
+        .arg(source)
         .arg("bundle")
         .arg("create")
         .arg(&bundle_path)
-        .args(opts.refs.iter())
+        .args(refs)
         .status()
         .map_err(|e| io::Error::other(format!("failed to run git bundle create: {e}")))?;
 
@@ -84,7 +82,7 @@ pub fn create_backup(opts: &Options) -> io::Result<Option<PathBuf>> {
         )));
     }
 
-    Ok(Some(bundle_path))
+    Ok(bundle_path)
 }
 
 #[cfg(test)]
@@ -114,28 +112,9 @@ mod tests {
     }
 
     #[test]
-    fn create_backup_returns_none_for_dry_run() {
-        let repo = init_repo_with_commit();
-        let opts = Options {
-            source: repo.path().to_path_buf(),
-            dry_run: true,
-            ..Options::default()
-        };
-
-        let result = create_backup(&opts).expect("dry-run backup should succeed");
-        assert!(result.is_none(), "dry-run should not create bundle");
-    }
-
-    #[test]
     fn create_backup_errors_when_refs_are_empty() {
         let repo = init_repo_with_commit();
-        let opts = Options {
-            source: repo.path().to_path_buf(),
-            refs: Vec::new(),
-            ..Options::default()
-        };
-
-        let err = create_backup(&opts).expect_err("empty refs should fail");
+        let err = create_backup(repo.path(), &[], None).expect_err("empty refs should fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("no refs specified"));
     }
@@ -143,12 +122,8 @@ mod tests {
     #[test]
     fn create_backup_errors_for_non_git_source() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let opts = Options {
-            source: dir.path().to_path_buf(),
-            ..Options::default()
-        };
-
-        let err = create_backup(&opts).expect_err("non-git source should fail");
+        let err = create_backup(dir.path(), &["--all".into()], None)
+            .expect_err("non-git source should fail");
         assert!(
             err.to_string().contains("failed to resolve git dir"),
             "unexpected error: {err}"
@@ -158,13 +133,8 @@ mod tests {
     #[test]
     fn create_backup_errors_when_git_bundle_fails() {
         let repo = init_repo_with_commit();
-        let opts = Options {
-            source: repo.path().to_path_buf(),
-            refs: vec!["refs/heads/does-not-exist".to_string()],
-            ..Options::default()
-        };
-
-        let err = create_backup(&opts).expect_err("invalid refs should fail backup");
+        let err = create_backup(repo.path(), &["refs/heads/does-not-exist".into()], None)
+            .expect_err("invalid refs should fail backup");
         assert!(
             err.to_string().contains("git bundle create failed"),
             "unexpected error: {err}"
@@ -174,15 +144,8 @@ mod tests {
     #[test]
     fn create_backup_bundle_name_uses_numeric_timestamp() {
         let repo = init_repo_with_commit();
-        let opts = Options {
-            source: repo.path().to_path_buf(),
-            refs: vec!["--all".to_string()],
-            ..Options::default()
-        };
-
-        let bundle = create_backup(&opts)
-            .expect("backup should succeed")
-            .expect("bundle path should be returned");
+        let bundle =
+            create_backup(repo.path(), &["--all".into()], None).expect("backup should succeed");
         let name = bundle
             .file_name()
             .and_then(|n| n.to_str())
@@ -232,15 +195,8 @@ mod tests {
         let repo = init_repo_with_commit();
         let out_dir = tempfile::tempdir().expect("create output dir");
         let target_dir = out_dir.path().join("bundles");
-        let opts = Options {
-            source: repo.path().to_path_buf(),
-            backup_path: Some(target_dir.clone()),
-            ..Options::default()
-        };
-
-        let bundle = create_backup(&opts)
-            .expect("backup should succeed")
-            .expect("bundle path should be returned");
+        let bundle = create_backup(repo.path(), &["--all".into()], Some(&target_dir))
+            .expect("backup should succeed");
         assert!(
             bundle.starts_with(&target_dir),
             "bundle path should be under override directory"

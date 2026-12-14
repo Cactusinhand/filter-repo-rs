@@ -86,3 +86,73 @@ fn backup_honors_explicit_file_path() {
         expected_path
     );
 }
+
+#[test]
+fn invalid_revision_and_backup_failure_stop_before_repository_changes() {
+    for (name, flags) in [
+        ("revision", vec!["--ref", "refs/heads/missing"]),
+        ("backup", vec!["--backup-path", "README.md/blocked.bundle"]),
+    ] {
+        let repo = init_repo();
+        let head = run_git(&repo, &["rev-parse", "HEAD"]).1;
+        let mut args = vec!["--force", "--backup"];
+        args.extend(flags);
+        let (out, log) = run_cli_with_git_spy(&repo, &args);
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("partially rewritten"), "{stderr}");
+        if name == "revision" {
+            assert!(stderr.contains("ref validation failed"), "{stderr}");
+        }
+        let commands = git_commands_for_repo(&repo, &log);
+        for command in [
+            "bundle",
+            "fetch",
+            "update-ref",
+            "fast-export",
+            "fast-import",
+        ] {
+            assert!(
+                find_git_command(&commands, command).is_none(),
+                "{name}: {command}"
+            );
+        }
+        assert!(!repo.join(".git/filter-repo/already_ran").exists());
+        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]).1, head);
+    }
+}
+
+#[test]
+fn backup_uses_selected_source_refs_and_success_marker_belongs_to_target() {
+    let source = init_repo();
+    let target = tempfile::tempdir().unwrap();
+    assert_eq!(run_git(target.path(), &["init", "--bare", "--quiet"]).0, 0);
+    assert_eq!(run_git(&source, &["branch", "chosen"]).0, 0);
+    let path = "bundles/selected.bundle";
+    let output = cli_command()
+        .current_dir(&source)
+        .args([
+            "--force",
+            "--quiet",
+            "--ref",
+            "refs/heads/chosen",
+            "--backup",
+            "--backup-path",
+            path,
+            "--target",
+        ])
+        .arg(target.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Backup bundle saved to "));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("New history written"));
+    let (status, heads, err) = run_git(&source, &["bundle", "list-heads", path]);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(heads.lines().count(), 1);
+    assert!(heads.trim_end().ends_with(" refs/heads/chosen"));
+    assert!(!source.join(".git/filter-repo/already_ran").exists());
+    assert!(!target.path().join(path).exists());
+    assert!(target.path().join("filter-repo/already_ran").is_file());
+}

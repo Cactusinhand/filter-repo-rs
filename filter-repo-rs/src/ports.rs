@@ -2,9 +2,40 @@
 use std::io::{self, BufRead, Write};
 
 use crate::plan::{
-    CommitMap, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewritePlan, RewriteResult,
-    TargetMarks,
+    CommitMap, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewriteResult, TargetMarks,
 };
+
+/// Repository operations around the stream. The caller owns all decisions
+/// about preview, backup, partial rewrites and remote access.
+pub(crate) trait RewriteRepository {
+    fn validate_refs(&self, refs: &[String]) -> io::Result<()>;
+    /// Return the display name of the bundle for the success notice.
+    fn backup(&self, refs: &[String]) -> io::Result<String>;
+    fn has_origin(&self) -> io::Result<bool>;
+    fn fetch_origin(&self) -> io::Result<()>;
+    fn migrate_origin(&self) -> io::Result<()>;
+    fn mark_success(&self) -> io::Result<()>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RewriteEvent {
+    BackupSaved(String),
+    DumpStreams(String),
+    BlobSizeFallback(String),
+    InvalidBlobSize(Vec<u8>),
+    PathCompatibility {
+        policy: String,
+        sanitized: usize,
+        skipped: usize,
+        report: String,
+    },
+    FetchingOrigin,
+    MissingOrigin,
+    RemovingOrigin,
+    Completed,
+}
+
+pub(crate) type EventSink<'a> = &'a dyn Fn(RewriteEvent);
 
 pub(crate) trait ImportChannel: Write {
     /// Query the same live importer that received the commit, not the source repo.
@@ -23,8 +54,12 @@ pub(crate) trait RewriteSession {
 }
 
 pub(crate) trait HistorySource {
-    fn open(&self, plan: &RewritePlan) -> io::Result<Box<dyn RewriteSession>>;
-    fn blob_sizes(&self, plan: &RewritePlan) -> Box<dyn BlobSizes>;
+    fn open(&self, dry_run: bool) -> io::Result<Box<dyn RewriteSession>>;
+    fn blob_sizes<'a>(
+        &self,
+        max_size: Option<usize>,
+        events: EventSink<'a>,
+    ) -> Box<dyn BlobSizes + 'a>;
 }
 
 pub(crate) trait BlobSizes {
@@ -41,7 +76,7 @@ pub(crate) struct StreamDumps {
 }
 
 pub(crate) trait ArtifactStore {
-    fn open_dumps(&self) -> io::Result<StreamDumps>;
+    fn open_dumps(&self, events: EventSink<'_>) -> io::Result<StreamDumps>;
     fn read_marks(&self) -> io::Result<TargetMarks>;
     fn write_maps(&self, commits: &CommitMap, refs: &RefMap) -> io::Result<()>;
 }
@@ -61,16 +96,18 @@ pub(crate) trait ReportSink {
         output: &OutputPolicy,
         dry_run: bool,
         result: &RewriteResult,
+        events: EventSink<'_>,
     ) -> io::Result<()>;
 }
 
 pub(crate) trait Cleanup {
     fn reset_worktree(&self, quiet: bool) -> io::Result<()>;
-    fn remove_origin(&self) -> io::Result<()>;
+    fn remove_origin(&self, events: EventSink<'_>) -> io::Result<()>;
     fn cleanup(&self, aggressive: bool) -> io::Result<()>;
 }
 
 pub(crate) struct RewritePorts<'a> {
+    pub events: EventSink<'a>,
     pub history: &'a dyn HistorySource,
     pub artifacts: &'a dyn ArtifactStore,
     pub refs: &'a dyn RefStore,

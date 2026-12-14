@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use crate::gitutil::{is_bare_repository, run_required};
 use crate::migrate::has_origin;
-use crate::ports::Cleanup;
+use crate::ports::{Cleanup, EventSink, RewriteEvent};
 
 pub(crate) struct GitCleanup<'a>(pub &'a Path);
 
@@ -23,11 +23,11 @@ impl Cleanup for GitCleanup<'_> {
         run_required(reset.arg("--hard"), "git reset --hard")
     }
 
-    fn remove_origin(&self) -> io::Result<()> {
+    fn remove_origin(&self, events: EventSink<'_>) -> io::Result<()> {
         if !has_origin(self.0)? {
             return Ok(());
         }
-        eprintln!("NOTICE: Removing 'origin' remote. See docs if you want to push back there.");
+        events(RewriteEvent::RemovingOrigin);
         let status = Command::new("git")
             .arg("-C")
             .arg(self.0)
@@ -93,9 +93,12 @@ mod tests {
         git(repo.path(), &["remote", "add", "origin", "."]);
         git(repo.path(), &["remote", "add", "upstream", "."]);
         let cleanup = GitCleanup(repo.path());
-        cleanup.remove_origin().unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
+        let record = |event| events.borrow_mut().push(event);
+        cleanup.remove_origin(&record).unwrap();
         assert!(!has_origin(repo.path()).unwrap());
-        cleanup.remove_origin().unwrap();
+        cleanup.remove_origin(&record).unwrap();
+        assert_eq!(events.take(), [RewriteEvent::RemovingOrigin]);
         git(repo.path(), &["config", "--get", "remote.upstream.url"]);
     }
 
@@ -105,7 +108,7 @@ mod tests {
         git(repo.path(), &["init", "--quiet"]);
         git(repo.path(), &["remote", "add", "origin", "."]);
         std::fs::create_dir(repo.path().join(".git/config.lock")).unwrap();
-        let err = GitCleanup(repo.path()).remove_origin().unwrap_err();
+        let err = GitCleanup(repo.path()).remove_origin(&|_| {}).unwrap_err();
         assert!(err.to_string().contains("non-zero exit status"), "{err}");
         assert!(has_origin(repo.path()).unwrap());
     }

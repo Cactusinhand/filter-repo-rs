@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
 use crate::gitutil::{format_child_stderr, join_reader, spawn_reader, ChildGuard};
-use crate::ports::BlobSizes;
+use crate::ports::{BlobSizes, EventSink, RewriteEvent};
 
-pub(crate) struct BlobSizeTracker {
+pub(crate) struct BlobSizeTracker<'a> {
+    events: EventSink<'a>,
     source: PathBuf,
     max_blob_size: Option<usize>,
     oversize: HashSet<Vec<u8>>,
@@ -15,9 +16,15 @@ pub(crate) struct BlobSizeTracker {
     batch: Option<BatchCat>,
 }
 
-impl BlobSizeTracker {
-    pub(crate) fn new(source: &Path, max_blob_size: Option<usize>, quiet: bool) -> Self {
+impl<'a> BlobSizeTracker<'a> {
+    pub(crate) fn new(
+        source: &Path,
+        max_blob_size: Option<usize>,
+        quiet: bool,
+        events: EventSink<'a>,
+    ) -> Self {
         let mut tracker = Self {
+            events,
             source: source.to_path_buf(),
             max_blob_size,
             oversize: HashSet::new(),
@@ -28,9 +35,7 @@ impl BlobSizeTracker {
             if let Err(e) = tracker.prefetch_oversize(max) {
                 tracker.oversize.clear();
                 if !quiet {
-                    eprintln!(
-                        "Warning: batch blob size pre-computation failed ({e}), falling back to on-demand sizing"
-                    );
+                    events(RewriteEvent::BlobSizeFallback(e.to_string()));
                 }
             }
         }
@@ -99,7 +104,7 @@ impl BlobSizeTracker {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or_else(|| {
-                eprintln!("WARNING: failed to parse blob size for {:?}", sha);
+                (self.events)(RewriteEvent::InvalidBlobSize(sha.to_vec()));
                 0
             });
         Ok(size)
@@ -191,7 +196,7 @@ impl BlobSizeTracker {
     }
 }
 
-impl BlobSizes for BlobSizeTracker {
+impl BlobSizes for BlobSizeTracker<'_> {
     fn is_oversize(&mut self, sha: &[u8]) -> bool {
         let max = match self.max_blob_size {
             Some(m) => m,
@@ -252,7 +257,7 @@ mod tests {
     fn test_blob_size_tracker_empty_repo() {
         let repo = TempDir::new().unwrap();
         git(repo.path(), &["init", "--bare"]);
-        let mut tracker = BlobSizeTracker::new(repo.path(), Some(1024), false);
+        let mut tracker = BlobSizeTracker::new(repo.path(), Some(1024), false, &|_| {});
         assert!(tracker.prefetch_ok);
         assert!(!tracker.is_oversize(b"0000000000000000000000000000000000000000"));
     }
@@ -262,7 +267,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let repo = dir.path().join("source");
         // Start without a repository so prefetch fails and the cache really is empty.
-        let mut tracker = BlobSizeTracker::new(&repo, Some(1024), true);
+        let mut tracker = BlobSizeTracker::new(&repo, Some(1024), true, &|_| {});
         assert!(!tracker.prefetch_ok);
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init"]);
@@ -278,7 +283,7 @@ mod tests {
         git(repo.path(), &["init"]);
         let large = store_blob(repo.path(), 4096);
         let small = store_blob(repo.path(), 5);
-        let mut tracker = BlobSizeTracker::new(repo.path(), Some(2048), false);
+        let mut tracker = BlobSizeTracker::new(repo.path(), Some(2048), false, &|_| {});
         assert!(tracker.prefetch_ok);
         assert!(tracker.is_oversize(&large));
         assert!(!tracker.is_oversize(&small));
@@ -288,8 +293,21 @@ mod tests {
     #[test]
     fn test_blob_size_tracker_handles_invalid_repo() {
         let dir = TempDir::new().unwrap();
-        let mut tracker = BlobSizeTracker::new(&dir.path().join("missing"), Some(100), true);
-        assert!(!tracker.prefetch_ok);
-        assert!(!tracker.is_oversize(b"0000000000000000000000000000000000000000"));
+        for quiet in [true, false] {
+            let events = std::cell::RefCell::new(Vec::new());
+            let record = |event| events.borrow_mut().push(event);
+            let mut tracker =
+                BlobSizeTracker::new(&dir.path().join("missing"), Some(100), quiet, &record);
+            assert!(!tracker.prefetch_ok);
+            assert!(!tracker.is_oversize(b"0000000000000000000000000000000000000000"));
+            if quiet {
+                assert!(events.borrow().is_empty());
+            } else {
+                assert!(matches!(
+                    events.take().as_slice(),
+                    [RewriteEvent::BlobSizeFallback(_)]
+                ));
+            }
+        }
     }
 }

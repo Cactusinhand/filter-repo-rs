@@ -1,4 +1,3 @@
-pub use crate::compat::handle_file_change_line;
 use crate::pathutil::{
     dequote_c_style_bytes, encode_path_for_fi_with_policy, needs_c_style_quote, PathCompatEvent,
 };
