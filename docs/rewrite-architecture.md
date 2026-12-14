@@ -1,7 +1,7 @@
-# Filter rewrite boundary
+# Filter, Analyze and Detect boundaries
 
 The public entry point is still `filter_repo_rs::run(&Options)`. Filter has a
-single execution path. Analyze and Detect remain separate. The plan and ports
+single execution path. Analyze and Detect use read-only inputs. The plans and ports
 are internal to the crate.
 
 ## Who owns what
@@ -72,6 +72,31 @@ precedence over a stopped exporter. A parser or I/O error drops the unfinished
 session, which stops and reaps the children. Failure stops later stages;
 it does not roll back changes Git has already made.
 
+## Analyze and Detect
+
+`analysis.rs` and `detect.rs` keep the existing entry points and assemble the
+readers, plans and presenters. Neither use case goes through the rewrite
+session. `inspection.rs` defines their shared read-only contracts.
+
+- `analyze::run` takes an `AnalyzePlan`, a `RepositoryReader` and a progress
+  callback. It computes reachable metrics, collects commit and tree statistics
+  in one pass, and returns an `AnalysisReport`. Physical storage and checkout
+  counts stay separate from reachable totals. Tied objects use their ID as
+  a tie-breaker, and equally ranked paths use lexical order.
+- `analysis::generate_report` neither renders progress nor writes files.
+  `analysis::run` uses `analysis_output.rs` for stderr progress, stdout tables or
+  JSON, and optional reports in the target repository's metadata directory.
+- `scanner::scan` takes an `ObjectReader` and compiled `DetectPlan`. It scans
+  eligible text blobs in batches of up to 256 payloads or 8 MiB. The inventory
+  and unique matches still scale with the repository. The internal
+  `DetectionReport` preserves the first location per value, sorted by value.
+  Only `detect::run` invokes `detection_output.rs` to write the draft in the
+  source repository, including in dry-run mode.
+- `git_reader.rs` handles reachable object enumeration and batched metadata
+  and content reads. Explicitly missing objects consume one response. A
+  truncated batch fails before the presenter can publish partial results.
+  `git_inspect.rs` supplies ref names, disk usage and checkout entries.
+
 ## Verification
 
 ```sh
@@ -79,6 +104,8 @@ cargo test -p filter-repo-rs --lib rewrite_tests
 cargo test -p filter-repo-rs --lib -- blob::tests message::tests identity::tests commit::tests refs::tests
 cargo test -p filter-repo-rs --lib git_session
 cargo test -p filter-repo-rs --lib -- artifacts::maps git_refs::tests git_cleanup::tests reports::tests
+cargo test -p filter-repo-rs --lib -- analyze::tests scanner::tests inspection_tests git_reader::tests git_inspect::tests
+cargo test -p filter-repo-rs --test analyze --test detect_secrets -- --test-threads=1
 cargo test -p filter-repo-rs --test architecture --test rewrite_golden --test preview --test finalize_failures -- --test-threads=1
 ```
 

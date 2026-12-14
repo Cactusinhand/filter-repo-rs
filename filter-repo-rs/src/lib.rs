@@ -1,4 +1,6 @@
 pub mod analysis;
+mod analysis_output;
+mod analyze;
 mod application;
 mod artifacts;
 mod backup;
@@ -8,6 +10,7 @@ pub mod commit;
 mod compat;
 #[doc(hidden)]
 pub mod detect;
+mod detection_output;
 pub mod error;
 mod error_core;
 #[doc(hidden)]
@@ -15,11 +18,16 @@ pub mod filechange;
 mod finalize;
 mod git_cleanup;
 pub mod git_config;
+mod git_inspect;
 mod git_objects;
+mod git_reader;
 mod git_refs;
 mod git_session;
 pub mod gitutil;
 mod identity;
+mod inspection;
+#[cfg(test)]
+mod inspection_tests;
 mod limits;
 #[doc(hidden)]
 pub mod message;
@@ -37,6 +45,7 @@ mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
 pub mod sanity;
+mod scanner;
 mod stream;
 mod stream_io;
 mod strip_ids;

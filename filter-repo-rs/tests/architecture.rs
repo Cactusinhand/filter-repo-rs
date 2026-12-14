@@ -1,13 +1,13 @@
-//! Guard the rewrite boundary in the existing single-crate CI suite.
+//! Guard the application and policy boundaries in the existing single-crate CI suite.
 use regex::Regex;
 
 #[test]
-fn rewrite_core_has_no_cli_process_or_presentation_dependencies() {
+fn core_use_cases_have_no_cli_process_or_presentation_dependencies() {
     let adapters = Regex::new(concat!(
-        r"\b(Options|opts|gitutil|git_session|git_objects|git_cleanup|git_refs|pipes|",
+        r"\b(Options|opts|gitutil|git_session|git_objects|git_cleanup|git_refs|git_reader|git_inspect|pipes|",
         r"colored|comfy_table|serde_json|Command|Child|ChildStdin|ChildStdout|Stdio)\b",
         r"|\b(?:e?print(?:ln)?|dbg)\s*!|\b(?:stdin|stdout|stderr)\s*\(",
-        r"|crate\s*::\s*(?:reports|rewrite|preview|migrate|backup|sanity|artifacts)\b",
+        r"|crate\s*::\s*(?:reports|rewrite|preview|migrate|backup|sanity|artifacts|analysis_output|detection_output|analysis|detect)\b",
     ))
     .unwrap();
     let files = Regex::new(r"\b(fs|File|OpenOptions|PathBuf)\b|::from_(file|debug_dir)\b").unwrap();
@@ -19,6 +19,9 @@ fn rewrite_core_has_no_cli_process_or_presentation_dependencies() {
         "plan",
         "ports",
         "application",
+        "analyze",
+        "scanner",
+        "inspection",
         "finalize",
         "stream",
         "stream_io",
@@ -44,6 +47,9 @@ fn rewrite_core_has_no_cli_process_or_presentation_dependencies() {
                 | "blob"
                 | "identity"
                 | "refs"
+                | "analyze"
+                | "scanner"
+                | "inspection"
         );
         for (idx, line) in source.lines().enumerate() {
             let code = line.split("//").next().unwrap();
@@ -52,7 +58,7 @@ fn rewrite_core_has_no_cli_process_or_presentation_dependencies() {
                 || (policy && engine.is_match(code));
             assert!(
                 !violation,
-                "{module}.rs:{} crosses the rewrite boundary: {line}",
+                "{module}.rs:{} crosses the application boundary: {line}",
                 idx + 1
             );
         }

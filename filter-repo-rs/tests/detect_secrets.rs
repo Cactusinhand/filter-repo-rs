@@ -352,6 +352,45 @@ fn detect_secrets_drains_cat_file_stderr_when_batch_scan_fails() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn truncated_batch_preserves_the_existing_detection_draft() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = init_repo();
+    let draft = repo.join("detected-secrets.txt");
+    std::fs::write(&draft, "previous review\n").unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let git = bin.path().join("git");
+    std::fs::write(
+        &git,
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--batch" ]; then
+    cat >/dev/null
+    exit 0
+  fi
+done
+exec "$FRRS_REAL_GIT" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = cli_command();
+    cmd.args(["--detect-secrets", "--dry-run"])
+        .current_dir(&repo)
+        .env("FRRS_REAL_GIT", find_git_on_path());
+    prepend_path(&mut cmd, bin.path());
+    let out = cmd.output().unwrap();
+    assert!(
+        !out.status.success(),
+        "truncated object stream was accepted"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("failed to scan blob candidates"));
+    assert!(out.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(draft).unwrap(), "previous review\n");
+}
+
 #[test]
 fn detect_secrets_supports_custom_detect_pattern() {
     let repo = init_repo();

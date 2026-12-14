@@ -52,36 +52,7 @@ pub enum PruneMode {
     Never,
 }
 
-#[derive(Debug, Clone)]
-pub struct AnalyzeThresholds {
-    pub warn_total_bytes: u64,
-    pub crit_total_bytes: u64,
-    pub warn_blob_bytes: u64,
-    pub warn_ref_count: usize,
-    pub warn_object_count: usize,
-    pub warn_tree_entries: usize,
-    pub warn_path_length: usize,
-    pub warn_duplicate_paths: usize,
-    pub warn_commit_msg_bytes: usize,
-    pub warn_max_parents: usize,
-}
-
-impl Default for AnalyzeThresholds {
-    fn default() -> Self {
-        Self {
-            warn_total_bytes: 1024 * 1024 * 1024,
-            crit_total_bytes: 5 * 1024 * 1024 * 1024,
-            warn_blob_bytes: 10 * 1024 * 1024,
-            warn_ref_count: 20_000,
-            warn_object_count: 10_000_000,
-            warn_tree_entries: 2_000,
-            warn_path_length: 200,
-            warn_duplicate_paths: 1_000,
-            warn_commit_msg_bytes: 10_000,
-            warn_max_parents: 8,
-        }
-    }
-}
+pub use crate::analyze::AnalyzeThresholds;
 
 #[derive(Debug, Clone)]
 pub struct AnalyzeConfig {

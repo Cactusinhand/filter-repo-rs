@@ -1,44 +1,10 @@
 //! Own the Git subprocesses for one rewrite, including partially opened sessions.
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus};
+use std::process::{ChildStdin, ChildStdout, Command};
 
 use crate::error_core::stage_error;
+use crate::gitutil::ChildGuard;
 use crate::ports::{ImportChannel, RewriteSession, RewriteStreams};
-
-/// `Child` doesn't reap on drop. Attach this guard before any fallible pipe
-/// setup so even an error starting the next command can't leave a child behind.
-pub(crate) struct ChildGuard {
-    child: Child,
-    reaped: bool,
-}
-
-impl ChildGuard {
-    pub(crate) fn new(child: Child) -> Self {
-        Self {
-            child,
-            reaped: false,
-        }
-    }
-
-    pub(crate) fn child_mut(&mut self) -> &mut Child {
-        &mut self.child
-    }
-
-    pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
-        let status = self.child.wait()?;
-        self.reaped = true;
-        Ok(status)
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if !self.reaped {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
 
 pub(crate) struct GitRewriteSession {
     exporter: ChildGuard,

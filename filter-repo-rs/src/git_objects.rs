@@ -4,8 +4,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
-use crate::git_session::ChildGuard;
-use crate::gitutil::{format_child_stderr, join_reader, spawn_reader};
+use crate::gitutil::{format_child_stderr, join_reader, spawn_reader, ChildGuard};
 use crate::ports::BlobSizes;
 
 pub(crate) struct BlobSizeTracker {

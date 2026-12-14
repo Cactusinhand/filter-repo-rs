@@ -7,10 +7,11 @@ Layout
 - `common/` — shared helpers (mktemp, init_repo, run_git, run_tool, etc.)
 - `analyze.rs` — analyze mode and JSON report
 - `already_ran_integration.rs` — noninteractive safety and marker compatibility
-- `architecture.rs` — dependency guard for the [rewrite core](../../docs/rewrite-architecture.md)
+- `architecture.rs` — dependency guard for the [rewrite, analysis and detection cores](../../docs/rewrite-architecture.md)
 - `backup.rs` — backup bundle behavior (see Windows note)
 - `blobs.rs` — core max-blob-size checks
 - `blobs_more.rs` — extended blob-size scenarios and edge cases
+- `detect_secrets.rs` — draft output, custom rules, concurrent pipe handling and interrupted scans
 - `errors.rs` — invalid inputs and graceful error handling
 - `finalize_failures.rs` — Git and artifact failures, worktree state and skipped cleanup
 - `keep_latest_data.rs` — isolated POSIX snapshot script and tree verification
@@ -39,6 +40,7 @@ Running
 - Run everything: `cargo test -p filter-repo-rs`
 - Run a subset: `cargo test -p filter-repo-rs --test blobs_more`
 - Run the rewrite application with in-memory ports, without Git: `cargo test -p filter-repo-rs --lib rewrite_tests`
+- Run the analysis and detection use cases without Git: `cargo test -p filter-repo-rs --lib -- analyze::tests scanner::tests`
 
 Git version
 - Some tests rely on newer fast-import/export flags (e.g., `--date-format=raw-permissive`). If you see errors like “unknown --date-format argument raw-permissive”, please upgrade Git to a recent version.
