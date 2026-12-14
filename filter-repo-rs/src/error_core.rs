@@ -3,7 +3,7 @@ use std::fmt;
 use std::io;
 
 use crate::preflight_error::SanityCheckError;
-use crate::rewrite_error::ApplicationError;
+use filter_repo_core::rewrite_error::ApplicationError;
 
 /// Top-level error type for filter-repo-rs operations.
 ///
@@ -99,7 +99,7 @@ pub type Result<T> = std::result::Result<T, FilterRepoError>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rewrite_error::{AtStage, Stage};
+    use filter_repo_core::rewrite_error::{AtStage, Stage};
 
     #[test]
     fn typed_failure_keeps_its_cause_and_the_public_io_diagnostic() {

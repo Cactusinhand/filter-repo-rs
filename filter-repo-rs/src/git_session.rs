@@ -4,7 +4,7 @@ use std::process::{ChildStdin, ChildStdout, Command};
 
 use crate::gitutil::stage_error;
 use crate::gitutil::ChildGuard;
-use crate::ports::{ImportChannel, RewriteSession, RewriteStreams};
+use filter_repo_core::ports::{ImportChannel, RewriteSession, RewriteStreams};
 
 pub(crate) struct GitRewriteSession {
     exporter: ChildGuard,

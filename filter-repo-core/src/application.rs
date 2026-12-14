@@ -7,7 +7,7 @@ use crate::stream::{self, StreamOutcome};
 
 /// Run after target preflight. Construct the stream adapters lazily so a
 /// failed backup or migration cannot open a dump or read rewrite rules.
-pub(crate) fn run(
+pub fn run(
     plan: &mut RewritePlan,
     repository: &impl RewriteRepository,
     events: EventSink<'_>,
@@ -49,7 +49,7 @@ pub(crate) fn run(
     Ok(result)
 }
 
-pub(crate) fn execute(
+pub fn execute(
     plan: &RewritePlan,
     ports: RewritePorts<'_>,
     previous_map: Option<ShortHashMapper>,

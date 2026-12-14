@@ -7,7 +7,7 @@ use crate::plan::{
 
 /// Repository operations around the stream. The caller owns all decisions
 /// about preview, backup, partial rewrites and remote access.
-pub(crate) trait RewriteRepository {
+pub trait RewriteRepository {
     fn validate_refs(&self, refs: &[String]) -> io::Result<()>;
     /// Return the display name of the bundle for the success notice.
     fn backup(&self, refs: &[String]) -> io::Result<String>;
@@ -18,7 +18,7 @@ pub(crate) trait RewriteRepository {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum RewriteEvent {
+pub enum RewriteEvent {
     BackupSaved(String),
     DumpStreams(String),
     BlobSizeFallback(String),
@@ -35,25 +35,25 @@ pub(crate) enum RewriteEvent {
     Completed,
 }
 
-pub(crate) type EventSink<'a> = &'a dyn Fn(RewriteEvent);
+pub type EventSink<'a> = &'a dyn Fn(RewriteEvent);
 
-pub(crate) trait ImportChannel: Write {
+pub trait ImportChannel: Write {
     /// Query the same live importer that received the commit, not the source repo.
     fn resolve_mark(&mut self, mark: u32) -> io::Result<Option<Vec<u8>>>;
 }
 
-pub(crate) struct RewriteStreams<'a> {
+pub struct RewriteStreams<'a> {
     pub export: &'a mut dyn BufRead,
     pub import: Option<&'a mut dyn ImportChannel>,
 }
 
-pub(crate) trait RewriteSession {
+pub trait RewriteSession {
     fn split(&mut self) -> RewriteStreams<'_>;
     /// Success requires both ends to finish. Dropping an unfinished session aborts it.
     fn finish(self: Box<Self>, import_broken: bool) -> io::Result<()>;
 }
 
-pub(crate) trait HistorySource {
+pub trait HistorySource {
     fn open(&self, dry_run: bool) -> io::Result<Box<dyn RewriteSession>>;
     fn blob_sizes<'a>(
         &self,
@@ -62,26 +62,26 @@ pub(crate) trait HistorySource {
     ) -> Box<dyn BlobSizes + 'a>;
 }
 
-pub(crate) trait BlobSizes {
+pub trait BlobSizes {
     fn is_oversize(&mut self, sha: &[u8]) -> bool;
 }
 
-pub(crate) trait StripIds {
+pub trait StripIds {
     fn contains_hex(&self, sha_hex: &[u8]) -> io::Result<bool>;
 }
 
-pub(crate) struct StreamDumps {
+pub struct StreamDumps {
     pub original: Box<dyn Write>,
     pub filtered: Box<dyn Write>,
 }
 
-pub(crate) trait ArtifactStore {
+pub trait ArtifactStore {
     fn open_dumps(&self, events: EventSink<'_>) -> io::Result<StreamDumps>;
     fn read_marks(&self) -> io::Result<TargetMarks>;
     fn write_maps(&self, commits: &CommitMap, refs: &RefMap) -> io::Result<()>;
 }
 
-pub(crate) trait RefStore {
+pub trait RefStore {
     fn resolve_revision(&self, name: &[u8]) -> io::Result<Vec<u8>>;
     fn snapshot(&self) -> io::Result<RefSnapshot>;
     fn apply(&self, updates: &RefUpdates) -> io::Result<()>;
@@ -90,7 +90,7 @@ pub(crate) trait RefStore {
     fn set_head(&self, name: &str) -> io::Result<()>;
 }
 
-pub(crate) trait ReportSink {
+pub trait ReportSink {
     fn write_reports(
         &self,
         output: &OutputPolicy,
@@ -100,13 +100,13 @@ pub(crate) trait ReportSink {
     ) -> io::Result<()>;
 }
 
-pub(crate) trait Cleanup {
+pub trait Cleanup {
     fn reset_worktree(&self, quiet: bool) -> io::Result<()>;
     fn remove_origin(&self, events: EventSink<'_>) -> io::Result<()>;
     fn cleanup(&self, aggressive: bool) -> io::Result<()>;
 }
 
-pub(crate) struct RewritePorts<'a> {
+pub struct RewritePorts<'a> {
     pub events: EventSink<'a>,
     pub history: &'a dyn HistorySource,
     pub artifacts: &'a dyn ArtifactStore,

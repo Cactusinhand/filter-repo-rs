@@ -5,8 +5,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 
-use crate::plan::{CommitMap, RefMap, TargetMarks};
-use crate::ports::{ArtifactStore, EventSink, RewriteEvent, StreamDumps};
+use filter_repo_core::plan::{CommitMap, RefMap, TargetMarks};
+use filter_repo_core::ports::{ArtifactStore, EventSink, RewriteEvent, StreamDumps};
 
 pub(crate) fn directory(git_dir: &Path, preview: bool) -> PathBuf {
     let mut dir = git_dir.join("filter-repo");

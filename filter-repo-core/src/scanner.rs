@@ -21,25 +21,41 @@ pub struct SecretPattern {
 
 #[derive(Debug, Clone)]
 pub struct Detection {
-    pub(crate) value: String,
-    pub(crate) pattern: String,
-    pub(crate) oid: String,
-    pub(crate) path: Option<String>,
+    value: String,
+    pattern: String,
+    oid: String,
+    path: Option<String>,
 }
 
-pub(crate) struct DetectPlan {
+pub struct DetectPlan {
     patterns: Vec<SecretPattern>,
 }
 
 #[derive(Debug)]
-pub(crate) enum PatternError {
+pub enum PatternError {
     Builtin(io::Error),
     // Do not retain the supplied pattern in errors.
     InvalidCustom(usize),
 }
 
+impl Detection {
+    /// Matched text for the draft writer. Avoid including it in diagnostics.
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+    pub fn oid(&self) -> &str {
+        &self.oid
+    }
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+}
+
 impl DetectPlan {
-    pub(crate) fn new(custom: &[String]) -> Result<Self, PatternError> {
+    pub fn new(custom: &[String]) -> Result<Self, PatternError> {
         let mut patterns = default_patterns().map_err(PatternError::Builtin)?;
         for (idx, raw) in custom.iter().enumerate() {
             let regex = Regex::new(raw).map_err(|_| PatternError::InvalidCustom(idx + 1))?;
@@ -59,12 +75,12 @@ impl DetectPlan {
     }
 }
 
-pub(crate) struct DetectionReport {
+pub struct DetectionReport {
     pub detections: Vec<Detection>,
 }
 
 #[derive(Debug)]
-pub(crate) enum ScanError {
+pub enum ScanError {
     Inventory(io::Error),
     Scan(io::Error),
 }
@@ -78,10 +94,7 @@ struct Payload {
     data: Vec<u8>,
 }
 
-pub(crate) fn scan(
-    source: &dyn ObjectReader,
-    plan: &DetectPlan,
-) -> Result<DetectionReport, ScanError> {
+pub fn scan(source: &dyn ObjectReader, plan: &DetectPlan) -> Result<DetectionReport, ScanError> {
     let inventory = source.inventory().map_err(ScanError::Inventory)?;
     let candidates: Vec<_> = inventory
         .objects

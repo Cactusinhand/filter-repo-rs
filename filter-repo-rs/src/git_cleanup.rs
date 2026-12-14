@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use crate::gitutil::{is_bare_repository, run_required};
 use crate::migrate::has_origin;
-use crate::ports::{Cleanup, EventSink, RewriteEvent};
+use filter_repo_core::ports::{Cleanup, EventSink, RewriteEvent};
 
 pub(crate) struct GitCleanup<'a>(pub &'a Path);
 

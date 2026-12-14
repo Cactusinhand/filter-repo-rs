@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
 use crate::gitutil::{format_child_stderr, join_reader, spawn_reader, ChildGuard};
-use crate::ports::{BlobSizes, EventSink, RewriteEvent};
+use filter_repo_core::ports::{BlobSizes, EventSink, RewriteEvent};
 
 pub(crate) struct BlobSizeTracker<'a> {
     events: EventSink<'a>,

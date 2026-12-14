@@ -10,9 +10,11 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::analyze::{AnalysisReport, AnalysisStage, RepositoryMetrics, Warning, WarningLevel};
 use crate::artifacts::create_file;
 use crate::opts::AnalyzeConfig;
+use filter_repo_core::analyze::{
+    AnalysisReport, AnalysisStage, RepositoryMetrics, Warning, WarningLevel,
+};
 
 pub(crate) struct ReportFiles<'a> {
     pub directory: &'a Path,

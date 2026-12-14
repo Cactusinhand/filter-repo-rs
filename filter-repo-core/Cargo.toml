@@ -1,0 +1,16 @@
+[package]
+name = "filter-repo-core"
+version = "0.1.0"
+edition = "2021"
+description = "In-memory history rewriting, repository analysis and detection for filter-repo-rs"
+license = "MIT"
+repository = "https://github.com/Cactusinhand/filter-repo-rs"
+
+[dependencies]
+aho-corasick = "1.1"
+rayon = "1.10"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+
+[lib]
+bench = false

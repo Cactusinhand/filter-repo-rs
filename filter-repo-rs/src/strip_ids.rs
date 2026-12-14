@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::ports::StripIds;
+use filter_repo_core::ports::StripIds;
 
 const SHA_HEX_LEN: usize = 40;
 const SHA_BIN_LEN: usize = 20;

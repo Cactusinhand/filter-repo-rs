@@ -52,6 +52,6 @@ fn collecting_reports_does_not_publish_files_or_overwrite_a_draft() {
     })
     .unwrap();
     assert_eq!(scan.detections.len(), 1);
-    assert_eq!(scan.detections[0].path.as_deref(), Some("fixture.txt"));
+    assert_eq!(scan.detections[0].path(), Some("fixture.txt"));
     assert_eq!(fs::read_to_string(draft).unwrap(), "prior review\n");
 }

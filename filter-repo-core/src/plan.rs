@@ -9,14 +9,13 @@ use std::sync::Arc;
 
 use regex::bytes::Regex;
 
-use crate::blob::BlobPolicy;
-pub(crate) use crate::identity::DatePolicy;
-use crate::identity::IdentityPolicy;
-use crate::message::MessagePolicy;
+pub use crate::blob::BlobPolicy;
+pub use crate::identity::{DatePolicy, IdentityPolicy};
+pub use crate::message::MessagePolicy;
 use crate::pathutil::PathCompatPolicy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RefScope {
+pub struct RefScope {
     pub refs: Vec<String>,
     pub partial: bool,
     pub sensitive: bool,
@@ -24,7 +23,7 @@ pub(crate) struct RefScope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SafetyPolicy {
+pub struct SafetyPolicy {
     pub force: bool,
     pub enforce_sanity: bool,
     pub dry_run: bool,
@@ -34,14 +33,14 @@ pub(crate) struct SafetyPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CleanupPolicy {
+pub enum CleanupPolicy {
     None,
     Standard,
     Aggressive,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct OutputPolicy {
+pub struct OutputPolicy {
     pub quiet: bool,
     pub write_report: bool,
     pub write_report_json: bool,
@@ -51,7 +50,7 @@ pub(crate) struct OutputPolicy {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PathPolicy {
+pub struct PathPolicy {
     pub paths: Vec<Vec<u8>>,
     pub path_globs: Vec<Vec<u8>>,
     pub path_regexes: Vec<Regex>,
@@ -61,7 +60,7 @@ pub(crate) struct PathPolicy {
 }
 
 impl PathPolicy {
-    pub(crate) fn matches(&self, path: &[u8]) -> bool {
+    pub fn matches(&self, path: &[u8]) -> bool {
         (!self.paths.is_empty() && self.paths.iter().any(|prefix| path.starts_with(prefix)))
             || (!self.path_globs.is_empty()
                 && self
@@ -72,7 +71,7 @@ impl PathPolicy {
                 && self.path_regexes.iter().any(|regex| regex.is_match(path)))
     }
 
-    pub(crate) fn has_selectors(&self) -> bool {
+    pub fn has_selectors(&self) -> bool {
         !self.paths.is_empty() || !self.path_globs.is_empty() || !self.path_regexes.is_empty()
     }
 
@@ -81,7 +80,7 @@ impl PathPolicy {
             || (self.invert_paths ^ paths.iter().copied().any(|path| self.matches(path)))
     }
 
-    pub(crate) fn rewrite(&self, mut path: Vec<u8>) -> Vec<u8> {
+    pub fn rewrite(&self, mut path: Vec<u8>) -> Vec<u8> {
         for (old, new_) in &self.path_renames {
             if path.starts_with(old) {
                 let mut rewritten = new_.clone();
@@ -102,19 +101,19 @@ impl PathPolicy {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RefPolicy {
+pub struct RefPolicy {
     pub tag_rename: Option<(Vec<u8>, Vec<u8>)>,
     pub branch_rename: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CommitPolicy {
+pub struct CommitPolicy {
     pub keep_empty: bool,
     pub keep_degenerate: bool,
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ExportPolicy {
+pub struct ExportPolicy {
     pub date_order: bool,
     pub no_data: bool,
     pub quotepath: bool,
@@ -124,7 +123,7 @@ pub(crate) struct ExportPolicy {
     pub require_mark_tags: bool,
 }
 
-pub(crate) struct RewritePlan {
+pub struct RewritePlan {
     pub scope: RefScope,
     pub path_policy: PathPolicy,
     pub ref_policy: RefPolicy,
@@ -139,20 +138,20 @@ pub(crate) struct RewritePlan {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RewriteStatistics {
+pub struct RewriteStatistics {
     pub commits_processed: usize,
     pub blobs_processed: usize,
     pub refs_rewritten: usize,
 }
 
 /// Imported object IDs are shared with the marks index during resolution.
-pub(crate) type TargetMarks = HashMap<u32, Arc<[u8]>>;
+pub type TargetMarks = HashMap<u32, Arc<[u8]>>;
 /// Preserve stream order. A missing destination denotes a pruned commit.
-pub(crate) type CommitMap = Vec<(Vec<u8>, Option<Arc<[u8]>>)>;
-pub(crate) type RefMap = BTreeSet<(Vec<u8>, Vec<u8>)>;
+pub type CommitMap = Vec<(Vec<u8>, Option<Arc<[u8]>>)>;
+pub type RefMap = BTreeSet<(Vec<u8>, Vec<u8>)>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct RewriteResult {
+pub struct RewriteResult {
     pub commit_map: CommitMap,
     pub ref_map: RefMap,
     pub statistics: RewriteStatistics,
@@ -162,7 +161,7 @@ pub(crate) struct RewriteResult {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct PathCompatStats {
+pub struct PathCompatStats {
     pub policy: String,
     pub sanitized: usize,
     pub skipped: usize,
@@ -171,7 +170,7 @@ pub(crate) struct PathCompatStats {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct StreamSummary {
+pub struct StreamSummary {
     pub stripped_by_size: usize,
     pub stripped_by_sha: usize,
     pub modified: usize,
@@ -182,7 +181,7 @@ pub(crate) struct StreamSummary {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct Preview {
+pub struct Preview {
     pub refs: BTreeSet<String>,
     pub total: usize,
     pub selected: usize,
@@ -198,10 +197,10 @@ pub(crate) struct RefChanges {
     pub branch_reset_targets: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
-pub(crate) type RefSnapshot = HashMap<String, String>;
+pub type RefSnapshot = HashMap<String, String>;
 
 #[derive(Default, Debug, PartialEq, Eq)]
-pub(crate) struct RefUpdates {
+pub struct RefUpdates {
     pub set: BTreeMap<Vec<u8>, Vec<u8>>,
     pub delete: Vec<Vec<u8>>,
 }

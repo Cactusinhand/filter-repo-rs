@@ -2,7 +2,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::scanner::{Detection, DetectionReport};
+use filter_repo_core::scanner::{Detection, DetectionReport};
 
 const OUTPUT_FILE_NAME: &str = "detected-secrets.txt";
 const REDACTION: &str = "***REMOVED***";
@@ -35,14 +35,17 @@ fn write_detection_draft(repo: &Path, detections: &[Detection]) -> io::Result<Pa
 
     writeln!(out)?;
     for detection in detections {
-        let short_oid = &detection.oid[..detection.oid.len().min(12)];
-        let location = detection.path.as_deref().unwrap_or("<unknown-path>");
+        let oid = detection.oid();
+        let short_oid = &oid[..oid.len().min(12)];
+        let location = detection.path().unwrap_or("<unknown-path>");
         writeln!(
             out,
             "# {} @ {} ({})",
-            detection.pattern, location, short_oid
+            detection.pattern(),
+            location,
+            short_oid
         )?;
-        writeln!(out, "{}==>{}", detection.value, REDACTION)?;
+        writeln!(out, "{}==>{}", detection.value(), REDACTION)?;
     }
 
     Ok(output_path)

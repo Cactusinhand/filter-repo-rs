@@ -49,7 +49,8 @@ From repository root:
 
 ```bash
 # Fast local signal
-cargo test -p filter-repo-rs --lib
+cargo test -p filter-repo-core --locked
+cargo test -p filter-repo-rs --locked --lib
 
 # Focused integration area
 cargo test -p filter-repo-rs --test stream
@@ -57,14 +58,15 @@ cargo test -p filter-repo-rs --test stream
 # Memory/stress suite (stable mode)
 cargo test -p filter-repo-rs --test memory -- --test-threads=1
 
-# Full regression
-cargo test --workspace --all-targets -- --test-threads=1
+# Verify the packaged crates together, including the core dependency
+cargo package --workspace --locked
 
 # CI-parity full regression (integration suites isolated)
-cargo test --workspace --lib --bins -- --test-threads=1
-for test_file in filter-repo-rs/tests/*.rs; do
+cargo test --workspace --locked --lib --bins -- --test-threads=1
+for test_file in filter-repo-core/tests/*.rs filter-repo-rs/tests/*.rs; do
+  package="${test_file%%/*}"
   suite="$(basename "$test_file" .rs)"
-  cargo test -p filter-repo-rs --test "$suite" -- --test-threads=1
+  cargo test --locked -p "$package" --test "$suite" -- --test-threads=1
 done
 ```
 
@@ -89,16 +91,16 @@ literal, even when the value is obviously fake.
 
 Never write a complete fake secret as one contiguous literal in:
 
-- `filter-repo-rs/tests/**`
+- `filter-repo-core/tests/**` and `filter-repo-rs/tests/**`
 - `filter-repo-rs/benches/**`
-- `#[cfg(test)]` code under `filter-repo-rs/src/**`
+- `#[cfg(test)]` code under either package’s `src/**`
 
 Instead, construct the value at runtime by splitting at the fixed prefix and
 joining the parts back together in code.
 
 ### Preferred Pattern
 
-Use the shared helpers in `filter-repo-rs/tests/common/fake_secrets.rs` whenever
+For CLI tests and benchmarks, use `filter-repo-rs/tests/common/fake_secrets.rs` whenever
 possible. If a new fixture is needed, add it there instead of hand-rolling the
 same pattern in multiple test files.
 

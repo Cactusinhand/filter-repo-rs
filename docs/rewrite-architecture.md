@@ -1,8 +1,18 @@
 # Filter, Analyze and Detect boundaries
 
 The public entry point is still `filter_repo_rs::run(&Options)`. Filter has a
-single execution path. Analyze and Detect use read-only inputs. The plans and ports
-are internal to the crate.
+single execution path. Analyze and Detect use read-only inputs. The workspace
+has two packages with a one-way dependency from `filter-repo-rs` to
+`filter-repo-core`.
+
+| Package | Responsibilities |
+| --- | --- |
+| [filter-repo-core](../filter-repo-core/src/lib.rs) | Rewrite plans and policies, stream processing, publication order, analysis, detection, errors and port contracts |
+| [filter-repo-rs](../filter-repo-rs/src/lib.rs) | CLI and library compatibility, options, preflight, Git processes, file access, previews and reports |
+
+The core exposes the types needed by the adapters. Stream parsing, intermediate
+ref changes, mark resolution and publication internals are private. The
+façade continues to accept `Options` and exposes no plan execution API.
 
 ## Who owns what
 
@@ -87,10 +97,10 @@ in `sanity/checks.rs`, leaving out the path and remote URL.
 
 ## Policy inputs and ordering
 
-Compile each replacement file from one byte snapshot. Keep the previous
-commit map separate: it changes as live marks resolve. The public file-based
-constructors remain available through `compat.rs`; policy modules work with
-bytes or readers and do not open files.
+The [rule loader](../filter-repo-rs/src/rules.rs) reads each replacement file
+once. The previous commit map changes as live marks resolve and stays separate
+from the immutable policies. The original file-based constructors live in
+`filter-repo-rs`. Core policies accept bytes or readers.
 
 - Commit and annotated tag messages use the same `MessagePolicy`: literal
   replacements, regex replacements, then short-hash remapping.
@@ -166,39 +176,42 @@ session. `inspection.rs` defines their shared read-only contracts.
   truncated batch fails before the presenter can publish partial results.
   `git_inspect.rs` supplies ref names, disk usage and checkout entries.
 
-## Crate extraction assessment
+## Compatibility and packaging
 
-The rewrite, analysis and detection modules can compile and run their in-memory
-tests together with only `aho-corasick`, `rayon`, `regex` and `serde` as direct
-dependencies. The compatibility exports for `commit` and `filechange` live in
-`lib.rs`. The engine uses `commit_policy` and `file_changes` directly.
+The façade re-exports paths, analysis types and the original commit and
+file change helpers. Local wrappers preserve the inherent file constructors
+for author, mailmap, literal, regex and short-hash rules. The façade owns
+the public `pairs` and `rules` fields so existing callers can construct,
+edit or move those fields. The core owns rule parsing and matching.
+`filter-repo-core/tests/architecture.rs` checks every Rust module in the
+engine for dependencies on adapters, processes, files and terminal output.
 
-Keep the current Cargo package until the following contracts are resolved.
+The CLI depends on `filter-repo-core` by path in the workspace and exact
+version in its registry package. The two packages have independent versions.
+Run `cargo package --workspace --locked` from a clean checkout to build and
+verify both archives together. During development, add `--allow-dirty` to
+include local changes. Use `cargo install --path filter-repo-rs --locked`
+to install from a checkout.
 
-- Decide which plan, result and port types must cross the crate boundary.
-  These types currently have crate-local visibility.
-- Preserve inherent constructors such as `MessageReplacer::from_file` and
-  `ShortHashMapper::from_debug_dir`. Their implementations in `compat.rs`
-  need to stay with the owning types or use local wrappers. The private
-  `Preview::report` formatter can become a presenter function.
-- Keep preflight's public error paths, formatting and cause chain intact.
-  The isolated build covers Filter after preflight, Analyze and Detect.
-- Verify the package and installation order for versioned dependencies
-  while keeping `cargo install filter-repo-rs --locked` and the existing
-  binary name working.
+For a registry release, select an unused CLI version and update the pinned
+core version if the engine changed. Publish the matching core package first
+and confirm it resolves from the registry before publishing `filter-repo-rs`.
+The binary and the `cargo install filter-repo-rs --locked` command keep their
+original names.
 
 ## Verification
 
 ```sh
 cargo test -p filter-repo-rs --lib -- opts:: sanity::preflight_tests preflight_output::tests
 cargo test -p filter-repo-rs --test cli --test config --test config_integration --test already_ran_integration --test sanity_quick -- --test-threads=1
-cargo test -p filter-repo-rs --lib rewrite_tests
+cargo test --locked -p filter-repo-core
+cargo test --locked -p filter-repo-rs --test library_compat
 cargo test -p filter-repo-rs --lib -- backup::tests migrate::tests pipes::tests git_objects::tests
 cargo test -p filter-repo-rs --test backup --test sensitive --test paths_refs_integration -- --test-threads=1
-cargo test -p filter-repo-rs --lib -- blob::tests message::tests identity::tests commit_policy::tests refs::tests
+cargo test -p filter-repo-core --lib rewrite_tests
 cargo test -p filter-repo-rs --lib git_session
 cargo test -p filter-repo-rs --lib -- artifacts::maps git_refs::tests git_cleanup::tests reports::tests
-cargo test -p filter-repo-rs --lib -- analyze::tests scanner::tests inspection_tests git_reader::tests git_inspect::tests
+cargo test -p filter-repo-rs --lib -- inspection_tests git_reader::tests git_inspect::tests
 cargo test -p filter-repo-rs --test analyze --test detect_secrets -- --test-threads=1
 cargo test -p filter-repo-rs --test architecture --test rewrite_golden --test preview --test finalize_failures -- --test-threads=1
 ```

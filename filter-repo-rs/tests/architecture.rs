@@ -1,4 +1,4 @@
-//! Guard the application and policy boundaries in the existing single-crate CI suite.
+//! Guard the façade, adapter and preflight boundaries in filter-repo-rs.
 use regex::Regex;
 
 fn assert_boundary(module: &str, forbidden: &[&Regex]) {
@@ -15,7 +15,7 @@ fn assert_boundary(module: &str, forbidden: &[&Regex]) {
 }
 
 #[test]
-fn core_use_cases_have_no_cli_process_or_presentation_dependencies() {
+fn preflight_has_no_cli_process_or_presentation_dependencies() {
     let adapters = Regex::new(concat!(
         r"\b(Options|opts|gitutil|git_session|git_objects|git_cleanup|git_refs|git_reader|git_inspect|pipes|",
         r"colored|comfy_table|serde_json|Command|Child|ChildStdin|ChildStdout|Stdio|",
@@ -23,64 +23,16 @@ fn core_use_cases_have_no_cli_process_or_presentation_dependencies() {
         r"rewrite_output|preflight_output|FilterRepoError|error_core|git_config|env)\b",
         r"|\b(?:e?print(?:ln)?|dbg)\s*!|\b(?:stdin|stdout|stderr)\s*\(",
         r"|crate\s*::\s*(?:compat|commit|filechange|reports|rewrite|preview|migrate|backup|sanity|artifacts|analysis_output|detection_output|analysis|detect)\b",
+        r"|filter_repo_core\s*::\s*(?:application|ports|compat)\b",
     ))
     .unwrap();
     let files = Regex::new(r"\b(fs|File|OpenOptions|PathBuf)\b|::from_(file|debug_dir)\b").unwrap();
 
-    let engine =
-        Regex::new(r"crate\s*::\s*(?:application|finalize|stream|stream_io|ports|tag)\b").unwrap();
-
-    for module in [
-        "preflight_error",
-        "sanity/preflight",
-        "sanity/checks",
-        "rewrite_error",
-        "rewrite_tests",
-        "plan",
-        "ports",
-        "application",
-        "analyze",
-        "scanner",
-        "inspection",
-        "finalize",
-        "stream",
-        "stream_io",
-        "limits",
-        "tag",
-        "filechange",
-        "pathutil",
-        "commit",
-        "message",
-        "blob",
-        "identity",
-        "refs",
-    ] {
-        let policy = matches!(
-            module,
-            "plan"
-                | "sanity/checks"
-                | "preflight_error"
-                | "filechange"
-                | "pathutil"
-                | "commit"
-                | "message"
-                | "blob"
-                | "identity"
-                | "refs"
-                | "analyze"
-                | "scanner"
-                | "inspection"
-        );
-        let mut forbidden = vec![&adapters];
-        // The public AlreadyRan variant carries the marker path as data.
-        if module != "preflight_error" {
-            forbidden.push(&files);
-        }
-        if policy {
-            forbidden.push(&engine);
-        }
-        assert_boundary(module, &forbidden);
+    for module in ["sanity/preflight", "sanity/checks"] {
+        assert_boundary(module, &[&adapters, &files]);
     }
+    // The public AlreadyRan variant carries the marker path as data.
+    assert_boundary("preflight_error", &[&adapters]);
 }
 
 #[test]
@@ -123,11 +75,13 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
         "migrate",
         "pipes",
         "rewrite",
+        "rules",
         "git_session",
         "git_objects",
         "git_refs",
         "git_cleanup",
         "artifacts",
+        "message",
         "strip_ids",
         "reports",
     ] {
@@ -139,13 +93,20 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
         "migrate",
         "pipes",
         "rewrite",
+        "rules",
         "git_cleanup",
         "lib",
         "git_objects",
         "artifacts",
+        "message",
         "reports",
     ] {
         assert_boundary(module, &[&terminal]);
+    }
+    let legacy =
+        Regex::new(r"\b(?:crate|super)\s*::\s*(?:compat|message|commit|filechange)\b").unwrap();
+    for module in ["rewrite", "rules"] {
+        assert_boundary(module, &[&legacy]);
     }
     let operations = Regex::new(
         r"\b(?:migrate|backup|pipes|AlreadyRanChecker|GitHistory|GitCleanup|application)\s*::",

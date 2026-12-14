@@ -7,7 +7,7 @@ Layout
 - `common/` — shared helpers (mktemp, init_repo, run_git, run_tool, etc.)
 - `analyze.rs` — analyze mode and JSON report
 - `already_ran_integration.rs` — noninteractive safety and marker compatibility
-- `architecture.rs` — dependency checks for [argument parsing, preflight, rewrite adapters, policies, analysis and detection](../../docs/rewrite-architecture.md)
+- `architecture.rs` — dependency checks for [argument parsing, preflight and rewrite adapters](../../docs/rewrite-architecture.md)
 - `backup.rs` — bundle scope, source and target separation, and failures before migration (see Windows note)
 - `blobs.rs` — core max-blob-size checks
 - `blobs_more.rs` — extended blob-size scenarios and edge cases
@@ -15,6 +15,7 @@ Layout
 - `errors.rs` — invalid inputs and graceful error handling
 - `finalize_failures.rs` — Git and artifact failures, worktree state and skipped cleanup
 - `keep_latest_data.rs` — isolated POSIX snapshot script and tree verification
+- `library_compat.rs` — public paths, helper signatures, file constructors and replacement fields
 - `maps.rs` — commit-map and ref-map content
 - `memory.rs` — memory-related stress and repeated operations
 - `messages.rs` — commit/tag message rewriting and short-hash remapping
@@ -37,10 +38,10 @@ Layout
     - `head_moves_on_branch_rename`
 
 Running
-- Run everything: `cargo test -p filter-repo-rs`
+- Run both packages with `cargo test --workspace --locked`
 - Run a subset: `cargo test -p filter-repo-rs --test blobs_more`
-- Run the rewrite application with in-memory ports, without Git: `cargo test -p filter-repo-rs --lib rewrite_tests`
-- Run the analysis and detection use cases without Git: `cargo test -p filter-repo-rs --lib -- analyze::tests scanner::tests`
+- Run the rewrite application with in-memory ports, without Git: `cargo test -p filter-repo-core --lib rewrite_tests`
+- Run the analysis and detection use cases without Git: `cargo test -p filter-repo-core --lib -- analyze::tests scanner::tests`
 
 Git version
 - Some tests rely on newer fast-import/export flags (e.g., `--date-format=raw-permissive`). If you see errors like “unknown --date-format argument raw-permissive”, please upgrade Git to a recent version.

@@ -1,10 +1,10 @@
 //! Compatibility entry points for secret detection and its benchmarks.
 use crate::error::{FilterRepoError, Result as FilterRepoResult};
 use crate::git_reader::GitReader;
-use crate::scanner::{self, DetectPlan, DetectionReport, PatternError, ScanError};
 use crate::Options;
+use filter_repo_core::scanner::{self, DetectPlan, DetectionReport, PatternError, ScanError};
 
-pub use crate::scanner::{collect_blob_detections, Detection, SecretPattern};
+pub use filter_repo_core::scanner::{collect_blob_detections, Detection, SecretPattern};
 
 pub fn run(opts: &Options) -> FilterRepoResult<()> {
     let report = generate_report(opts)?;

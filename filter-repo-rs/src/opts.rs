@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use crate::error::FilterRepoError;
 use crate::gitutil::GitCapabilities;
 use crate::pathutil::PathCompatPolicy;
-use crate::plan::{
+use filter_repo_core::plan::{
     CleanupPolicy, CommitPolicy, DatePolicy, ExportPolicy, OutputPolicy, PathPolicy, RefPolicy,
     RefScope, RewritePlan, SafetyPolicy,
 };
@@ -50,7 +50,7 @@ pub enum PruneMode {
     Never,
 }
 
-pub use crate::analyze::AnalyzeThresholds;
+pub use filter_repo_core::analyze::AnalyzeThresholds;
 
 #[derive(Debug, Clone)]
 pub struct AnalyzeConfig {
@@ -311,7 +311,7 @@ impl Options {
             ref_policy: self.ref_policy(),
             commit_policy: self.commit_policy(),
             date_policy: self.date_policy(),
-            blob_policy: crate::blob::BlobPolicy::new(self.max_blob_size),
+            blob_policy: filter_repo_core::plan::BlobPolicy::new(self.max_blob_size),
             message_policy: Default::default(),
             identity_policy: Default::default(),
             export: ExportPolicy {

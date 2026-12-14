@@ -1,6 +1,6 @@
 //! Present rewrite notices on their original channels.
 
-use crate::ports::RewriteEvent;
+use filter_repo_core::ports::RewriteEvent;
 
 pub(crate) fn event(event: RewriteEvent) {
     match event {

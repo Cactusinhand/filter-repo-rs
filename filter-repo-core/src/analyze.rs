@@ -132,13 +132,13 @@ pub struct AnalysisReport {
     pub warnings: Vec<Warning>,
 }
 
-pub(crate) struct AnalyzePlan<'a> {
+pub struct AnalyzePlan<'a> {
     pub top: usize,
     pub thresholds: &'a AnalyzeThresholds,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AnalysisStage {
+pub enum AnalysisStage {
     Start,
     Inventory,
     History,
@@ -146,7 +146,7 @@ pub(crate) enum AnalysisStage {
     Complete,
 }
 
-pub(crate) fn run(
+pub fn run(
     repo: &dyn RepositoryReader,
     plan: AnalyzePlan<'_>,
     mut progress: impl FnMut(AnalysisStage),

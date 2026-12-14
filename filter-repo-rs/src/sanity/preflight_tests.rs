@@ -5,7 +5,7 @@ use std::io;
 use super::checks::{self, RepositorySnapshot, Worktree};
 use super::preflight::{self, Check, Event, Mode, PreflightPlan, Repository};
 use super::SanityCheckError;
-use crate::plan::RewritePlan;
+use crate::Options;
 use std::path::Path;
 
 #[derive(Default)]
@@ -107,7 +107,7 @@ fn rewrite() -> PreflightPlan {
 fn bypass_has_no_observations_or_events() {
     let repo = Fake::default();
     for (force, enforce_sanity) in [(true, true), (false, false)] {
-        let mut safety = RewritePlan::for_test().safety_policy;
+        let mut safety = Options::default().safety_policy();
         safety.force = force;
         safety.enforce_sanity = enforce_sanity;
         let plan = PreflightPlan::new(&safety, true, Path::new("src"), Path::new("dst"), true);
@@ -120,7 +120,7 @@ fn bypass_has_no_observations_or_events() {
 #[test]
 fn preview_checks_marker_and_sensitive_flags_without_a_full_scan() {
     let repo = Fake::default();
-    let mut safety = RewritePlan::for_test().safety_policy;
+    let mut safety = Options::default().safety_policy();
     safety.dry_run = true;
     let plan = |sensitive| {
         PreflightPlan::new(

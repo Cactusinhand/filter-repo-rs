@@ -43,8 +43,8 @@ use std::time::Instant;
 use crate::error_core::Result as FilterRepoResult;
 use crate::git_config::GitConfig;
 use crate::opts::Options;
-use crate::plan::SafetyPolicy;
 pub use crate::preflight_error::{ConflictType, SanityCheckError, UnpushedBranch};
+use filter_repo_core::plan::SafetyPolicy;
 
 mod already_ran;
 mod checks;

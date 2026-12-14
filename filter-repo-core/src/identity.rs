@@ -6,7 +6,7 @@ use aho_corasick::AhoCorasick;
 use regex::Regex;
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) enum DatePolicy {
+pub enum DatePolicy {
     #[default]
     Preserve,
     Shift(i64),
@@ -14,7 +14,7 @@ pub(crate) enum DatePolicy {
 }
 
 #[derive(Default)]
-pub(crate) struct IdentityPolicy {
+pub struct IdentityPolicy {
     pub author: Option<AuthorRewriter>,
     pub committer: Option<AuthorRewriter>,
     pub email: Option<AuthorRewriter>,
@@ -34,7 +34,7 @@ impl IdentityPolicy {
     }
 }
 
-pub(crate) fn rewrite_commit_identity_line<'a>(
+pub fn rewrite_commit_identity_line<'a>(
     line: &'a [u8],
     date: DatePolicy,
     author_rewriter: Option<&AuthorRewriter>,
@@ -74,7 +74,7 @@ pub(crate) fn rewrite_commit_identity_line<'a>(
     }
 }
 
-pub(crate) fn rewrite_timestamp_line(line: &[u8], date: DatePolicy) -> Cow<'_, [u8]> {
+pub fn rewrite_timestamp_line(line: &[u8], date: DatePolicy) -> Cow<'_, [u8]> {
     if matches!(date, DatePolicy::Preserve)
         || !(line.starts_with(b"author ") || line.starts_with(b"committer "))
     {

@@ -5,8 +5,8 @@ use std::process::{Command, Stdio};
 use crate::git_objects::BlobSizeTracker;
 use crate::git_session::GitRewriteSession;
 use crate::gitutil::GitCapabilities;
-use crate::plan::{ExportPolicy, OutputPolicy};
-use crate::ports::{BlobSizes, EventSink, HistorySource, RewriteSession};
+use filter_repo_core::plan::{ExportPolicy, OutputPolicy};
+use filter_repo_core::ports::{BlobSizes, EventSink, HistorySource, RewriteSession};
 
 /// fast-export may treat a misspelled revision as a path if a file has that
 /// name, even with a final `--`. Validate the revision list without walking it.

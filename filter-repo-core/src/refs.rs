@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use crate::plan::{CommitMap, RefChanges, RefMap, RefPolicy, RefSnapshot, RefUpdates, TargetMarks};
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum DomainError {
+pub enum DomainError {
     MissingCommitMark,
     MissingReplacement,
     EmptyResetTarget,

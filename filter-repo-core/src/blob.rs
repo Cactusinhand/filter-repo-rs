@@ -2,13 +2,13 @@
 //! exclusion-list lookups belong to the caller, never to the policy.
 use std::io;
 
-use crate::message::{blob_regex::RegexReplacer, MessageReplacer};
+use crate::message::{apply_regex_rules, parse_regex_rules, MessageReplacer, RegexRule};
 
 #[derive(Default)]
-pub(crate) struct BlobPolicy {
+pub struct BlobPolicy {
     pub max_size: Option<usize>,
     literal: MessageReplacer,
-    patterns: Option<RegexReplacer>,
+    patterns: Vec<RegexRule>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,18 +24,18 @@ pub(crate) enum BlobRewrite {
 }
 
 impl BlobPolicy {
-    pub(crate) fn new(max_size: Option<usize>) -> Self {
+    pub fn new(max_size: Option<usize>) -> Self {
         Self {
             max_size,
             ..Self::default()
         }
     }
 
-    pub(crate) fn from_bytes(max_size: Option<usize>, rules: &[u8]) -> io::Result<Self> {
+    pub fn from_bytes(max_size: Option<usize>, rules: &[u8]) -> io::Result<Self> {
         Ok(Self {
             max_size,
-            literal: MessageReplacer::from_bytes(rules)?,
-            patterns: RegexReplacer::from_bytes(rules)?,
+            literal: MessageReplacer::from_bytes(rules),
+            patterns: parse_regex_rules(rules, true)?,
         })
     }
 
@@ -53,10 +53,7 @@ impl BlobPolicy {
             return BlobRewrite::Drop(Suppression::Id);
         }
         let (data, modified) = self.literal.apply_with_change(data);
-        let Some(patterns) = &self.patterns else {
-            return BlobRewrite::Keep { data, modified };
-        };
-        let (data, matched) = patterns.apply_regex_with_change(data);
+        let (data, matched) = apply_regex_rules(&self.patterns, data);
         BlobRewrite::Keep {
             data,
             modified: modified || matched,

@@ -6,25 +6,14 @@ use crate::artifacts::{self, Artifacts};
 use crate::git_cleanup::GitCleanup;
 use crate::git_refs::GitRefs;
 use crate::gitutil::git_dir;
-use crate::identity::{AuthorRewriter, IdentityPolicy, MailmapRewriter};
-use crate::message::{MessagePolicy, ShortHashMapper};
 use crate::pipes::{self, GitHistory, GitSettings};
-use crate::plan::{RewritePlan, RewriteResult};
-use crate::ports::{EventSink, RewritePorts, RewriteRepository};
 use crate::reports::Reports;
-use crate::rewrite_error::{ApplicationError, AtStage, Stage};
-use crate::strip_ids::StripShaLookup;
-use crate::{application, backup, migrate, rewrite_output, sanity, FilterRepoResult};
-
-pub(crate) struct RuleFiles<'a> {
-    pub message: Option<&'a Path>,
-    pub text: Option<&'a Path>,
-    pub author: Option<&'a Path>,
-    pub committer: Option<&'a Path>,
-    pub email: Option<&'a Path>,
-    pub mailmap: Option<&'a Path>,
-    pub strip_ids: Option<&'a Path>,
-}
+use crate::rules::RuleFiles;
+use crate::{backup, migrate, rewrite_output, sanity, FilterRepoResult};
+use filter_repo_core::application;
+use filter_repo_core::plan::{RewritePlan, RewriteResult};
+use filter_repo_core::ports::{EventSink, RewritePorts, RewriteRepository};
+use filter_repo_core::rewrite_error::{ApplicationError, AtStage, Stage};
 
 pub(crate) struct RewriteInputs<'a> {
     pub git: GitSettings<'a>,
@@ -124,61 +113,4 @@ fn run_stream(
         strip_ids: &strip_ids,
     };
     application::execute(plan, ports, previous_map)
-}
-
-impl RuleFiles<'_> {
-    /// Keep the original error precedence and load each file just once, before
-    /// opening either dump or spawning the exporter and importer.
-    fn load(
-        self,
-        plan: &mut RewritePlan,
-        debug_dir: &Path,
-    ) -> io::Result<(Option<ShortHashMapper>, StripShaLookup)> {
-        if let Some(path) = self.message {
-            plan.message_policy = load_rules(path, "--replace-message", MessagePolicy::from_bytes)?;
-        }
-        let previous_map = ShortHashMapper::from_debug_dir(debug_dir)?;
-        if let Some(path) = self.text {
-            plan.blob_policy = load_rules(path, "--replace-text", |bytes| {
-                crate::blob::BlobPolicy::from_bytes(plan.blob_policy.max_size, bytes)
-            })?;
-        }
-        let author_rules = |path: Option<&Path>, flag: &str| {
-            path.map(|p| AuthorRewriter::from_file(p).map_err(|e| rule_error(flag, e)))
-                .transpose()
-        };
-        plan.identity_policy = IdentityPolicy {
-            author: author_rules(self.author, "--author-rewrite")?,
-            committer: author_rules(self.committer, "--committer-rewrite")?,
-            email: author_rules(self.email, "--email-rewrite")?,
-            mailmap: self
-                .mailmap
-                .map(|path| {
-                    MailmapRewriter::from_file(path).map_err(|e| rule_error("--mailmap", e))
-                })
-                .transpose()?,
-        };
-        let strip_ids = match self.strip_ids {
-            Some(path) => StripShaLookup::from_path(path).map_err(|e| {
-                io::Error::other(format!("failed to load --strip-blobs-with-ids: {e}"))
-            })?,
-            None => StripShaLookup::empty(),
-        };
-        Ok((previous_map, strip_ids))
-    }
-}
-
-fn rule_error(flag: &str, e: io::Error) -> io::Error {
-    io::Error::other(format!("failed to read {flag}: {e}"))
-}
-
-/// Compile both passes from one snapshot, before any stream can be opened.
-fn load_rules<T>(
-    path: &Path,
-    flag: &str,
-    compile: impl FnOnce(&[u8]) -> io::Result<T>,
-) -> io::Result<T> {
-    std::fs::read(path)
-        .and_then(|bytes| compile(&bytes))
-        .map_err(|e| rule_error(flag, e))
 }

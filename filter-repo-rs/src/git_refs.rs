@@ -6,8 +6,8 @@ use std::process::Command;
 use crate::gitutil;
 use crate::gitutil::stage_error;
 use crate::migrate;
-use crate::plan::{RefSnapshot, RefUpdates};
-use crate::ports::RefStore;
+use filter_repo_core::plan::{RefSnapshot, RefUpdates};
+use filter_repo_core::ports::RefStore;
 
 pub(crate) struct GitRefs<'a>(pub &'a Path);
 

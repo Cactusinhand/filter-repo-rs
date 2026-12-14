@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 
 use crate::gitutil::{format_child_stderr, join_optional_reader, spawn_reader, ChildGuard};
-use crate::inspection::{Inventory, Object, ObjectReader};
+use filter_repo_core::inspection::{Inventory, Object, ObjectReader};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {

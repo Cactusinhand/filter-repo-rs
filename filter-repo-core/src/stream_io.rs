@@ -37,6 +37,21 @@ pub(crate) fn write_data(output: &mut dyn Write, payload: &[u8]) -> io::Result<(
     output.write_all(payload)
 }
 
+/// Frame a single legacy data block without exposing the internal parser.
+pub fn transform_data(
+    header: &[u8],
+    reader: &mut dyn BufRead,
+    original: Option<&mut dyn Write>,
+    output: &mut dyn Write,
+    transform: impl FnOnce(Vec<u8>) -> Vec<u8>,
+) -> io::Result<()> {
+    if header.starts_with(b"data ") {
+        let payload = StreamInput { reader, original }.read_data(header)?;
+        write_data(output, &transform(payload))?;
+    }
+    Ok(())
+}
+
 /// Keep the debug output separate from importer control commands (get-mark).
 /// On a broken pipe, stop processing and let finish report the Git exit status.
 pub(crate) struct StreamOutput<'a, 'dump> {

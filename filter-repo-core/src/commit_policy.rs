@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::plan::{CommitPolicy, RefPolicy};
 
-pub(crate) fn rename_header(
+pub fn rename_header(
     line: &[u8],
     policy: &RefPolicy,
     ref_renames: &mut BTreeSet<(Vec<u8>, Vec<u8>)>,
@@ -147,13 +147,13 @@ impl Commit {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Parents {
+pub struct Parents {
     pub first_mark: Option<u32>,
     pub count: usize,
 }
 
 impl CommitPolicy {
-    pub(crate) fn should_keep(
+    pub fn should_keep(
         self,
         changed: bool,
         mark: Option<u32>,

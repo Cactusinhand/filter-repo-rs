@@ -232,7 +232,7 @@ fn can_passthrough_file_change_line(line: &[u8], policy: &PathPolicy) -> bool {
 }
 
 // Return Some(new_line) if the filechange should be kept (possibly rebuilt), None to drop.
-pub(crate) fn handle_file_change_with_policy(
+pub fn handle_file_change_with_policy(
     line: &[u8],
     policy: &PathPolicy,
 ) -> Result<HandleFileChangeOutcome, String> {

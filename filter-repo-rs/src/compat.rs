@@ -1,18 +1,16 @@
 //! Compatibility entry points for existing library clients and benchmarks.
 //! Production stream processing uses the policy-based functions directly.
-use crate::commit_policy as commit;
-use crate::file_changes::{self, HandleFileChangeOutcome};
-use crate::identity::{
-    rewrite_commit_identity_line, rewrite_timestamp_line, AuthorRewriter, MailmapRewriter,
-};
-use crate::message::{blob_regex, msg_regex, rewrite_message, MessageReplacer, ShortHashMapper};
+use crate::message::{msg_regex, MessageReplacer, ShortHashMapper};
 use crate::pipes::GitSettings;
-use crate::rewrite::{RewriteInputs, RuleFiles};
+use crate::rewrite::RewriteInputs;
+use crate::rules::{self, RuleFiles};
 use crate::Options;
+use filter_repo_core::compat as engine;
+use filter_repo_core::identity::{self, rewrite_commit_identity_line, rewrite_timestamp_line};
+use filter_repo_core::message::rewrite_message;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::ChildStdout;
 
@@ -46,7 +44,7 @@ pub fn rename_commit_header_ref(
     opts: &Options,
     ref_renames: &mut BTreeSet<(Vec<u8>, Vec<u8>)>,
 ) -> Vec<u8> {
-    commit::rename_header(line, &opts.ref_policy(), ref_renames)
+    engine::rename_header(line, &opts.ref_policy(), ref_renames)
 }
 
 pub fn should_keep_commit(
@@ -61,7 +59,7 @@ pub fn should_keep_commit(
     opts.commit_policy().should_keep(
         commit_has_changes,
         commit_mark,
-        commit::Parents {
+        engine::Parents {
             count: parent_count,
             first_mark: first_parent_mark,
         },
@@ -78,20 +76,14 @@ pub fn handle_commit_data(
     msg_regex: Option<&msg_regex::RegexReplacer>,
     short_mapper: Option<&ShortHashMapper>,
 ) -> io::Result<()> {
-    let mut input = crate::stream_io::StreamInput {
-        reader: fe_out,
-        original: orig_file,
-    };
-    if header_line.starts_with(b"data ") {
-        let payload = rewrite_message(
-            input.read_data(header_line)?,
-            replacer.as_ref(),
-            msg_regex,
-            short_mapper,
-        );
-        crate::stream_io::write_data(commit_buf, &payload)?;
-    }
-    Ok(())
+    engine::transform_data(header_line, fe_out, orig_file, commit_buf, |data| {
+        rewrite_message(
+            data,
+            replacer.as_ref().map(MessageReplacer::parts),
+            msg_regex.map_or(&[], |r| r.rules.as_slice()),
+            short_mapper.map(|m| &m.0),
+        )
+    })
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -103,7 +95,7 @@ pub fn start_commit(
     commit_has_changes: &mut bool,
     commit_mark: &mut Option<u32>,
     first_parent_mark: &mut Option<u32>,
-    parent_lines: &mut Vec<commit::ParentLine>,
+    parent_lines: &mut Vec<engine::ParentLine>,
 ) -> bool {
     if !line.starts_with(b"commit ") {
         return false;
@@ -123,8 +115,8 @@ pub fn start_commit(
 pub fn handle_file_change_line(
     line: &[u8],
     opts: &Options,
-) -> Result<HandleFileChangeOutcome, String> {
-    file_changes::handle_file_change_with_policy(line, &opts.path_policy())
+) -> Result<engine::HandleFileChangeOutcome, String> {
+    engine::handle_file_change_with_policy(line, &opts.path_policy())
 }
 
 #[doc(hidden)]
@@ -141,9 +133,9 @@ pub fn benchmark_rewrite_commit_identity_line(
     email_rewriter: Option<&AuthorRewriter>,
     mailmap_rewriter: Option<&MailmapRewriter>,
 ) -> Vec<u8> {
-    rewrite_commit_identity_line(
+    benchmark_rewrite_commit_identity_line_cow(
         line,
-        opts.date_policy(),
+        opts,
         author_rewriter,
         committer_rewriter,
         email_rewriter,
@@ -164,66 +156,63 @@ pub fn benchmark_rewrite_commit_identity_line_cow<'a>(
     rewrite_commit_identity_line(
         line,
         opts.date_policy(),
-        author_rewriter,
-        committer_rewriter,
-        email_rewriter,
-        mailmap_rewriter,
+        author_rewriter.map(|r| &r.0),
+        committer_rewriter.map(|r| &r.0),
+        email_rewriter.map(|r| &r.0),
+        mailmap_rewriter.map(|r| &r.0),
     )
 }
 
-// Keep the original file constructors callable without coupling rule parsing
-// and evaluation to the filesystem.
-impl MessageReplacer {
-    pub fn from_file(path: &Path) -> io::Result<Self> {
-        Self::from_bytes(&fs::read(path)?)
-    }
-}
-
-impl blob_regex::RegexReplacer {
-    pub fn from_file(path: &Path) -> io::Result<Option<Self>> {
-        Self::from_bytes(&fs::read(path)?)
-    }
-}
-
-impl msg_regex::RegexReplacer {
-    pub fn from_file(path: &Path) -> io::Result<Option<Self>> {
-        Self::from_bytes(&fs::read(path)?)
-    }
-}
-
-impl ShortHashMapper {
-    pub fn from_debug_dir(dir: &Path) -> io::Result<Option<Self>> {
-        match File::open(dir.join("commit-map")) {
-            Ok(file) => Self::from_reader(BufReader::new(file)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-}
+#[derive(Clone)]
+pub struct AuthorRewriter(identity::AuthorRewriter);
 
 impl AuthorRewriter {
     pub fn from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        Self::from_reader(BufReader::new(File::open(path)?))
+        rules::load_author(path.as_ref()).map(Self)
+    }
+
+    pub fn from_reader<R: BufRead>(reader: R) -> io::Result<Self> {
+        identity::AuthorRewriter::from_reader(reader).map(Self)
+    }
+
+    pub fn rewrite(&self, text: &[u8]) -> Vec<u8> {
+        self.0.rewrite(text)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
+
+#[derive(Clone)]
+pub struct MailmapRewriter(identity::MailmapRewriter);
 
 impl MailmapRewriter {
     pub fn from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        Self::from_reader(BufReader::new(File::open(path)?))
+        rules::load_mailmap(path.as_ref()).map(Self)
+    }
+
+    pub fn from_reader<R: BufRead>(reader: R) -> io::Result<Self> {
+        identity::MailmapRewriter::from_reader(reader).map(Self)
+    }
+
+    pub fn rewrite_line(&self, line: &[u8]) -> Vec<u8> {
+        self.0.rewrite_line(line)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub fn rewrite_author_line(line: &[u8], rewriter: Option<&AuthorRewriter>) -> Vec<u8> {
+    identity::rewrite_author_line(line, rewriter.map(|r| &r.0))
+}
 
-    #[test]
-    fn prior_map_is_optional_but_other_read_errors_are_propagated() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(ShortHashMapper::from_debug_dir(dir.path())
-            .unwrap()
-            .is_none());
-        fs::create_dir(dir.path().join("commit-map")).unwrap();
-        assert!(ShortHashMapper::from_debug_dir(dir.path()).is_err());
-    }
+pub fn rewrite_email_line(line: &[u8], rewriter: Option<&AuthorRewriter>) -> Vec<u8> {
+    identity::rewrite_email_line(line, rewriter.map(|r| &r.0))
+}
+
+pub fn rewrite_mailmap_line(line: &[u8], rewriter: Option<&MailmapRewriter>) -> Vec<u8> {
+    identity::rewrite_mailmap_line(line, rewriter.map(|r| &r.0))
 }

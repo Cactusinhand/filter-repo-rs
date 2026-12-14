@@ -3,10 +3,10 @@
 use std::error::Error;
 use std::{fmt, io};
 
-use crate::refs::DomainError;
+pub use crate::refs::DomainError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stage {
+pub enum Stage {
     ValidateRefs,
     Backup,
     Fetch,
@@ -59,7 +59,7 @@ impl Stage {
 }
 
 #[derive(Debug)]
-pub(crate) struct AdapterError {
+pub struct AdapterError {
     pub stage: Stage,
     source: io::Error,
 }
@@ -80,7 +80,7 @@ impl Error for AdapterError {
 }
 
 #[derive(Debug)]
-pub(crate) enum ApplicationError {
+pub enum ApplicationError {
     Partial(Box<ApplicationError>),
     Domain(DomainError),
     Stream(io::Error),
@@ -94,7 +94,7 @@ impl ApplicationError {
 
     // Preserve raw OS errors and their cause chain for transparent failures.
     // Contextual diagnostics already include the cause in their text.
-    pub(crate) fn into_compat_io(self) -> io::Error {
+    pub fn into_compat_io(self) -> io::Error {
         match self {
             Self::Stream(source) => source,
             Self::Adapter(AdapterError { stage, source }) if stage.context().is_none() => source,
@@ -102,7 +102,7 @@ impl ApplicationError {
         }
     }
 
-    pub(crate) fn kind(&self) -> io::ErrorKind {
+    pub fn kind(&self) -> io::ErrorKind {
         match self {
             Self::Partial(_) | Self::Domain(_) => io::ErrorKind::Other,
             Self::Stream(err) => err.kind(),
@@ -142,7 +142,7 @@ impl From<DomainError> for ApplicationError {
     }
 }
 
-pub(crate) trait AtStage<T> {
+pub trait AtStage<T> {
     fn at(self, stage: Stage) -> Result<T, ApplicationError>;
 }
 

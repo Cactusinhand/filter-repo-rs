@@ -2,7 +2,7 @@
 //! arrive one at a time; a caller need not materialize the full history.
 use std::io;
 
-pub(crate) struct Object {
+pub struct Object {
     pub oid: String,
     pub kind: String,
     pub size: u64,
@@ -10,11 +10,11 @@ pub(crate) struct Object {
 }
 
 #[derive(Default)]
-pub(crate) struct Inventory {
+pub struct Inventory {
     pub objects: Vec<Object>,
 }
 
-pub(crate) trait ObjectReader {
+pub trait ObjectReader {
     /// Unique objects reachable from all local refs, in traversal order.
     fn inventory(&self) -> io::Result<Inventory>;
     /// Visit requested objects in order, skipping missing objects.
@@ -26,21 +26,21 @@ pub(crate) trait ObjectReader {
 }
 
 #[derive(Default)]
-pub(crate) struct Footprint {
+pub struct Footprint {
     pub loose_objects: u64,
     pub loose_size_bytes: u64,
     pub packed_objects: u64,
     pub packed_size_bytes: u64,
 }
 
-pub(crate) struct CheckoutEntry<'a> {
+pub struct CheckoutEntry<'a> {
     pub mode: &'a str,
     pub kind: &'a str,
     pub size: Option<u64>,
     pub path: &'a str,
 }
 
-pub(crate) trait RepositoryReader: ObjectReader {
+pub trait RepositoryReader: ObjectReader {
     fn workdir(&self) -> String;
     fn footprint(&self) -> io::Result<Footprint>;
     fn refs(&self) -> io::Result<Vec<String>>;

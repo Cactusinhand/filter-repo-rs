@@ -266,6 +266,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filter-repo-core"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "rayon",
+ "regex",
+ "serde",
+]
+
+[[package]]
 name = "filter-repo-rs"
 version = "1.1.0"
 dependencies = [
@@ -274,8 +284,7 @@ dependencies = [
  "comfy-table",
  "criterion",
  "filetime",
- "memchr",
- "rayon",
+ "filter-repo-core",
  "regex",
  "serde",
  "serde_json",

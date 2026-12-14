@@ -141,7 +141,7 @@ git --version
 
 普通分支的拉取请求和推送至 `main` 会触发 CI。手动在分支运行 `Release Binaries` 可预检三种原生构建，只生成工作流产物。发布前请确认 Cargo 版本、示例脚本的版本检查和 CHANGELOG 中的版本一致，并等待该提交的 CI 通过。
 
-推送 `v` 开头的版本标签会触发正式构建。三个平台均须构建成功且 CLI 版本与标签一致。发布作业检查压缩包成员，生成 `SHA256SUMS`，从 CHANGELOG 提取对应版本的说明，再创建 GitHub Release。crates.io 使用同一提交单独发布。
+推送 `v` 开头的版本标签会触发正式构建。三个平台均须构建成功且 CLI 版本与标签一致。发布作业检查压缩包成员，生成 `SHA256SUMS`，从 CHANGELOG 提取对应版本的说明，再创建 GitHub Release。crates.io 使用同一提交单独发布。发布前运行 `cargo package --workspace --locked` 验证两个包。如需发布新的 `filter-repo-core` 版本，先发布核心包，确认注册表能够解析 CLI 指定的版本后，再发布 `filter-repo-rs`。详见[打包与兼容性说明](rewrite-architecture.md#compatibility-and-packaging)。
 
 ## Cargo 配置（摘录）
 

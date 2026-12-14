@@ -4,7 +4,7 @@ use std::process::Command;
 
 use crate::git_reader::GitReader;
 use crate::gitutil;
-use crate::inspection::{CheckoutEntry, Footprint, RepositoryReader};
+use filter_repo_core::inspection::{CheckoutEntry, Footprint, RepositoryReader};
 
 impl RepositoryReader for GitReader<'_> {
     fn workdir(&self) -> String {

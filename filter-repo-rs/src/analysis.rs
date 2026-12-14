@@ -2,11 +2,11 @@
 use std::io;
 
 use crate::analysis_output::{self, ReportFiles};
-use crate::analyze::{self, AnalysisStage, AnalyzePlan};
 use crate::git_reader::GitReader;
 use crate::{Mode, Options};
+use filter_repo_core::analyze::{self, AnalysisStage, AnalyzePlan};
 
-pub use crate::analyze::{
+pub use filter_repo_core::analyze::{
     AnalysisReport, CommitMessageStat, DirectoryStat, FileStat, ObjectStat, PathStat,
     RepositoryMetrics, Warning, WarningLevel,
 };

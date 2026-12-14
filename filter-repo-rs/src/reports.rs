@@ -5,8 +5,8 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::artifacts::create_file;
-use crate::plan::{OutputPolicy, RewriteResult};
-use crate::ports::{EventSink, ReportSink, RewriteEvent};
+use filter_repo_core::plan::{OutputPolicy, RewriteResult};
+use filter_repo_core::ports::{EventSink, ReportSink, RewriteEvent};
 
 pub(crate) struct Reports<'a>(pub &'a Path);
 

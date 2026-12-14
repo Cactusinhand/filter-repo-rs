@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 use super::create_file;
-use crate::plan::{CommitMap, RefMap, TargetMarks};
+use filter_repo_core::plan::{CommitMap, RefMap, TargetMarks};
 
 pub(super) fn read_marks(debug_dir: &Path) -> io::Result<TargetMarks> {
     let mut marks = TargetMarks::new();
