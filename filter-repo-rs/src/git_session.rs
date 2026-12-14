@@ -2,6 +2,7 @@
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus};
 
+use crate::error_core::stage_error;
 use crate::ports::{ImportChannel, RewriteSession, RewriteStreams};
 
 /// `Child` doesn't reap on drop. Attach this guard before any fallible pipe
@@ -150,10 +151,6 @@ impl RewriteSession for GitRewriteSession {
         }
         Ok(())
     }
-}
-
-fn stage_error(stage: &str, err: io::Error) -> io::Error {
-    io::Error::new(err.kind(), format!("{stage} failed: {err}"))
 }
 
 struct GitImportChannel {

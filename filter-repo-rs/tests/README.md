@@ -12,7 +12,7 @@ Layout
 - `blobs.rs` — core max-blob-size checks
 - `blobs_more.rs` — extended blob-size scenarios and edge cases
 - `errors.rs` — invalid inputs and graceful error handling
-- `finalize_failures.rs` — required Git failures and early termination
+- `finalize_failures.rs` — Git and artifact failures, worktree state and skipped cleanup
 - `keep_latest_data.rs` — isolated POSIX snapshot script and tree verification
 - `maps.rs` — commit-map and ref-map content
 - `memory.rs` — memory-related stress and repeated operations

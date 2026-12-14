@@ -4,6 +4,10 @@ use std::io;
 
 use crate::preflight_error::SanityCheckError;
 
+pub(crate) fn stage_error(stage: &str, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{stage} failed: {err}"))
+}
+
 /// Top-level error type for filter-repo-rs operations.
 ///
 /// This consolidates the different error sources used by the application

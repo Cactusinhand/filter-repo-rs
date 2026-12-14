@@ -1,7 +1,7 @@
-//! Byte-prefix rewrites for ref names, independent of stream framing and ref storage.
+//! Pure ref naming, update validation, and HEAD selection.
 use std::borrow::Cow;
 
-use crate::plan::RefPolicy;
+use crate::plan::{RefChanges, RefMap, RefPolicy, RefSnapshot, RefUpdates};
 
 const HEADS: &[u8] = b"refs/heads/";
 const TAGS: &[u8] = b"refs/tags/";
@@ -29,6 +29,85 @@ fn rename(namespace: &[u8], name: &[u8], rule: Option<&(Vec<u8>, Vec<u8>)>) -> O
     let (old, new) = rule?;
     let suffix = name.strip_prefix(old.as_slice())?;
     Some([namespace, new.as_slice(), suffix].concat())
+}
+
+impl RefUpdates {
+    /// Deleting a missing source is unnecessary for a separate import target.
+    /// Every existing source must have a replacement in the same batch or
+    /// the repository before we can safely remove it.
+    pub(crate) fn plan_deletes(
+        &mut self,
+        before: &RefSnapshot,
+        renames: &RefMap,
+    ) -> Result<(), &'static str> {
+        for (old, new) in renames {
+            if old == new || !before.contains_key(String::from_utf8_lossy(old).as_ref()) {
+                continue;
+            }
+            if !before.contains_key(String::from_utf8_lossy(new).as_ref())
+                && !self.set.contains_key(new)
+            {
+                return Err("ref rename failed: missing replacement ref");
+            }
+            self.delete.push(old.clone());
+        }
+        Ok(())
+    }
+
+    /// Called only after the whole batch succeeds. Reuse the snapshot so
+    /// selecting HEAD never requires another scan of the repository.
+    pub(crate) fn apply_to(self, mut refs: RefSnapshot) -> RefSnapshot {
+        for (name, oid) in self.set {
+            refs.insert(
+                String::from_utf8_lossy(&name).into_owned(),
+                String::from_utf8_lossy(&oid).into_owned(),
+            );
+        }
+        for name in self.delete {
+            refs.remove(String::from_utf8_lossy(&name).as_ref());
+        }
+        refs
+    }
+}
+
+impl RefChanges {
+    /// If the current branch still exists, leave HEAD alone. Otherwise prefer
+    /// its explicit rename, then a rewritten branch, then a deterministic fallback.
+    pub(crate) fn head_target<'a>(
+        &self,
+        current: Option<&str>,
+        refs: &'a RefSnapshot,
+    ) -> Option<&'a str> {
+        let existing = |name: &[u8]| {
+            refs.get_key_value(String::from_utf8_lossy(name).as_ref())
+                .map(|(name, _)| name.as_str())
+        };
+        if let Some(current) = current {
+            if refs.contains_key(current) {
+                return None;
+            }
+            if let Some((_, new)) = self
+                .ref_renames
+                .iter()
+                .find(|(old, _)| old.as_slice() == current.as_bytes())
+            {
+                if let Some(name) = existing(new) {
+                    return Some(name);
+                }
+            }
+        }
+        self.updated_branch_refs
+            .iter()
+            .find_map(|name| existing(name))
+            .or_else(|| {
+                // With no rewritten branches, a detached checkout stays detached.
+                current?;
+                refs.keys()
+                    .map(String::as_str)
+                    .filter(|name| name.starts_with("refs/heads/"))
+                    .min()
+            })
+    }
 }
 
 #[cfg(test)]
@@ -82,6 +161,72 @@ mod tests {
         assert_eq!(
             policy.rename_ref(b"refs/tags/v1"),
             Some(b"refs/tags/v1".to_vec())
+        );
+    }
+
+    fn snapshot(names: &[&str]) -> RefSnapshot {
+        names
+            .iter()
+            .map(|name| (name.to_string(), "tip".into()))
+            .collect()
+    }
+
+    #[test]
+    fn updates_and_deletes_share_one_snapshot_and_deletes_win() {
+        let before = snapshot(&["refs/heads/main", "refs/heads/old", "refs/tags/v1"]);
+        assert_eq!(RefUpdates::default().apply_to(before.clone()), before);
+        let mut updates = RefUpdates::default();
+        let changes = RefChanges {
+            ref_renames: [(b"refs/heads/old".to_vec(), b"refs/heads/new".to_vec())].into(),
+            ..Default::default()
+        };
+        assert!(updates.plan_deletes(&before, &changes.ref_renames).is_err());
+        updates
+            .set
+            .insert(b"refs/heads/main".to_vec(), b"edited".to_vec());
+        updates
+            .set
+            .insert(b"refs/heads/new".to_vec(), b"created".to_vec());
+        updates
+            .set
+            .insert(b"refs/heads/old".to_vec(), b"deleted".to_vec());
+        updates.plan_deletes(&before, &changes.ref_renames).unwrap();
+        let after = updates.apply_to(before);
+        assert_eq!(after.len(), 3);
+        assert_eq!(after["refs/heads/main"], "edited");
+        assert_eq!(after["refs/heads/new"], "created");
+        assert_eq!(after["refs/tags/v1"], "tip");
+        assert!(!after.contains_key("refs/heads/old"));
+    }
+
+    #[test]
+    fn head_prefers_surviving_then_renamed_then_updated_then_first_branch() {
+        let refs = snapshot(&[
+            "refs/heads/a",
+            "refs/heads/b",
+            "refs/heads/c",
+            "refs/tags/v1",
+        ]);
+        let mut changes = RefChanges {
+            updated_branch_refs: [b"refs/heads/b".to_vec()].into(),
+            ref_renames: [(b"refs/heads/old".to_vec(), b"refs/heads/c".to_vec())].into(),
+            ..Default::default()
+        };
+        assert_eq!(changes.head_target(Some("refs/heads/a"), &refs), None);
+        assert_eq!(
+            changes.head_target(Some("refs/heads/old"), &refs),
+            Some("refs/heads/c")
+        );
+        assert_eq!(changes.head_target(None, &refs), Some("refs/heads/b"));
+        changes.updated_branch_refs.clear();
+        assert_eq!(changes.head_target(None, &refs), None);
+        assert_eq!(
+            changes.head_target(Some("refs/heads/gone"), &refs),
+            Some("refs/heads/a")
+        );
+        assert_eq!(
+            changes.head_target(Some("refs/heads/gone"), &snapshot(&["refs/tags/v1"])),
+            None
         );
     }
 }

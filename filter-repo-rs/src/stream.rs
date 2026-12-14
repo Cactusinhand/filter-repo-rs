@@ -741,7 +741,7 @@ pub(crate) fn process(
             preview: context.preview,
             statistics,
             summary: context.blobs.finish(),
-            warnings: Vec::new(),
+            ..RewriteResult::default()
         },
         changes: RefChanges {
             ref_renames,

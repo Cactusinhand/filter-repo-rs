@@ -1,9 +1,12 @@
-//! Optional reports and stream dumps. Plain previews need no output directory.
+//! File operations for rewrite maps and stream dumps. Plain previews need no output directory.
+mod maps;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter};
-
-use crate::ports::{ArtifactStore, StreamDumps};
 use std::path::{Path, PathBuf};
+
+use crate::plan::{CommitMap, RefMap, TargetMarks};
+use crate::ports::{ArtifactStore, StreamDumps};
 
 pub(crate) fn directory(git_dir: &Path, preview: bool) -> PathBuf {
     let mut dir = git_dir.join("filter-repo");
@@ -60,5 +63,13 @@ impl ArtifactStore for Artifacts<'_> {
             filtered: Box::new(dump("fast-export.filtered")?),
             original: Box::new(dump("fast-export.original")?),
         })
+    }
+
+    fn read_marks(&self) -> io::Result<TargetMarks> {
+        maps::read_marks(self.0)
+    }
+
+    fn write_maps(&self, commits: &CommitMap, refs: &RefMap) -> io::Result<()> {
+        maps::write_maps(self.0, commits, refs)
     }
 }

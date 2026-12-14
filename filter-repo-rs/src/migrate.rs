@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use crate::gitutil;
 use crate::opts::Options;
 
-fn has_origin(repo: &Path) -> io::Result<bool> {
+pub(crate) fn has_origin(repo: &Path) -> io::Result<bool> {
     let remotes = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -110,33 +110,6 @@ pub fn migrate_origin_to_heads(opts: &Options) -> io::Result<()> {
     }
     update_refs(&opts.source, &payload)
         .map_err(|e| io::Error::other(format!("origin ref migration failed: {e}")))
-}
-
-pub fn remove_origin_remote_if_applicable(
-    target: &Path,
-    plan: &crate::plan::RewritePlan,
-) -> io::Result<()> {
-    if plan.scope.sensitive
-        || plan.scope.partial
-        || plan.safety_policy.dry_run
-        || !has_origin(target)?
-    {
-        return Ok(());
-    }
-    eprintln!("NOTICE: Removing 'origin' remote. See docs if you want to push back there.");
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(target)
-        .args(["remote", "rm", "origin"])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| io::Error::other(format!("failed to run git remote rm origin: {e}")))?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "git remote rm origin failed with non-zero exit status ({status})"
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -282,78 +255,5 @@ mod tests {
             ..Options::default()
         };
         assert!(migrate_origin_to_heads(&opts).is_err());
-    }
-
-    #[test]
-    fn remove_origin_remote_respects_guard_flags() {
-        let repo = init_repo_with_commit();
-        assert!(git_status(repo.path(), &["remote", "add", "origin", "."]).success());
-
-        let sensitive = Options {
-            target: repo.path().to_path_buf(),
-            sensitive: true,
-            ..Options::default()
-        };
-        remove_origin_remote_if_applicable(
-            &sensitive.target,
-            &sensitive.to_rewrite_plan().unwrap(),
-        )
-        .expect("sensitive mode should skip");
-        let (_, remotes, _) = git_output(repo.path(), &["remote"]);
-        assert!(remotes.lines().any(|line| line.trim() == "origin"));
-
-        let partial = Options {
-            target: repo.path().to_path_buf(),
-            partial: true,
-            ..Options::default()
-        };
-        remove_origin_remote_if_applicable(&partial.target, &partial.to_rewrite_plan().unwrap())
-            .expect("partial mode should skip");
-
-        let dry = Options {
-            target: repo.path().to_path_buf(),
-            dry_run: true,
-            ..Options::default()
-        };
-        remove_origin_remote_if_applicable(&dry.target, &dry.to_rewrite_plan().unwrap())
-            .expect("dry-run should skip");
-    }
-
-    #[test]
-    fn remove_origin_remote_removes_existing_origin() {
-        let repo = init_repo_with_commit();
-        assert!(git_status(repo.path(), &["remote", "add", "origin", "."]).success());
-
-        let opts = Options {
-            target: repo.path().to_path_buf(),
-            ..Options::default()
-        };
-        remove_origin_remote_if_applicable(&opts.target, &opts.to_rewrite_plan().unwrap())
-            .expect("remove origin should succeed");
-        let (_, remotes, _) = git_output(repo.path(), &["remote"]);
-        assert!(
-            !remotes.lines().any(|line| line.trim() == "origin"),
-            "origin should be removed"
-        );
-    }
-
-    #[test]
-    fn remove_origin_remote_returns_error_on_rm_failure() {
-        let repo = init_repo_with_commit();
-        assert!(git_status(repo.path(), &["remote", "add", "origin", "."]).success());
-        std::fs::create_dir(repo.path().join(".git").join("config.lock"))
-            .expect("create directory to block git config lockfile");
-
-        let opts = Options {
-            target: repo.path().to_path_buf(),
-            ..Options::default()
-        };
-        let err =
-            remove_origin_remote_if_applicable(&opts.target, &opts.to_rewrite_plan().unwrap())
-                .expect_err("rm failure should error");
-        assert!(
-            err.to_string().contains("non-zero exit status"),
-            "unexpected error: {err}"
-        );
     }
 }

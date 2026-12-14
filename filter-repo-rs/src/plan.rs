@@ -4,7 +4,8 @@
 //! application layer consumes the smaller, validated types in this module so
 //! policy code does not need to know about argument parsing or Git processes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use regex::bytes::Regex;
 
@@ -141,10 +142,19 @@ pub(crate) struct RewritePlan {
 pub(crate) struct RewriteStatistics {
     pub commits_processed: usize,
     pub blobs_processed: usize,
+    pub refs_rewritten: usize,
 }
+
+/// Imported object IDs are shared with the marks index during resolution.
+pub(crate) type TargetMarks = HashMap<u32, Arc<[u8]>>;
+/// Preserve stream order. A missing destination denotes a pruned commit.
+pub(crate) type CommitMap = Vec<(Vec<u8>, Option<Arc<[u8]>>)>;
+pub(crate) type RefMap = BTreeSet<(Vec<u8>, Vec<u8>)>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RewriteResult {
+    pub commit_map: CommitMap,
+    pub ref_map: RefMap,
     pub statistics: RewriteStatistics,
     pub summary: StreamSummary,
     pub preview: Option<Preview>,
@@ -182,10 +192,18 @@ pub(crate) struct Preview {
 /// and pending ref changes separate from committed repository state.
 #[derive(Default)]
 pub(crate) struct RefChanges {
-    pub ref_renames: BTreeSet<(Vec<u8>, Vec<u8>)>,
+    pub ref_renames: RefMap,
     pub commit_pairs: Vec<(Vec<u8>, Option<u32>)>,
     pub updated_branch_refs: BTreeSet<Vec<u8>>,
     pub branch_reset_targets: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+pub(crate) type RefSnapshot = HashMap<String, String>;
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct RefUpdates {
+    pub set: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub delete: Vec<Vec<u8>>,
 }
 
 #[cfg(test)]

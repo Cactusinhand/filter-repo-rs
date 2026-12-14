@@ -1,17 +1,11 @@
 //! Run the stream once, then publish its results only after the importer succeeds.
 use std::io;
 
+use crate::error_core::stage_error;
 use crate::message::ShortHashMapper;
 use crate::plan::{RewritePlan, RewriteResult};
-use crate::ports::{ArtifactStore, Finalizer, HistorySource, StripIds};
+use crate::ports::RewritePorts;
 use crate::stream::{self, StreamOutcome};
-
-pub(crate) struct RewritePorts<'a> {
-    pub history: &'a dyn HistorySource,
-    pub artifacts: &'a dyn ArtifactStore,
-    pub finalizer: &'a dyn Finalizer,
-    pub strip_ids: &'a dyn StripIds,
-}
 
 pub(crate) fn execute(
     plan: &RewritePlan,
@@ -45,8 +39,7 @@ pub(crate) fn execute(
         dumps
             .filtered
             .flush()
-            .map_err(|e| io::Error::new(e.kind(), format!("flushing debug stream failed: {e}")))?;
+            .map_err(|e| stage_error("flushing debug stream", e))?;
     }
-    ports.finalizer.finalize(plan, changes, &result)?;
-    Ok(result)
+    crate::finalize::publish(plan, &ports, changes, result)
 }

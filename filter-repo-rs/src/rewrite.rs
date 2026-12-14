@@ -2,14 +2,16 @@
 use std::io;
 use std::path::Path;
 
-use crate::application::RewritePorts;
 use crate::artifacts::{self, Artifacts};
-use crate::finalize::RepositoryFinalizer;
+use crate::git_cleanup::GitCleanup;
+use crate::git_refs::GitRefs;
 use crate::gitutil::git_dir;
 use crate::identity::{AuthorRewriter, IdentityPolicy, MailmapRewriter};
 use crate::message::{MessagePolicy, ShortHashMapper};
 use crate::pipes::GitHistory;
 use crate::plan::RewritePlan;
+use crate::ports::RewritePorts;
+use crate::reports::Reports;
 use crate::strip_ids::StripShaLookup;
 use crate::Options;
 
@@ -61,10 +63,9 @@ pub(crate) fn run(opts: &Options, mut plan: RewritePlan) -> io::Result<()> {
     let ports = RewritePorts {
         history: &history,
         artifacts: &Artifacts(&debug_dir),
-        finalizer: &RepositoryFinalizer {
-            target: &opts.target,
-            debug_dir: &debug_dir,
-        },
+        refs: &GitRefs(&opts.target),
+        reports: &Reports(&debug_dir),
+        cleanup: &GitCleanup(&opts.target),
         strip_ids: &strip_ids,
     };
     let result = crate::application::execute(&plan, ports, previous_map)?;

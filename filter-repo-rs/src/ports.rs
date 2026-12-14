@@ -1,7 +1,11 @@
 //! Dependencies of a single rewrite. No process handles cross this boundary.
 use std::io::{self, BufRead, Write};
 
-use crate::plan::{RefChanges, RewritePlan, RewriteResult};
+use crate::plan::{
+    CommitMap, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewritePlan, RewriteResult,
+    TargetMarks,
+};
+
 pub(crate) trait ImportChannel: Write {
     /// Query the same live importer that received the commit, not the source repo.
     fn resolve_mark(&mut self, mark: u32) -> io::Result<Option<Vec<u8>>>;
@@ -38,13 +42,39 @@ pub(crate) struct StreamDumps {
 
 pub(crate) trait ArtifactStore {
     fn open_dumps(&self) -> io::Result<StreamDumps>;
+    fn read_marks(&self) -> io::Result<TargetMarks>;
+    fn write_maps(&self, commits: &CommitMap, refs: &RefMap) -> io::Result<()>;
 }
 
-pub(crate) trait Finalizer {
-    fn finalize(
+pub(crate) trait RefStore {
+    fn resolve_revision(&self, name: &[u8]) -> io::Result<Vec<u8>>;
+    fn snapshot(&self) -> io::Result<RefSnapshot>;
+    fn apply(&self, updates: &RefUpdates) -> io::Result<()>;
+    /// None means detached HEAD, not a failure to read the repository.
+    fn symbolic_head(&self) -> io::Result<Option<String>>;
+    fn set_head(&self, name: &str) -> io::Result<()>;
+}
+
+pub(crate) trait ReportSink {
+    fn write_reports(
         &self,
-        plan: &RewritePlan,
-        changes: RefChanges,
+        output: &OutputPolicy,
+        dry_run: bool,
         result: &RewriteResult,
     ) -> io::Result<()>;
+}
+
+pub(crate) trait Cleanup {
+    fn reset_worktree(&self, quiet: bool) -> io::Result<()>;
+    fn remove_origin(&self) -> io::Result<()>;
+    fn cleanup(&self, aggressive: bool) -> io::Result<()>;
+}
+
+pub(crate) struct RewritePorts<'a> {
+    pub history: &'a dyn HistorySource,
+    pub artifacts: &'a dyn ArtifactStore,
+    pub refs: &'a dyn RefStore,
+    pub reports: &'a dyn ReportSink,
+    pub cleanup: &'a dyn Cleanup,
+    pub strip_ids: &'a dyn StripIds,
 }

@@ -3,8 +3,11 @@ use std::cell::RefCell;
 use std::io::{self, Write};
 use std::rc::Rc;
 
-use crate::application::{execute, RewritePorts};
-use crate::plan::{RefChanges, RewritePlan, RewriteResult};
+use crate::application::execute;
+use crate::plan::{
+    CleanupPolicy, CommitMap, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewritePlan,
+    RewriteResult, TargetMarks,
+};
 use crate::ports::*;
 use crate::Options;
 
@@ -21,7 +24,8 @@ enum Fault {
     None,
     BrokenPipe,
     Finish,
-    Finalize,
+    Publication(&'static str),
+    MissingMark,
 }
 
 #[derive(Default, Clone)]
@@ -46,15 +50,27 @@ struct Memory {
     filtered: Buffer,
     imported: Buffer,
     stages: Rc<RefCell<Vec<&'static str>>>,
-    changes: RefCell<Option<RefChanges>>,
+    maps: RefCell<Option<(CommitMap, RefMap)>>,
+    updates: RefCell<Option<RefUpdates>>,
+    head: RefCell<Option<String>>,
 }
 
 impl Memory {
+    fn record(&self, stage: &'static str) -> io::Result<()> {
+        self.stages.borrow_mut().push(stage);
+        if self.fault == Fault::Publication(stage) {
+            return Err(io::Error::other(format!("injected {stage} failure")));
+        }
+        Ok(())
+    }
+
     fn ports(&self) -> RewritePorts<'_> {
         RewritePorts {
             history: self,
             artifacts: self,
-            finalizer: self,
+            refs: self,
+            reports: self,
+            cleanup: self,
             strip_ids: self,
         }
     }
@@ -161,16 +177,78 @@ impl ArtifactStore for Memory {
             filtered: Box::new(self.filtered.clone()),
         })
     }
+
+    fn read_marks(&self) -> io::Result<TargetMarks> {
+        self.record("marks")?;
+        if self.fault == Fault::MissingMark {
+            return Ok(TargetMarks::new());
+        }
+        Ok([(2, vec![b'f'; 40].into())].into())
+    }
+
+    fn write_maps(&self, commits: &CommitMap, refs: &RefMap) -> io::Result<()> {
+        self.record("maps")?;
+        self.maps.replace(Some((commits.clone(), refs.clone())));
+        Ok(())
+    }
 }
 
-impl Finalizer for Memory {
-    fn finalize(&self, _: &RewritePlan, changes: RefChanges, _: &RewriteResult) -> io::Result<()> {
-        self.stages.borrow_mut().push("finalize");
-        if self.fault == Fault::Finalize {
-            return Err(io::Error::other("locked ref"));
-        }
-        self.changes.replace(Some(changes));
+impl RefStore for Memory {
+    fn resolve_revision(&self, name: &[u8]) -> io::Result<Vec<u8>> {
+        self.record("resolve")?;
+        assert_eq!(name, b"HEAD");
+        Ok(vec![b'e'; 40])
+    }
+    fn snapshot(&self) -> io::Result<RefSnapshot> {
+        self.record("snapshot")?;
+        Ok([("refs/heads/main".to_string(), "a".repeat(40))].into())
+    }
+    fn apply(&self, updates: &RefUpdates) -> io::Result<()> {
+        self.record("refs")?;
+        self.updates.replace(Some(RefUpdates {
+            set: updates.set.clone(),
+            delete: updates.delete.clone(),
+        }));
         Ok(())
+    }
+    fn symbolic_head(&self) -> io::Result<Option<String>> {
+        self.record("head")?;
+        Ok(Some("refs/heads/main".to_owned()))
+    }
+    fn set_head(&self, name: &str) -> io::Result<()> {
+        self.record("set_head")?;
+        self.head.replace(Some(name.into()));
+        Ok(())
+    }
+}
+
+impl ReportSink for Memory {
+    fn write_reports(
+        &self,
+        _: &OutputPolicy,
+        dry_run: bool,
+        result: &RewriteResult,
+    ) -> io::Result<()> {
+        if dry_run {
+            assert_eq!(result.statistics.refs_rewritten, 0);
+            assert!(result.commit_map.is_empty() && result.ref_map.is_empty());
+            self.record("preview")
+        } else {
+            assert_eq!(result.statistics.refs_rewritten, result.ref_map.len());
+            self.record("report")
+        }
+    }
+}
+
+impl Cleanup for Memory {
+    fn reset_worktree(&self, _: bool) -> io::Result<()> {
+        self.record("reset")
+    }
+    fn remove_origin(&self) -> io::Result<()> {
+        self.record("origin")
+    }
+    fn cleanup(&self, aggressive: bool) -> io::Result<()> {
+        self.record(if aggressive { "aggressive" } else { "gc" })
     }
 }
 
@@ -202,12 +280,15 @@ M 100644 :1 app/a\n\nreset refs/tags/v1\nfrom :2\ndone\n";
     assert_eq!(memory.imported.0.borrow().as_slice(), expected);
     assert_eq!(memory.filtered.0.borrow().as_slice(), expected);
     assert_eq!(
-        memory.changes.take().unwrap().commit_pairs,
-        [(vec![b'a'; 40], Some(2))]
+        result.commit_map,
+        [(vec![b'a'; 40], Some(vec![b'f'; 40].into()))]
     );
     assert_eq!(
         *memory.stages.borrow(),
-        ["dumps", "open", "finish", "finalize"]
+        [
+            "dumps", "open", "finish", "marks", "snapshot", "head", "maps", "reset", "report",
+            "origin"
+        ]
     );
 }
 
@@ -227,7 +308,7 @@ fn preview_counts_before_rename_without_import_or_dumps() {
     assert_eq!((preview.total, preview.selected), (2, 1));
     assert!(preview.refs.contains("refs/tags/v1"));
     assert!(memory.imported.0.borrow().is_empty());
-    assert_eq!(*memory.stages.borrow(), ["open", "finish", "finalize"]);
+    assert_eq!(*memory.stages.borrow(), ["open", "finish", "preview"]);
 }
 
 #[test]
@@ -276,24 +357,174 @@ fn broken_tag_write_or_failed_finish_prevents_publication() {
             assert_eq!(err.to_string(), "import rejected");
         }
         assert_eq!(*memory.stages.borrow(), ["open", "finish"]);
-        assert!(memory.changes.borrow().is_none());
+        assert!(memory.maps.borrow().is_none());
+    }
+}
+
+const RENAMED_HISTORY: &[u8] = b"commit refs/heads/main\nmark :2\noriginal-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndata 0\n\n\
+reset refs/heads/main\nfrom :2\ndone\n";
+
+fn rename_plan() -> RewritePlan {
+    let mut plan = plan();
+    plan.ref_policy.branch_rename = Some((b"main".to_vec(), b"next".to_vec()));
+    plan.safety_policy.cleanup = CleanupPolicy::Standard;
+    plan.output_policy.write_report = true;
+    plan
+}
+
+#[test]
+fn publication_stops_at_the_first_failed_stage() {
+    let sequence = [
+        "open", "finish", "marks", "snapshot", "refs", "head", "set_head", "maps", "reset",
+        "report", "origin", "gc",
+    ];
+    for (idx, stage) in sequence.iter().enumerate().skip(2) {
+        let memory = Memory {
+            input: RENAMED_HISTORY,
+            fault: Fault::Publication(stage),
+            ..Default::default()
+        };
+        let err = execute(&rename_plan(), memory.ports(), None).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("injected {stage} failure")),
+            "{err}"
+        );
+        assert_eq!(
+            *memory.stages.borrow(),
+            &sequence[..=idx],
+            "failed at {stage}"
+        );
     }
 }
 
 #[test]
-fn publication_failure_does_not_return_a_success_result() {
+fn missing_mark_fails_before_touching_refs_but_preview_never_reads_marks() {
     let memory = Memory {
-        input: HISTORY,
-        fault: Fault::Finalize,
+        input: RENAMED_HISTORY,
+        fault: Fault::MissingMark,
         ..Default::default()
     };
+    let mut plan = rename_plan();
+    let err = execute(&plan, memory.ports(), None).unwrap_err();
     assert_eq!(
-        execute(&plan(), memory.ports(), None)
-            .unwrap_err()
-            .to_string(),
-        "locked ref"
+        err.to_string(),
+        "target-marks validation failed: missing commit mark"
     );
-    assert_eq!(*memory.stages.borrow(), ["open", "finish", "finalize"]);
+    assert_eq!(memory.stages.take(), ["open", "finish", "marks"]);
+    plan.safety_policy.dry_run = true;
+    let result = execute(&plan, memory.ports(), None).unwrap();
+    assert_eq!(memory.stages.take(), ["open", "finish", "preview"]);
+    assert!(result.commit_map.is_empty() && result.ref_map.is_empty());
+    assert_eq!(result.statistics.refs_rewritten, 0);
+}
+
+#[test]
+fn partial_and_sensitive_preserve_origin_even_with_explicit_cleanup() {
+    for sensitive in [false, true] {
+        let memory = Memory {
+            input: HISTORY,
+            ..Default::default()
+        };
+        let mut plan = plan();
+        plan.scope.sensitive = sensitive;
+        plan.scope.partial = !sensitive;
+        plan.safety_policy.reset = false;
+        plan.safety_policy.cleanup = CleanupPolicy::Aggressive;
+        execute(&plan, memory.ports(), None).unwrap();
+        assert_eq!(
+            *memory.stages.borrow(),
+            [
+                "open",
+                "finish",
+                "marks",
+                "snapshot",
+                "head",
+                "maps",
+                "report",
+                "aggressive"
+            ]
+        );
+    }
+}
+
+#[test]
+fn pruned_commit_is_returned_without_an_import_mark_in_stream_order() {
+    let memory = Memory {
+        input: b"commit refs/heads/main\nmark :2\noriginal-oid bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ndata 0\n\n\
+commit refs/heads/main\nmark :3\noriginal-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndata 0\nfrom :2\n\ndone\n",
+        ..Default::default()
+    };
+    let result = execute(&plan(), memory.ports(), None).unwrap();
+    assert_eq!(
+        result.commit_map,
+        [
+            (vec![b'b'; 40], Some(vec![b'f'; 40].into())),
+            (vec![b'a'; 40], None)
+        ]
+    );
+    assert_eq!(memory.maps.take().unwrap().0, result.commit_map);
+}
+
+#[test]
+fn empty_reset_target_never_reaches_revision_resolution_or_mutation() {
+    let memory = Memory::default();
+    let changes = crate::plan::RefChanges {
+        branch_reset_targets: vec![(b"refs/heads/main".to_vec(), vec![])],
+        ..Default::default()
+    };
+    let err = crate::finalize::publish(&plan(), &memory.ports(), changes, RewriteResult::default())
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "ref update failed: empty ref update target"
+    );
+    assert_eq!(memory.stages.take(), ["marks"]);
+}
+
+#[test]
+fn unresolved_reset_or_missing_replacement_cannot_delete_a_branch() {
+    for (input, message) in [
+        (
+            b"reset refs/heads/main\nfrom :99\ndone\n".as_slice(),
+            "missing target mark",
+        ),
+        (b"reset refs/heads/main\ndone\n", "missing replacement ref"),
+    ] {
+        let memory = Memory {
+            input,
+            ..Default::default()
+        };
+        let err = execute(&rename_plan(), memory.ports(), None).unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+        assert!(!memory.stages.borrow().contains(&"refs"));
+        assert!(memory.maps.borrow().is_none());
+    }
+}
+
+#[test]
+fn reset_targets_use_marks_and_hex_locally_and_look_up_only_named_revisions() {
+    let memory = Memory {
+        input: b"reset refs/heads/a\nfrom :2\nreset refs/heads/b\nfrom ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD\nreset refs/heads/c\nfrom HEAD\ndone\n",
+        ..Default::default()
+    };
+    execute(&plan(), memory.ports(), None).unwrap();
+    let updates = memory.updates.take().unwrap();
+    assert_eq!(updates.set[b"refs/heads/a".as_slice()], vec![b'f'; 40]);
+    assert_eq!(
+        updates.set[b"refs/heads/b".as_slice()],
+        b"abcdefabcdefabcdefabcdefabcdefabcdefabcd"
+    );
+    assert_eq!(updates.set[b"refs/heads/c".as_slice()], vec![b'e'; 40]);
+    assert_eq!(
+        memory
+            .stages
+            .borrow()
+            .iter()
+            .filter(|s| **s == "resolve")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -333,10 +564,14 @@ author Jamie <j@example.org> 52 +0100\ncommitter J <j@example.org> 52 +0100\ndat
 M 100644 :1 app/keep\nM 100644 inline app/inline\ndata 4\nk$b\nD src/large\n\n\
 tag release/1\nfrom :2\ndata 9\nreview-7\nreset refs/heads/next\ndone\n"
     );
-    let changes = memory.changes.take().unwrap();
-    assert_eq!(changes.ref_renames.len(), 2);
+    assert_eq!(result.statistics.refs_rewritten, 2);
+    assert_eq!(result.ref_map.len(), 2);
     assert_eq!(
-        changes.branch_reset_targets,
-        [(b"refs/heads/next".to_vec(), b":2".to_vec())]
+        memory.maps.take().unwrap(),
+        (result.commit_map, result.ref_map)
     );
+    let updates = memory.updates.take().unwrap();
+    assert_eq!(updates.set[b"refs/heads/next".as_slice()], vec![b'f'; 40]);
+    assert_eq!(updates.delete, [b"refs/heads/main".to_vec()]);
+    assert_eq!(memory.head.take().as_deref(), Some("refs/heads/next"));
 }

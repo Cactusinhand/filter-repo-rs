@@ -107,3 +107,47 @@ fn locked_index_makes_required_worktree_reset_fail() {
     assert!(find_git_command(&commands, "rm").is_none());
     assert!(repo.join("drop").exists());
 }
+
+#[test]
+fn map_write_failure_stops_before_reset_and_reports() {
+    let clone = fresh_clone();
+    let repo = clone.path();
+    // Occupy the output path with a directory, independently of user permissions.
+    let meta = repo.join(".git/filter-repo");
+    std::fs::create_dir_all(meta.join("ref-map")).unwrap();
+    let commands = assert_failed_before_cleanup(
+        repo,
+        &[
+            "--tag-rename",
+            "old-:new-",
+            "--invert-paths",
+            "--path",
+            "drop",
+            "--write-report-json",
+        ],
+        "writing rewrite maps",
+    );
+    assert!(find_git_command(&commands, "reset").is_none());
+    assert!(find_git_command(&commands, "rm").is_none());
+    assert!(!meta.join("report.json").exists());
+    assert!(repo.join("drop").exists());
+    // The old ref was removed before the map writer ran.
+    assert_eq!(git(repo, &["tag"]).trim(), "new-1");
+}
+
+#[test]
+fn report_failure_preserves_origin_after_maps_and_worktree_are_updated() {
+    let clone = fresh_clone();
+    let repo = clone.path();
+    let meta = repo.join(".git/filter-repo");
+    std::fs::create_dir_all(meta.join("report.json")).unwrap();
+    let commands = assert_failed_before_cleanup(
+        repo,
+        &["--invert-paths", "--path", "drop", "--write-report-json"],
+        "writing rewrite report",
+    );
+    assert!(find_git_command(&commands, "reset").is_some());
+    assert!(find_git_command(&commands, "rm").is_none());
+    assert!(meta.join("commit-map").is_file());
+    assert!(!repo.join("drop").exists());
+}

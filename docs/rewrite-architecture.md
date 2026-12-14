@@ -11,7 +11,7 @@ are internal to the crate.
   repository paths, completes the plan with compiled rules, loads the previous
   commit map and wires the adapters. `preview.rs` presents dry-run results.
 - `application::execute` opens optional dumps and a rewrite session, runs the
-  engine, checks completion, then calls the finalizer. `ports.rs` defines the
+  engine, checks completion, then calls `finalize::publish`. `ports.rs` defines the
   interfaces that production and in-memory adapters implement.
 - `stream::process` parses the export and applies the immutable plan.
   Its output is a `RewriteResult` plus pending `RefChanges`. A commit mark is
@@ -20,9 +20,9 @@ are internal to the crate.
   and an optional duplex import channel. A live `get-mark` query must use the
   importer that received the commit, and must not appear in a stream dump.
   Source object sizes are a separate lookup, implemented with `git cat-file`.
-- `RepositoryFinalizer` validates the marks, updates refs and HEAD, writes maps,
-  optionally resets the worktree, writes reports, removes origin when applicable,
-  then runs cleanup. The façade writes `already_ran` only after success.
+- `finalize::publish` sequences the post-import work through ports. The internal
+  result contains the resolved commit and ref maps, statistics and samples.
+  Only the façade writes `already_ran`, after every required step succeeds.
 
 ## Policy inputs and ordering
 
@@ -42,12 +42,28 @@ bytes or readers and do not open files.
   `CommitPolicy` decides whether an empty or degenerate merge survives.
   `RefPolicy` uses byte prefixes for commit, reset and annotated-tag names.
 
+## Post-import order
+
+1. `ArtifactStore` reads importer marks. Resolve every retained commit before
+   editing refs. An absent mark is an error; a pruned commit has an explicit
+   empty destination, serialized as forty zeroes by `artifacts/maps.rs`.
+2. Resolve branch reset targets, then read the target ref snapshot once.
+   `refs.rs` validates replacements; `GitRefs` applies the batch. Only a
+   successful batch is reflected in the snapshot used to select HEAD.
+3. Update HEAD if needed. Write the ref map when there are renames and always
+   write the commit map in stream order. No debug dump is read to derive a map.
+4. `GitCleanup` resets the worktree when requested and non-bare. `Reports`
+   renders the text, JSON and path compatibility reports from the result.
+5. Remove origin on full, non-sensitive rewrites if present. Run reflog
+   expiration and GC only for the selected cleanup policy.
+
 ## Failure and preview semantics
 
 Validate rule files, debug permissions and export capabilities before opening
 any dump file. Only `--dump-streams` enables raw dumps. A preview has no
-importer; its finalizer only handles preview reports and must not use or
-replace a real rewrite's marks or maps.
+importer. It returns empty maps and zero rewritten refs and only runs the
+report stage in the preview directory. It never reads or replaces the real
+rewrite's marks or maps.
 
 Emit pending lightweight tag resets before `done` (or at EOF). Flush the
 original dump, finish the session, then flush the filtered dump. A broken
@@ -62,6 +78,7 @@ it does not roll back changes Git has already made.
 cargo test -p filter-repo-rs --lib rewrite_tests
 cargo test -p filter-repo-rs --lib -- blob::tests message::tests identity::tests commit::tests refs::tests
 cargo test -p filter-repo-rs --lib git_session
+cargo test -p filter-repo-rs --lib -- artifacts::maps git_refs::tests git_cleanup::tests reports::tests
 cargo test -p filter-repo-rs --test architecture --test rewrite_golden --test preview --test finalize_failures -- --test-threads=1
 ```
 

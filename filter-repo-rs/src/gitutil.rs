@@ -6,6 +6,22 @@ use std::thread;
 
 use colored::*;
 
+use crate::error_core::stage_error;
+
+/// Run a required repository operation without echoing Git's output.
+pub(crate) fn run_required(command: &mut Command, stage: &str) -> io::Result<()> {
+    // In particular, reset --hard normally prints the new commit subject.
+    let status = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| stage_error(stage, e))?;
+    if !status.success() {
+        return Err(io::Error::other(format!("{stage} failed: {status}")));
+    }
+    Ok(())
+}
+
 /// Default timeout for git commands (5 minutes).
 pub const DEFAULT_GIT_TIMEOUT_SECS: u64 = 300;
 

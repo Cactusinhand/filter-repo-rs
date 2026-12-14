@@ -13,8 +13,10 @@ mod error_core;
 #[doc(hidden)]
 pub mod filechange;
 mod finalize;
+mod git_cleanup;
 pub mod git_config;
 mod git_objects;
+mod git_refs;
 mod git_session;
 pub mod gitutil;
 mod identity;
@@ -30,6 +32,7 @@ mod ports;
 mod preflight_error;
 mod preview;
 mod refs;
+mod reports;
 mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
