@@ -58,6 +58,10 @@ text, validates debug-only settings and merges defaults, TOML and explicit
 CLI values in that order. Analysis-only arguments select Analyze mode.
 An analysis section in a configuration file leaves the selected mode intact.
 Git capabilities are resolved after configuration and preview validation.
+Both the CLI and the library reject blob replacement without blob data.
+Specific revisions in `Options.refs` imply partial mode. The default
+`["--all"]` remains a full rewrite unless `partial` is set. The parser records
+an explicit `--refs --all` by setting `partial`.
 
 ## Repository preflight
 
@@ -73,14 +77,19 @@ in `sanity/checks.rs`, leaving out the path and remote URL.
 - Forced or disabled checks perform no reads and emit no events.
 - Preview validates the previous-run marker without prompting, checks
   sensitive options and verifies the target. It stops before worktree checks.
-- A rewrite also checks the worktree before scanning refs or reflogs.
-  Later checks reuse the snapshot and re-read the worktree to catch changes
-  during the scan. The first failure stops all subsequent checks.
+- Non-bare rewrites check the worktree before scanning refs or reflogs and
+  recheck it after the scan. Bare repositories still validate refs, packing,
+  remotes, stash and worktree count.
+- A failed query cannot establish a clean state. Untracked filenames are
+  NUL-delimited. A quiet missing stash or missing config key is expected.
+  Command failures and malformed required records stop preflight.
 
 ## Rewrite order and failure boundary
 
-1. Run target preflight and validate the selected source revisions. Preview
-   proceeds directly to stream preparation, skipping the next two steps.
+1. Run target preflight, resolve artifact paths and check that source and
+   target object formats agree. Read external rules and the previous map,
+   then check the export settings. Pass the immutable plan to
+   `application::run` for revision validation. Preview skips steps 2 and 3.
 2. If requested, create the backup from those same source revisions. Emit the
    bundle path immediately, even in quiet mode. A failure here or during
    validation leaves the rewrite unstarted.
@@ -88,9 +97,10 @@ in `sanity/checks.rs`, leaving out the path and remote URL.
    was selected. A missing origin emits a warning. Partial mode skips migration
    of origin tracking refs but can still fetch. Full mode migrates those refs
    before the export. From this step onward a failure can leave partial changes.
-4. Resolve Git directories, read external rules and the previous commit map,
-   and validate transport capabilities. Then execute the stream and publish.
-   A preview can write its own reports and dumps but never writes the marker.
+4. Allocate a private importer marks directory in the target for real runs.
+   Git runs under `-C`, so it receives absolute bundle and marks paths.
+   Execute the stream and publish. Preview can write its own reports and
+   dumps and never allocates importer marks or writes the success marker.
 5. After successful publication, write `already_ran` in the target. Only then
    announce completion, unless quiet. A marker failure carries the same
    partial-rewrite warning as a failed import.
@@ -102,11 +112,19 @@ once. The previous commit map changes as live marks resolve and stays separate
 from the immutable policies. The original file-based constructors live in
 `filter-repo-rs`. Core policies accept bytes or readers.
 
-- Commit and annotated tag messages use the same `MessagePolicy`: literal
-  replacements, regex replacements, then short-hash remapping.
+- Commit and annotated tag messages use the same `MessagePolicy`. Literal
+  replacements precede regex replacements and short-hash remapping. A full
+  ID wins over an abbreviated match. Ambiguous prefixes are left alone.
+- `ObjectFormat` recognizes SHA-1 and SHA-256. ID lists use the source's
+  full width, including the binary search index for large lists.
 - `BlobPolicy` checks the original size and excluded ID before replacements.
-  Inline data uses the same rules without an object ID. The stream resolves
-  references via the size and exclusion ports and records report samples.
+  The stream selects and rewrites the destination once. A suppressed update
+  emits a deletion at that destination. An excluded inline change consumes
+  its payload without emitting it. Gitlinks skip blob lookup.
+- The size adapter caches up to 65,536 explicit blob observations. Cache
+  misses use one persistent `git cat-file` process. If prefetch fails, its
+  partial cache is discarded. The size batch must finish successfully before
+  the stream forwards `done`. A failed required lookup aborts publication.
 - `IdentityPolicy` applies mailmap exclusively when configured. Otherwise
   email rewriting precedes author or committer rewriting. Dates apply last.
 - `Commit` resolves parent aliases and drops duplicate marks before
@@ -115,11 +133,13 @@ from the immutable policies. The original file-based constructors live in
 
 ## Post-import order
 
-1. `ArtifactStore` reads importer marks. Resolve every retained commit before
-   editing refs. An absent mark is an error; a pruned commit has an explicit
-   empty destination, serialized as forty zeroes by `artifacts/maps.rs`.
-2. Resolve branch reset targets, then read the target ref snapshot once.
-   `refs.rs` validates replacements; `GitRefs` applies the batch. Only a
+1. `ArtifactStore` reads only the current import's private marks. Reject
+   duplicate numbers, incomplete records and incorrect object widths.
+   Resolve all required commit and reset marks before replacing `target-marks`
+   by a same-filesystem rename. Pruned commits use a zero ID of the original
+   width in `commit-map`.
+2. Read the target ref snapshot once. `refs.rs` validates replacements and
+   `GitRefs` applies the batch. Only a
    successful batch is reflected in the snapshot used to select HEAD.
 3. Update HEAD if needed. Write the ref map when there are renames and always
    write the commit map in stream order. No debug dump is read to derive a map.
@@ -171,9 +191,10 @@ session. `inspection.rs` defines their shared read-only contracts.
   `DetectionReport` preserves the first location per value, sorted by value.
   Only `detect::run` invokes `detection_output.rs` to write the draft in the
   source repository, including in dry-run mode.
-- `git_reader.rs` handles reachable object enumeration and batched metadata
-  and content reads. Explicitly missing objects consume one response. A
-  truncated batch fails before the presenter can publish partial results.
+- `git_reader.rs` accepts full SHA-1 and SHA-256 IDs for both use cases.
+  Each batch row must match the requested ID. An explicit `missing` record
+  consumes one response. Truncated, mismatched or malformed rows fail before
+  the presenter can publish partial results.
   `git_inspect.rs` supplies ref names, disk usage and checkout entries.
 
 ## Compatibility and packaging

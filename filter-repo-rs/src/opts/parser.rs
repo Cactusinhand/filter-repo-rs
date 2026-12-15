@@ -95,8 +95,8 @@ pub(super) fn parse(
                 opts.target = PathBuf::from(require_arg_value(&mut it, "--target requires value")?)
             }
             "--ref" | "--refs" => {
-                // --refs implies a partial rewrite
-                // so we do not run remote/cleanup behaviors by default.
+                // Preserve the explicit selection even for --refs --all,
+                // whose revision list alone looks like the default.
                 let value = it
                     .next()
                     .filter(|value| valid_ref_argument(value))

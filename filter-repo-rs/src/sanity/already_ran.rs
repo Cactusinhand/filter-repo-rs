@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SanityCheckError;
-use crate::gitutil;
+use crate::{artifacts, gitutil};
 
 #[derive(Debug, PartialEq)]
 pub enum AlreadyRanState {
@@ -25,6 +25,10 @@ impl AlreadyRanChecker {
     }
 
     pub fn check_already_ran(&self) -> io::Result<AlreadyRanState> {
+        if let Some(dir) = self.ran_file.parent() {
+            artifacts::validate_directory(dir)?;
+        }
+        artifacts::validate_file(&self.ran_file)?;
         let marker = match fs::read(&self.ran_file) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(AlreadyRanState::NotRan),
@@ -57,10 +61,7 @@ impl AlreadyRanChecker {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| io::Error::other("System time before Unix epoch"))?
             .as_secs();
-        if let Some(dir) = self.ran_file.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        fs::write(&self.ran_file, current_time.to_string())
+        write!(artifacts::create_file(&self.ran_file)?, "{current_time}")
     }
 
     pub fn clear_ran_marker(&self) -> io::Result<()> {

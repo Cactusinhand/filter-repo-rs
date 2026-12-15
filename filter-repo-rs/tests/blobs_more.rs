@@ -57,13 +57,26 @@ fn prepend_path(command: &mut std::process::Command, dir: &Path) {
 }
 
 #[cfg(unix)]
-fn write_batch_all_objects_stderr_flood_git(repo: &Path) -> std::path::PathBuf {
+fn write_fake_git(repo: &Path, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let bin_dir = repo.join("fake-git-bin");
     std::fs::create_dir_all(&bin_dir).expect("create fake git dir");
     let git_path = bin_dir.join("git");
-    let script = r#"#!/bin/sh
+    std::fs::write(&git_path, script).expect("write fake git");
+    let mut perms = std::fs::metadata(&git_path)
+        .expect("fake git metadata")
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&git_path, perms).expect("make fake git executable");
+    bin_dir
+}
+
+#[cfg(unix)]
+fn write_batch_all_objects_stderr_flood_git(repo: &Path) -> std::path::PathBuf {
+    write_fake_git(
+        repo,
+        r#"#!/bin/sh
 saw_cat_file=0
 saw_batch_all=0
 for arg in "$@"; do
@@ -83,14 +96,8 @@ if [ "$saw_cat_file" = "1" ] && [ "$saw_batch_all" = "1" ]; then
   exit 1
 fi
 exec "$FRRS_REAL_GIT" "$@"
-"#;
-    std::fs::write(&git_path, script).expect("write fake git");
-    let mut perms = std::fs::metadata(&git_path)
-        .expect("fake git metadata")
-        .permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&git_path, perms).expect("make fake git executable");
-    bin_dir
+"#,
+    )
 }
 
 #[test]
@@ -249,6 +256,146 @@ fn max_blob_size_prefetch_drains_cat_file_stderr_before_fallback() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("falling back to on-demand sizing"));
+    assert!(!stderr.contains("batch-all stderr flood"));
+}
+
+#[test]
+fn failed_size_lookup_aborts_before_publication_even_when_quiet() {
+    for quiet in [true, false] {
+        let seed = init_repo();
+        write_file(&seed, "large.bin", &"x".repeat(4096));
+        assert_eq!(run_git(&seed, &["add", "large.bin"]).0, 0);
+        assert_eq!(run_git(&seed, &["commit", "-qm", "large"]).0, 0);
+        let clone = tempfile::tempdir().unwrap();
+        let repo = clone.path();
+        let (code, _, err) = run_git(
+            &seed,
+            &["clone", "--no-local", "-q", ".", repo.to_str().unwrap()],
+        );
+        assert_eq!(code, 0, "{err}");
+        let mut args = vec!["--max-blob-size", "100", "--write-report"];
+        if quiet {
+            args.push("--quiet");
+        }
+        let (out, _) = run_cli_with_git_fault(repo, &args, "cat-file --batch", 128, "");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("blob size"), "{stderr}");
+        assert!(!stderr.contains("New history written"), "{stderr}");
+        assert_eq!(run_git(repo, &["remote"]).1.trim(), "origin");
+        for file in ["already_ran", "commit-map", "report.txt"] {
+            assert!(!repo.join(".git/filter-repo").join(file).exists(), "{file}");
+        }
+    }
+}
+
+#[test]
+fn incomplete_or_malformed_size_inventory_retries_with_exact_object_queries() {
+    // A zero exit code alone cannot prove the inventory covered the exported IDs.
+    for fault in ["missing", "malformed", "truncated", "conflicting"] {
+        let repo = init_repo();
+        write_file(&repo, "large.bin", &"x".repeat(4096));
+        assert_eq!(run_git(&repo, &["add", "large.bin"]).0, 0);
+        assert_eq!(run_git(&repo, &["commit", "-qm", "large"]).0, 0);
+        let large = run_git(&repo, &["rev-parse", "HEAD:large.bin"]).1;
+        let large = large.trim();
+        let inventory = match fault {
+            "missing" => String::new(),
+            // Discard the earlier partial cache after a malformed record.
+            "malformed" => format!("{large} blob 10\n{large} blob invalid\n"),
+            "conflicting" => format!("{large} blob 4096\n{large} blob 10\n"),
+            _ => format!("{large} blob 10"),
+        };
+        let (out, _) = run_cli_with_git_fault(
+            &repo,
+            &["--force", "--max-blob-size", "100"],
+            "cat-file --batch-all-objects",
+            0,
+            &inventory,
+        );
+        assert!(out.status.success(), "{fault}: {out:?}");
+        assert_eq!(
+            run_git(&repo, &["ls-tree", "--name-only", "HEAD"]).1.trim(),
+            "README.md",
+            "{fault}"
+        );
+    }
+}
+
+#[test]
+fn invalid_size_responses_cannot_be_reported_as_clean_previews() {
+    let repo = init_repo();
+    let oid = run_git(&repo, &["rev-parse", "HEAD:README.md"]).1;
+    let oid = oid.trim();
+    let other = run_git(&repo, &["rev-parse", "HEAD"]).1;
+    // The injected process responds to both the inventory and the fallback
+    // query. An unrelated valid row is not evidence about README.md.
+    for response in [
+        format!("{oid} missing\n"),
+        format!("{oid} commit 5\n"),
+        format!("{oid} blob invalid\n"),
+        format!("{oid} blob 5"),
+        format!("{oid} blob +5\n"),
+        format!("{oid} blob 5 trailing\n"),
+        format!("{oid} blob 18446744073709551616\n"),
+        format!("{} blob 5\n", other.trim()),
+    ] {
+        let (out, _) = run_cli_with_git_fault(
+            &repo,
+            &["--preview-json", "--max-blob-size", "100", "--quiet"],
+            "cat-file --batch",
+            0,
+            &response,
+        );
+        assert_eq!(out.status.code(), Some(1), "{response:?}: {out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["status"], "error");
+        assert_eq!(report["stage"], "preview");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("blob size"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn size_lookup_process_must_exit_successfully_after_the_last_response() {
+    let repo = init_repo();
+    let bin = write_fake_git(
+        &repo,
+        r#"#!/bin/sh
+case " $* " in
+  *" cat-file --batch-all-objects "*) exit 128 ;;
+  *" cat-file --batch-check="*)
+    "$FRRS_REAL_GIT" "$@" || exit 1
+    exit 128 ;;
+esac
+exec "$FRRS_REAL_GIT" "$@"
+"#,
+    );
+    let mut command = cli_command();
+    command
+        .current_dir(&repo)
+        .args([
+            "--force",
+            "--max-blob-size",
+            "100",
+            "--write-report",
+            "--quiet",
+        ])
+        .env("FRRS_REAL_GIT", find_git_on_path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    prepend_path(&mut command, &bin);
+    let out = wait_with_timeout(command.spawn().unwrap(), Duration::from_secs(10));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("blob size") && stderr.contains("128"),
+        "{stderr}"
+    );
+    assert!(!repo.join(".git/filter-repo/already_ran").exists());
+    assert!(!repo.join(".git/filter-repo/report.txt").exists());
 }
 
 #[test]

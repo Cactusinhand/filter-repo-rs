@@ -38,6 +38,7 @@ fn engine_accepts_readers_and_ports_without_cli_git_or_file_adapters() {
                 | "pathutil"
                 | "commit_policy"
                 | "message"
+                | "object_id"
                 | "blob"
                 | "identity"
                 | "refs"

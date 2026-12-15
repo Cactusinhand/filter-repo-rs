@@ -26,9 +26,15 @@ pub(crate) fn publish(
 
     let marks = ports.artifacts.read_marks().at(Stage::ReadMarks)?;
     result.commit_map = changes.resolve_commits(&marks)?;
-    let refs_after = apply_ref_updates(ports.refs, &changes, &marks)?;
+    let mut updates = resolve_resets(ports.refs, &changes, &marks)?;
     drop(marks);
-    update_head(ports.refs, &changes, &refs_after).at(Stage::UpdateHead)?;
+    ports.artifacts.publish_marks().at(Stage::PublishMarks)?;
+    let before = ports.refs.snapshot().at(Stage::UpdateRefs)?;
+    updates.plan_deletes(&before, &changes.ref_renames)?;
+    if !updates.set.is_empty() || !updates.delete.is_empty() {
+        ports.refs.apply(&updates).at(Stage::UpdateRefs)?;
+    }
+    update_head(ports.refs, &changes, &updates.apply_to(before)).at(Stage::UpdateHead)?;
 
     result.ref_map = changes.ref_renames;
     result.statistics.refs_rewritten = result.ref_map.len();
@@ -65,11 +71,11 @@ pub(crate) fn publish(
     Ok(result)
 }
 
-fn apply_ref_updates(
+fn resolve_resets(
     refs: &dyn RefStore,
     changes: &RefChanges,
     marks: &TargetMarks,
-) -> Result<RefSnapshot, ApplicationError> {
+) -> Result<RefUpdates, ApplicationError> {
     let mut updates = RefUpdates::default();
     for (name, target) in &changes.branch_reset_targets {
         let oid = match reset_target(target, marks)? {
@@ -78,12 +84,7 @@ fn apply_ref_updates(
         };
         updates.set.insert(name.clone(), oid);
     }
-    let before = refs.snapshot().at(Stage::UpdateRefs)?;
-    updates.plan_deletes(&before, &changes.ref_renames)?;
-    if !updates.set.is_empty() || !updates.delete.is_empty() {
-        refs.apply(&updates).at(Stage::UpdateRefs)?;
-    }
-    Ok(updates.apply_to(before))
+    Ok(updates)
 }
 
 fn update_head(refs: &dyn RefStore, changes: &RefChanges, after: &RefSnapshot) -> io::Result<()> {

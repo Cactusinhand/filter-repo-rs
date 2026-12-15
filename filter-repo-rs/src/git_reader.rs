@@ -8,6 +8,7 @@ use std::thread;
 
 use crate::gitutil::{format_child_stderr, join_optional_reader, spawn_reader, ChildGuard};
 use filter_repo_core::inspection::{Inventory, Object, ObjectReader};
+use filter_repo_core::object_id::ObjectFormat;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -212,8 +213,8 @@ fn read_reachable(reader: &mut dyn BufRead, detection: bool) -> io::Result<Inven
     let mut objects: Vec<Object> = Vec::new();
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? > 0 {
-        // Keep the detector's original SHA-1 and first-path semantics. Analysis
-        // retains every path associated with each object, including trees.
+        // Detection retains the first path. Analysis retains every path,
+        // including those associated with trees.
         let text = if detection {
             String::from_utf8_lossy(&line)
         } else {
@@ -232,31 +233,40 @@ fn read_reachable(reader: &mut dyn BufRead, detection: bool) -> io::Result<Inven
         let (oid, path) = text
             .split_once(' ')
             .map_or((text, None), |(id, name)| (id, Some(name)));
-        if !oid.is_empty()
-            && (!detection || (oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit())))
-        {
-            if let Some(&idx) = indexes.get(oid) {
-                if !detection {
-                    if let Some(path) = path.filter(|p| !p.is_empty()) {
-                        objects[idx].paths.push(path.to_owned());
-                    }
+        if ObjectFormat::from_hex(oid.as_bytes()).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid object ID from rev-list",
+            ));
+        }
+        if let Some(&idx) = indexes.get(oid) {
+            if !detection {
+                if let Some(path) = path.filter(|p| !p.is_empty()) {
+                    objects[idx].paths.push(path.to_owned());
                 }
-            } else {
-                indexes.insert(oid.to_owned(), objects.len());
-                objects.push(Object {
-                    oid: oid.to_owned(),
-                    kind: String::new(),
-                    size: 0,
-                    paths: path.into_iter().map(str::to_owned).collect(),
-                });
             }
+        } else {
+            indexes.insert(oid.to_owned(), objects.len());
+            objects.push(Object {
+                oid: oid.to_owned(),
+                kind: String::new(),
+                size: 0,
+                paths: path.into_iter().map(str::to_owned).collect(),
+            });
         }
         line.clear();
     }
     Ok(Inventory { objects })
 }
 
-fn read_header(reader: &mut dyn BufRead, line: &mut String) -> io::Result<()> {
+/// Keep "missing" distinct from malformed or mismatched responses. Only a
+/// response for the requested ID may consume its slot in the batch.
+fn read_header<'a>(
+    reader: &mut dyn BufRead,
+    line: &'a mut String,
+    expected: &str,
+    query: Query,
+) -> io::Result<Option<(&'a str, u64)>> {
     line.clear();
     reader.read_line(line)?;
     if !line.ends_with('\n') {
@@ -265,23 +275,43 @@ fn read_header(reader: &mut dyn BufRead, line: &mut String) -> io::Result<()> {
             "incomplete cat-file batch response",
         ));
     }
-    Ok(())
+    let mut fields = line.split_whitespace();
+    if fields.next() != Some(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected object ID from git cat-file",
+        ));
+    }
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some("missing"), None, None) => Ok(None),
+        // Older metadata producers append the on-disk size. Use the logical
+        // byte count for the object, even when both values are present.
+        (Some(kind @ ("blob" | "tree" | "commit" | "tag")), Some(raw), disk_size)
+            if raw.bytes().all(|b| b.is_ascii_digit())
+                && disk_size.is_none_or(|s| {
+                    matches!(query, Query::Metadata) && s.parse::<u64>().is_ok()
+                })
+                && fields.next().is_none() =>
+        {
+            let size = raw.parse().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid cat-file object size")
+            })?;
+            Ok(Some((kind, size)))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid cat-file batch header",
+        )),
+    }
 }
 
 fn read_metadata(reader: &mut dyn BufRead, objects: &[Object]) -> io::Result<Vec<(String, u64)>> {
     let mut rows = Vec::with_capacity(objects.len());
     let mut line = String::new();
     for object in objects {
-        read_header(reader, &mut line)?;
-        let mut fields = line.split_whitespace();
-        let row = match (
-            fields.next(),
-            fields.next(),
-            fields.next().and_then(|s| s.parse().ok()),
-        ) {
-            (Some(oid), Some(kind), Some(size)) if oid == object.oid => (kind.to_owned(), size),
-            _ => (String::new(), 0), // Missing objects still consume a response.
-        };
+        let row = read_header(reader, &mut line, &object.oid, Query::Metadata)?
+            .map(|(kind, size)| (kind.to_owned(), size))
+            .unwrap_or_default();
         rows.push(row);
     }
     Ok(rows)
@@ -294,20 +324,17 @@ fn read_objects(
 ) -> io::Result<()> {
     let mut header = String::new();
     for object in objects {
-        read_header(reader, &mut header)?;
-        let mut fields = header.split_whitespace();
-        let (oid, kind) = (fields.next(), fields.next());
-        if kind == Some("missing") {
+        let Some((kind, size)) = read_header(reader, &mut header, &object.oid, Query::Contents)?
+        else {
             continue;
-        }
-        let Some(size) = fields.next().and_then(|s| s.parse::<usize>().ok()) else {
-            return Err(io::Error::other("invalid cat-file batch header"));
         };
-        if oid != Some(&object.oid) || kind != Some(&object.kind) || size as u64 != object.size {
+        if kind != object.kind || size != object.size {
             return Err(io::Error::other(
                 "cat-file object does not match its metadata",
             ));
         }
+        let size =
+            usize::try_from(size).map_err(|_| io::Error::other("invalid cat-file object size"))?;
         let mut payload = vec![0; size];
         reader.read_exact(&mut payload)?;
         let mut delimiter = [0; 1];
@@ -343,7 +370,8 @@ mod tests {
         assert_eq!(inventory.objects[0].paths, ["src/a file", "other"]);
         assert_eq!(inventory.objects[1].oid, b);
         let candidates = read_reachable(&mut input.as_bytes(), true).unwrap();
-        assert_eq!(candidates.objects.len(), 1);
+        assert_eq!(candidates.objects.len(), 2);
+        assert_eq!(candidates.objects[1].oid, b);
         assert_eq!(candidates.objects[0].paths, ["src/a file"]);
     }
 
@@ -366,14 +394,14 @@ mod tests {
     }
 
     #[test]
-    fn malformed_or_missing_metadata_does_not_shift_the_next_path() {
+    fn explicit_missing_metadata_does_not_shift_the_next_path() {
         let requests = [
             object('a', "blob", 10),
             object('b', "tree", 7),
             object('c', "blob", 42),
         ];
         let text = format!(
-            "{} missing\n{} tree NaN\n{} blob 42\n",
+            "{} missing\n{} missing\n{} blob 42\n",
             requests[0].oid, requests[1].oid, requests[2].oid
         );
         let rows = read_metadata(&mut text.as_bytes(), &requests).unwrap();
@@ -381,6 +409,26 @@ mod tests {
             rows,
             [(String::new(), 0), (String::new(), 0), ("blob".into(), 42)]
         );
+    }
+
+    #[test]
+    fn malformed_metadata_or_the_wrong_id_aborts_the_batch() {
+        let request = object('a', "blob", 10);
+        let oid = &request.oid;
+        for line in [
+            format!("{oid} blob NaN\n"),
+            format!("{oid} blob 10 extra\n"),
+            format!("{oid} unknown 10\n"),
+            format!("{} missing\n", "b".repeat(40)),
+        ] {
+            assert!(read_metadata(&mut line.as_bytes(), std::slice::from_ref(&request)).is_err());
+            assert!(read_objects(
+                &mut line.as_bytes(),
+                &[&request],
+                &mut |_, _| unreachable!()
+            )
+            .is_err());
+        }
     }
 
     #[test]

@@ -125,6 +125,33 @@ impl GitCommandExecutor {
         args: &[&str],
         timeout: Duration,
     ) -> Result<String, GitCommandError> {
+        self.run_raw(args, timeout)
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
+    }
+
+    /// NUL-delimited paths may include whitespace and arbitrary bytes.
+    pub(super) fn nul_records(&self, args: &[&str]) -> Result<Vec<String>, GitCommandError> {
+        let bytes = self.run_raw(args, self.default_timeout)?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let records = bytes.strip_suffix(b"\0").ok_or_else(|| {
+            GitCommandError::IoError("incomplete NUL-delimited Git response".into())
+        })?;
+        records
+            .split(|&b| b == 0)
+            .map(|record| {
+                if record.is_empty() {
+                    return Err(GitCommandError::IoError(
+                        "empty path in Git response".into(),
+                    ));
+                }
+                Ok(String::from_utf8_lossy(record).into_owned())
+            })
+            .collect()
+    }
+
+    fn run_raw(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, GitCommandError> {
         self.check_git_availability()?;
         let command_str = format!("git -C {} {}", self.repo_path.display(), args.join(" "));
         let mut cmd = Command::new("git");
@@ -134,7 +161,7 @@ impl GitCommandExecutor {
         match result {
             Ok(output) => {
                 if output.status.success() {
-                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+                    Ok(output.stdout)
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                     let exit_code = output.status.code().unwrap_or(-1);

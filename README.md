@@ -144,6 +144,14 @@ Note: `--mailmap` takes precedence. If `--mailmap` is provided, `--author-rewrit
 | `--path-compat-policy` | Windows path compatibility mode (`sanitize`, `skip`, `error`) |
 | `--detect-secrets` | Detect potential secrets in reachable history |
 
+### Reliability changes in the current checkout
+
+These changes are unreleased. Build from this checkout to use them.
+
+- The CLI and `filter_repo_rs::run(&Options)` reject `--no-data` with `--replace-text`, including during preview. Leave out `--no-data` when replacing file contents.
+- A failed safety check or unreadable rule file stops the run before backup, fetch or ref migration. A relative `--backup-path` is resolved from the source repository.
+- In Rust, setting `Options.refs` to specific revisions implies partial mode. The default `["--all"]` selects a full rewrite. Set `partial = true` to reproduce an explicit CLI `--refs --all`. Sensitive mode can still fetch unless `--no-fetch` is set.
+
 ## Installation
 
 The CLI requires Git on PATH. Download the archive for Linux x64 GNU, macOS Apple Silicon or Windows x64 MSVC and `SHA256SUMS` from the [v1.1.0 release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0). [Verify the checksum](docs/CROSS-COMPILE-GUIDE.md#verify-downloads) before extracting.
@@ -251,6 +259,10 @@ filter-repo-rs --max-blob-size 5M --write-report
 filter-repo-rs --strip-blobs-with-ids big-oids.txt --write-report
 ```
 
+The current checkout accepts one full blob ID per line. Use 40 hexadecimal digits for SHA-1 or 64 for SHA-256, matching the source repository. The target must use the same object format. A failed size lookup stops the run if Git cannot supply the required size.
+
+Path selection applies before a filtered update can remove a file. For example, with `--path-rename src/:app/`, an oversized update to `src/data` removes the earlier `app/data` in that commit. An excluded path has no effect on the destination.
+
 </details>
 
 <details>
@@ -332,7 +344,7 @@ Real rewrites retain safety checks. When an old marker requires confirmation, re
 
 Real runs use `.git/filter-repo/`. Filter previews write optional reports under `.git/filter-repo/preview/` and leave existing rewrite files untouched.
 
-- `commit-map` — old → new commit mapping
+- `commit-map` — old → new commit mapping. A pruned commit maps to an all-zero ID of the same width in the current checkout.
 - `ref-map` — old → new reference mapping
 - `already_ran` — marker written after a successful rewrite
 - `report.txt` or `report.json` — optional summary with sample paths

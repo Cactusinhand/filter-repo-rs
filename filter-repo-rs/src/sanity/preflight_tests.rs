@@ -14,6 +14,7 @@ struct Fake {
     dirty_on: Option<usize>,
     reads: Cell<usize>,
     bare: bool,
+    bare_error: bool,
     packing_error: bool,
 }
 
@@ -36,6 +37,9 @@ impl Repository for Fake {
 
     fn is_bare(&self) -> io::Result<bool> {
         self.record("bare");
+        if self.bare_error {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         Ok(self.bare)
     }
 
@@ -169,7 +173,7 @@ fn dirty_worktree_stops_before_heavy_reads_or_after_a_concurrent_change() {
 }
 
 #[test]
-fn rewrite_reads_refs_once_and_skips_untracked_files_in_bare_repositories() {
+fn rewrite_reads_refs_once_and_skips_worktree_checks_in_bare_repositories() {
     for bare in [false, true] {
         let repo = Fake {
             bare,
@@ -180,7 +184,7 @@ fn rewrite_reads_refs_once_and_skips_untracked_files_in_bare_repositories() {
         let count = |name| calls.iter().filter(|&&call| call == name).count();
         assert_eq!(count("snapshot"), 1);
         assert_eq!(count("untracked"), if bare { 0 } else { 2 });
-        assert_eq!(count("tracked"), if bare { 1 } else { 2 });
+        assert_eq!(count("tracked"), if bare { 0 } else { 2 });
         assert_eq!(calls.last(), Some(&"worktrees"));
     }
 }
@@ -209,4 +213,17 @@ fn freshness_counts_only_non_replacement_objects_but_reports_raw_counts() {
         assert!(checks::freshly_packed(n, 1, n + 1).is_err());
         assert!(checks::freshly_packed(n, 2, 0).is_err());
     }
+}
+
+#[test]
+fn a_failed_initial_bare_probe_stops_before_worktree_queries() {
+    let repo = Fake {
+        bare_error: true,
+        ..Default::default()
+    };
+    let result = preflight::run(rewrite(), &repo, |_| {});
+    assert!(
+        matches!(result, Err(SanityCheckError::IoError(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert_eq!(repo.calls.take(), ["marker", "repository", "bare"]);
 }

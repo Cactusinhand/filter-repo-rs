@@ -34,7 +34,7 @@ impl GitConfig {
     /// Read Git configuration from a repository
     ///
     /// Reads relevant Git configuration values that affect sanity check behavior.
-    /// Uses safe defaults when configuration values are not set or cannot be read.
+    /// Uses defaults for missing keys and propagates read failures.
     ///
     /// # Arguments
     ///
@@ -43,7 +43,7 @@ impl GitConfig {
     /// # Returns
     ///
     /// Returns a `GitConfig` struct with configuration values, using defaults
-    /// for any values that cannot be read.
+    /// for missing keys.
     ///
     /// # Examples
     ///
@@ -74,7 +74,7 @@ impl GitConfig {
     /// Get a boolean configuration value from Git
     ///
     /// Retrieves a boolean configuration value using `git config --bool`.
-    /// Returns `None` if the configuration key doesn't exist or cannot be read.
+    /// Returns `None` if the configuration key doesn't exist.
     ///
     /// # Arguments
     ///
@@ -85,7 +85,7 @@ impl GitConfig {
     ///
     /// * `Ok(Some(true))` - Configuration is set to true
     /// * `Ok(Some(false))` - Configuration is set to false  
-    /// * `Ok(None)` - Configuration key doesn't exist or cannot be read
+    /// * `Ok(None)` - Configuration key doesn't exist
     /// * `Err(_)` - IO error occurred
     pub fn get_bool_config(repo_path: &Path, key: &str) -> io::Result<Option<bool>> {
         let output = Command::new("git")
@@ -100,8 +100,8 @@ impl GitConfig {
             .output()?;
 
         if !output.status.success() {
-            if output.status.code() == Some(1) {
-                // Config key doesn't exist or other known "not found" error
+            if output.status.code() == Some(1) && output.stderr.is_empty() {
+                // A missing key has no diagnostic.
                 return Ok(None);
             }
 
@@ -125,14 +125,17 @@ impl GitConfig {
         match value.as_str() {
             "true" => Ok(Some(true)),
             "false" => Ok(Some(false)),
-            _ => Ok(None),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid git config boolean for {key}"),
+            )),
         }
     }
 
     /// Get a string configuration value from Git
     ///
     /// Retrieves a string configuration value using `git config`.
-    /// Returns `None` if the configuration key doesn't exist, is empty, or cannot be read.
+    /// Returns `None` if the configuration key doesn't exist or is empty.
     ///
     /// # Arguments
     ///
@@ -142,7 +145,7 @@ impl GitConfig {
     /// # Returns
     ///
     /// * `Ok(Some(value))` - Configuration contains a non-empty value
-    /// * `Ok(None)` - Configuration key doesn't exist, is empty, or cannot be read
+    /// * `Ok(None)` - Configuration key doesn't exist or is empty
     /// * `Err(_)` - IO error occurred
     pub fn get_string_config(repo_path: &Path, key: &str) -> io::Result<Option<String>> {
         let output = Command::new("git")
@@ -156,8 +159,8 @@ impl GitConfig {
             .output()?;
 
         if !output.status.success() {
-            if output.status.code() == Some(1) {
-                // Config key doesn't exist or other known "not found" error
+            if output.status.code() == Some(1) && output.stderr.is_empty() {
+                // A missing key has no diagnostic.
                 return Ok(None);
             }
 

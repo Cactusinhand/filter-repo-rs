@@ -144,6 +144,14 @@ filter-repo-rs --author-rewrite author.txt \
 | `--path-compat-policy` | Windows 路径兼容策略（`sanitize`、`skip`、`error`） |
 | `--detect-secrets` | 检测可达历史中的潜在敏感信息 |
 
+### 当前源码中的可靠性修复
+
+以下修复尚未发布，请从当前源码构建后使用。
+
+- CLI 和 `filter_repo_rs::run(&Options)` 都拒绝同时使用 `--no-data` 和 `--replace-text`，预演也一样。需要替换文件内容时，请去掉 `--no-data`。
+- 安全检查失败或规则文件无法读取时，工具会在备份、拉取或迁移引用之前停止。相对的 `--backup-path` 从源仓库目录解析。
+- Rust 调用者用 `Options.refs` 指定具体引用时，工具自动启用部分改写。默认的 `["--all"]` 表示全量改写。要复现 CLI 显式传入 `--refs --all` 的行为，请同时设置 `partial = true`。敏感模式仍可能拉取远端，可用 `--no-fetch` 关闭。
+
 ## 安装
 
 运行 CLI 需要 Git。预编译包支持 Linux x64 GNU、macOS Apple Silicon 和 Windows x64 MSVC。请在 [v1.1.0 发布页](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0) 下载对应的压缩包及 `SHA256SUMS`，解压前先[核对校验和](docs/CROSS-COMPILE-GUIDE.md#verify-downloads)。
@@ -251,6 +259,10 @@ filter-repo-rs --max-blob-size 5M --write-report
 filter-repo-rs --strip-blobs-with-ids big-oids.txt --write-report
 ```
 
+当前源码支持每行一个完整的 blob ID。SHA-1 仓库使用 40 位十六进制，SHA-256 仓库使用 64 位。源仓库和目标仓库的对象格式必须一致。若 Git 无法提供过滤所需的对象大小，工具会停止执行。
+
+工具先筛选路径，再处理被过滤的文件更新。例如传入 `--path-rename src/:app/` 时，如果 `src/data` 的新版本超限，工具会在该提交中删除之前的 `app/data`。被排除的路径不会影响目标文件。
+
 </details>
 
 <details>
@@ -332,7 +344,7 @@ git clone ../backup.bundle restored-repo
 
 正式改写使用 `.git/filter-repo/`。过滤预演的可选报告位于 `.git/filter-repo/preview/`，已有正式文件保持不变。
 
-- `commit-map` — 旧提交 → 新提交映射
+- `commit-map` — 旧提交 → 新提交映射。当前源码用与原 ID 等长的全零值表示被裁剪的提交。
 - `ref-map` — 旧引用 → 新引用映射
 - `already_ran` — 正式改写成功后写入的标记
 - `report.txt` 或 `report.json` — 可选摘要及路径样本

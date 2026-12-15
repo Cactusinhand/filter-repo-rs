@@ -12,6 +12,7 @@ use super::{
 };
 use crate::git_config::GitConfig;
 use crate::gitutil;
+use filter_repo_core::object_id::ObjectFormat;
 
 impl SanityCheckContext {
     /// Create a new sanity check context from a repository path
@@ -104,10 +105,20 @@ impl<'a> GitRepository<'a> {
         match self.executor.run_command(args) {
             Ok(_) => Ok(false),
             Err(GitCommandError::ExecutionFailed { exit_code: 1, .. }) => Ok(true),
-            Err(e) => Err(io::Error::other(format!(
-                "Failed to check {kind} changes: {e}"
-            ))),
+            Err(e) => Err(query_error(&format!("check {kind} changes"), e)),
         }
+    }
+}
+
+// A failed observation is never evidence that the repository is clean.
+// Keep raw command diagnostics (potentially containing private data) out
+// of preflight reports.
+fn query_error(operation: &str, error: GitCommandError) -> io::Error {
+    match error {
+        GitCommandError::ExecutionFailed { exit_code, .. } => io::Error::other(format!(
+            "Failed to {operation}: git exited with status {exit_code}"
+        )),
+        other => io::Error::other(format!("Failed to {operation}: {other}")),
     }
 }
 
@@ -132,21 +143,9 @@ impl Repository for GitRepository<'_> {
     }
 
     fn untracked(&self) -> io::Result<Vec<String>> {
-        match self
-            .executor
-            .run_command(&["ls-files", "-o", "--exclude-standard", "--directory"])
-        {
-            Ok(output) => Ok(output
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-                .collect()),
-            Err(GitCommandError::ExecutionFailed { .. }) => Ok(Vec::new()),
-            Err(e) => Err(io::Error::other(format!(
-                "Failed to check untracked files: {e}"
-            ))),
-        }
+        self.executor
+            .nul_records(&["ls-files", "-o", "--exclude-standard", "--directory", "-z"])
+            .map_err(|e| query_error("check untracked files", e))
     }
 
     fn snapshot(&self) -> io::Result<RepositorySnapshot> {
@@ -156,8 +155,10 @@ impl Repository for GitRepository<'_> {
     }
 
     fn layout_mismatch(&self, bare: bool) -> io::Result<Option<String>> {
-        if gitutil::validate_git_dir_structure(self.dir, bare).is_ok() {
-            return Ok(None);
+        match gitutil::validate_git_dir_structure(self.dir, bare) {
+            Ok(()) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+            Err(error) => return Err(error),
         }
         let path = gitutil::git_dir(self.dir)?;
         let actual = if bare {
@@ -175,7 +176,7 @@ impl Repository for GitRepository<'_> {
         gitutil::list_all_reflogs(self.dir)?
             .into_iter()
             .map(|name| {
-                let entries = gitutil::get_reflog_entries(self.dir, &name)?;
+                let entries = gitutil::read_existing_reflog(self.dir, &name)?;
                 Ok((name, entries.len()))
             })
             .collect()
@@ -186,30 +187,27 @@ impl Repository for GitRepository<'_> {
         let start = Instant::now();
         let result = self.executor.run_command(&args);
         self.debug.log_git_command(&args, start.elapsed(), &result);
-        let output =
-            result.map_err(|e| io::Error::other(format!("Failed to count objects: {e}")))?;
-        let mut packs = 0;
-        let mut loose = 0;
-        for line in output.lines() {
-            if let Some(value) = line.strip_prefix("packs: ") {
-                packs = value.trim().parse().unwrap_or(0);
+        let output = result.map_err(|e| query_error("count objects", e))?;
+        let count = |prefix: &str| {
+            let mut values = output.lines().filter_map(|line| line.strip_prefix(prefix));
+            match (
+                values.next().and_then(|v| v.trim().parse::<usize>().ok()),
+                values.next(),
+            ) {
+                (Some(value), None) => Ok(value),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid git count-objects response for {prefix}"),
+                )),
             }
-            if let Some(value) = line.strip_prefix("count: ") {
-                loose = value.trim().parse().unwrap_or(0);
-            }
-        }
-        Ok((packs, loose))
+        };
+        Ok((count("packs:")?, count("count:")?))
     }
 
     fn remotes(&self) -> io::Result<Vec<String>> {
         match self.executor.run_command(&["remote"]) {
             Ok(output) => Ok(output.trim().lines().map(|s| s.trim().to_owned()).collect()),
-            Err(GitCommandError::ExecutionFailed { stderr, .. }) if stderr.is_empty() => {
-                Ok(Vec::new())
-            }
-            Err(e) => Err(io::Error::other(format!(
-                "Failed to get remote configuration: {e}"
-            ))),
+            Err(e) => Err(query_error("get remote configuration", e)),
         }
     }
 
@@ -219,20 +217,52 @@ impl Repository for GitRepository<'_> {
             .run_command(&["rev-parse", "--verify", "--quiet", "refs/stash"])
         {
             Ok(_) => Ok(true),
-            Err(GitCommandError::ExecutionFailed { exit_code, .. }) if exit_code != 0 => Ok(false),
-            Err(e) => Err(io::Error::other(format!(
-                "Failed to check stash status: {e}"
-            ))),
+            // Only a quiet miss is a valid negative response.
+            Err(GitCommandError::ExecutionFailed {
+                exit_code: 1,
+                stderr,
+                ..
+            }) if stderr.is_empty() => Ok(false),
+            Err(e) => Err(query_error("check stash status", e)),
         }
     }
 
     fn worktree_count(&self) -> io::Result<usize> {
-        match self.executor.run_command(&["worktree", "list"]) {
-            Ok(output) => Ok(output.lines().count()),
-            Err(GitCommandError::ExecutionFailed { .. }) => Ok(0),
-            Err(e) => Err(io::Error::other(format!(
-                "Failed to check worktree count: {e}"
-            ))),
+        let output = self
+            .executor
+            .run_command(&["worktree", "list", "--porcelain"])
+            .map_err(|e| query_error("check worktree count", e))?;
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid git worktree list response",
+            )
+        };
+        let mut count = 0;
+        // Porcelain entries start with the checkout path followed by
+        // either "bare" or the HEAD record. A partial entry proves nothing.
+        let mut lines = output.lines().filter(|line| !line.is_empty());
+        while let Some(line) = lines.next() {
+            if !line.starts_with("worktree ") {
+                if count == 0 {
+                    return Err(invalid());
+                }
+                continue;
+            }
+            let state = lines.next().ok_or_else(invalid)?;
+            if state != "bare"
+                && state
+                    .strip_prefix("HEAD ")
+                    .and_then(|id| ObjectFormat::from_hex(id.as_bytes()))
+                    .is_none()
+            {
+                return Err(invalid());
+            }
+            count += 1;
         }
+        if count == 0 {
+            return Err(invalid());
+        }
+        Ok(count)
     }
 }

@@ -1,6 +1,7 @@
 //! Pure ref naming, update validation, and HEAD selection.
 use std::borrow::Cow;
 
+use crate::object_id::ObjectFormat;
 use crate::plan::{CommitMap, RefChanges, RefMap, RefPolicy, RefSnapshot, RefUpdates, TargetMarks};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +46,7 @@ pub(crate) fn reset_target<'a>(
             .ok_or(DomainError::MissingResetMark)?;
         return Ok(ResetTarget::Object(oid.to_vec()));
     }
-    if matches!(target.len(), 40 | 64) && target.iter().all(u8::is_ascii_hexdigit) {
+    if ObjectFormat::from_hex(target).is_some() {
         return Ok(ResetTarget::Object(target.to_ascii_lowercase()));
     }
     Ok(ResetTarget::Revision(target))

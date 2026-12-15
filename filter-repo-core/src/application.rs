@@ -5,13 +5,13 @@ use crate::ports::{EventSink, RewriteEvent, RewritePorts, RewriteRepository};
 use crate::rewrite_error::{ApplicationError, AtStage, Stage};
 use crate::stream::{self, StreamOutcome};
 
-/// Run after target preflight. Construct the stream adapters lazily so a
-/// failed backup or migration cannot open a dump or read rewrite rules.
+/// Run with an immutable, fully prepared plan. Delay stream files and
+/// processes until repository validation, backup and migration succeed.
 pub fn run(
-    plan: &mut RewritePlan,
+    plan: &RewritePlan,
     repository: &impl RewriteRepository,
     events: EventSink<'_>,
-    rewrite: impl FnOnce(&mut RewritePlan, EventSink<'_>) -> Result<RewriteResult, ApplicationError>,
+    rewrite: impl FnOnce(&RewritePlan, EventSink<'_>) -> Result<RewriteResult, ApplicationError>,
 ) -> Result<RewriteResult, ApplicationError> {
     repository
         .validate_refs(&plan.scope.refs)
@@ -64,6 +64,9 @@ pub fn execute(
         .history
         .open(plan.safety_policy.dry_run)
         .at(Stage::OpenSession)?;
+    let mut sizes = ports
+        .history
+        .blob_sizes(plan.blob_policy.max_size, ports.events);
     let StreamOutcome {
         result,
         changes,
@@ -73,14 +76,12 @@ pub fn execute(
         previous_map,
         session.split(),
         ports.strip_ids,
-        ports
-            .history
-            .blob_sizes(plan.blob_policy.max_size, ports.events)
-            .as_mut(),
+        sizes.as_mut(),
         dumps.as_mut(),
     )
     .map_err(ApplicationError::Stream)?;
 
+    drop(sizes);
     if let Some(dumps) = &mut dumps {
         dumps.original.flush().at(Stage::FlushOriginal)?;
     }

@@ -56,6 +56,9 @@ fn resolve(
         ));
     }
 
+    if opts.mode == Mode::Filter && !opts.detect_secrets {
+        opts.validate_blob_inputs()?;
+    }
     overrides.apply(&mut opts.analyze);
     let caps = probe().map_err(|err| {
         FilterRepoError::invalid_options(format!("failed to probe git capabilities: {err}"))
@@ -63,7 +66,7 @@ fn resolve(
     opts.apply_git_capabilities(caps)?;
 
     // Preserve legacy --cleanup=none's existing default for full rewrites.
-    if opts.cleanup == CleanupMode::None && !opts.partial && !opts.dry_run {
+    if opts.cleanup == CleanupMode::None && !opts.is_partial_rewrite() && !opts.dry_run {
         opts.cleanup = CleanupMode::Standard;
     }
     Ok(opts)

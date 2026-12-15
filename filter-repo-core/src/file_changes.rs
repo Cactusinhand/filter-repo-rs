@@ -43,6 +43,23 @@ pub(crate) fn selected_change(line: &[u8], policy: &PathPolicy) -> Option<bool> 
     }
 }
 
+/// The final path extends to the end of the record, including unquoted
+/// spaces. Keep the original encoded bytes available to the stream handler.
+pub(crate) fn modify_fields(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let mut fields = line.strip_prefix(b"M ")?.splitn(3, |&b| b == b' ');
+    Some((fields.next()?, fields.next()?, fields.next()?))
+}
+
+fn final_path(input: &[u8]) -> Option<Vec<u8>> {
+    if input.starts_with(b"\"") {
+        let (path, tail) = parse_path(input)?;
+        return is_line_end(tail).then_some(path);
+    }
+    let path = input.strip_suffix(b"\n").unwrap_or(input);
+    let path = path.strip_suffix(b"\r").unwrap_or(path);
+    (!path.is_empty()).then(|| path.to_vec())
+}
+
 // Parse a fast-export filechange line we care about. Returns None if the line
 // is not recognized as a supported filechange directive.
 fn parse_file_change_line(line: &[u8]) -> Option<FileChange> {
@@ -54,33 +71,16 @@ fn parse_file_change_line(line: &[u8]) -> Option<FileChange> {
     }
     match line[0] {
         b'M' => {
-            if line.get(1).copied() != Some(b' ') {
-                return None;
-            }
-            let rest = &line[2..];
-            let space1 = rest.iter().position(|&b| b == b' ')?;
-            let mode = rest[..space1].to_vec();
-            let rest = &rest[space1 + 1..];
-            let space2 = rest.iter().position(|&b| b == b' ')?;
-            let id = rest[..space2].to_vec();
-            let rest = &rest[space2 + 1..];
-            let (path, tail) = parse_path(rest)?;
-            if !is_line_end(tail) {
-                return None;
-            }
-            Some(FileChange::Modify { mode, id, path })
+            let (mode, id, path) = modify_fields(line)?;
+            Some(FileChange::Modify {
+                mode: mode.to_vec(),
+                id: id.to_vec(),
+                path: final_path(path)?,
+            })
         }
-        b'D' => {
-            if line.get(1).copied() != Some(b' ') {
-                return None;
-            }
-            let rest = &line[2..];
-            let (path, tail) = parse_path(rest)?;
-            if !is_line_end(tail) {
-                return None;
-            }
-            Some(FileChange::Delete { path })
-        }
+        b'D' => Some(FileChange::Delete {
+            path: final_path(line.strip_prefix(b"D ")?)?,
+        }),
         b'C' => {
             if line.get(1).copied() != Some(b' ') {
                 return None;
@@ -88,10 +88,7 @@ fn parse_file_change_line(line: &[u8]) -> Option<FileChange> {
             let rest = &line[2..];
             let (src, tail) = parse_path(rest)?;
             let tail = tail.strip_prefix(b" ")?;
-            let (dst, tail) = parse_path(tail)?;
-            if !is_line_end(tail) {
-                return None;
-            }
+            let dst = final_path(tail)?;
             Some(FileChange::Copy { src, dst })
         }
         b'R' => {
@@ -101,10 +98,7 @@ fn parse_file_change_line(line: &[u8]) -> Option<FileChange> {
             let rest = &line[2..];
             let (src, tail) = parse_path(rest)?;
             let tail = tail.strip_prefix(b" ")?;
-            let (dst, tail) = parse_path(tail)?;
-            if !is_line_end(tail) {
-                return None;
-            }
+            let dst = final_path(tail)?;
             Some(FileChange::Rename { src, dst })
         }
         _ => None,

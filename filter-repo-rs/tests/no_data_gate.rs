@@ -27,3 +27,78 @@ fn auto_no_data_enabled_when_safe_and_useful() {
         fe
     );
 }
+
+#[test]
+fn explicit_no_data_cannot_silently_skip_blob_replacements() {
+    let repo = init_repo();
+    let head = run_git(&repo, &["rev-parse", "HEAD"]).1;
+    let rules = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(rules.path(), b"hello==>changed\n").unwrap();
+    let path = rules.path().to_str().unwrap();
+    for flags in [
+        vec!["--force", "--backup", "--no-data", "--replace-text", path],
+        vec!["--replace-text", path, "--no-data", "--preview-json"],
+    ] {
+        let (out, log) = run_cli_with_git_spy(&repo, &flags);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains("--no-data") && stderr.contains("--replace-text"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(path));
+        if flags.contains(&"--preview-json") {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+                serde_json::json!({"schema_version":1, "status":"error", "stage":"arguments"})
+            );
+        }
+        let cmds = git_commands_for_repo(&repo, &log);
+        assert!(find_git_command(&cmds, "fast-export").is_none());
+        assert!(find_git_command(&cmds, "bundle").is_none());
+        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]).1, head);
+        assert!(!repo.join(".git/filter-repo").exists());
+    }
+}
+
+#[test]
+fn invalid_library_no_data_combination_fails_before_opening_rules() {
+    use filter_repo_rs::{FilterRepoError, Options};
+    let options = Options {
+        no_data: true,
+        replace_text_file: Some("nonexistent-private-file".into()),
+        source: "missing-source".into(),
+        target: "missing-target".into(),
+        ..Default::default()
+    };
+    let error = filter_repo_rs::run(&options).unwrap_err();
+    assert!(
+        matches!(error,FilterRepoError::InvalidOptions(ref msg)
+        if msg.contains("--no-data") && msg.contains("--replace-text") && !msg.contains("private-file")),
+        "{error}"
+    );
+}
+
+#[test]
+fn blob_replacements_keep_data_even_with_size_filtering() {
+    let repo = init_repo();
+    let rules = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(rules.path(), b"hello==>changed\n").unwrap();
+    let (out, log) = run_cli_with_git_spy(
+        &repo,
+        &[
+            "--force",
+            "--max-blob-size",
+            "100",
+            "--replace-text",
+            rules.path().to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let cmds = git_commands_for_repo(&repo, &log);
+    assert!(!has_arg(
+        find_git_command(&cmds, "fast-export").unwrap(),
+        "--no-data"
+    ));
+    assert_eq!(run_git(&repo, &["show", "HEAD:README.md"]).1, "changed");
+}

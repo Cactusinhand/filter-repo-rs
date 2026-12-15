@@ -63,7 +63,13 @@ pub trait HistorySource {
 }
 
 pub trait BlobSizes {
-    fn is_oversize(&mut self, sha: &[u8]) -> bool;
+    /// A required size that cannot be determined must abort the rewrite.
+    fn is_oversize(&mut self, sha: &[u8]) -> io::Result<bool>;
+
+    /// Complete any outstanding batch before the import is finalized.
+    fn finish(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub trait StripIds {
@@ -78,6 +84,8 @@ pub struct StreamDumps {
 pub trait ArtifactStore {
     fn open_dumps(&self, events: EventSink<'_>) -> io::Result<StreamDumps>;
     fn read_marks(&self) -> io::Result<TargetMarks>;
+    /// Publish this import's marks only after resolving commits and resets.
+    fn publish_marks(&self) -> io::Result<()>;
     fn write_maps(&self, commits: &CommitMap, refs: &RefMap) -> io::Result<()>;
 }
 

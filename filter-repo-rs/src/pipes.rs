@@ -1,5 +1,6 @@
+use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::git_objects::BlobSizeTracker;
@@ -42,7 +43,7 @@ pub(crate) struct GitSettings<'a> {
 
 pub(crate) struct GitHistory<'a> {
     git: GitSettings<'a>,
-    target_git_dir: &'a Path,
+    marks_path: Option<PathBuf>,
     policy: &'a ExportPolicy,
     refs: &'a [String],
     quiet: bool,
@@ -51,7 +52,15 @@ pub(crate) struct GitHistory<'a> {
 impl HistorySource for GitHistory<'_> {
     fn open(&self, dry_run: bool) -> io::Result<Box<dyn RewriteSession>> {
         let export = self.fast_export();
-        let import = (!dry_run).then(|| self.fast_import());
+        let import = if dry_run {
+            None
+        } else {
+            let path = self
+                .marks_path
+                .as_deref()
+                .ok_or_else(|| io::Error::other("missing import marks path"))?;
+            Some(self.fast_import(path))
+        };
         Ok(Box::new(GitRewriteSession::open(export, import)?))
     }
 
@@ -73,12 +82,11 @@ impl<'a> GitHistory<'a> {
     // Reject invalid command settings before any debug files are opened.
     pub fn prepare(
         git: GitSettings<'a>,
-        target_git_dir: &'a Path,
         policy: &'a ExportPolicy,
         refs: &'a [String],
         output: &OutputPolicy,
     ) -> io::Result<Self> {
-        if git.stream_override.is_some() {
+        if let Some(stream) = git.stream_override {
             if !output.debug_mode {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -87,6 +95,11 @@ impl<'a> GitHistory<'a> {
                         "Set FRRS_DEBUG=1 or pass --debug-mode to access debug-only flags."
                     ),
                 ));
+            }
+            if !stream.metadata().is_ok_and(|meta| meta.is_file())
+                || std::fs::File::open(stream).is_err()
+            {
+                return Err(io::Error::other("cannot read --fe_stream_override file"));
             }
         } else {
             if (policy.reencode || policy.require_reencode)
@@ -104,11 +117,17 @@ impl<'a> GitHistory<'a> {
         }
         Ok(Self {
             git,
-            target_git_dir,
+            marks_path: None,
             policy,
             refs,
             quiet: output.quiet,
         })
+    }
+
+    /// Attach the current run's private marks file only when opening the stream.
+    pub fn with_marks(mut self, path: Option<PathBuf>) -> Self {
+        self.marks_path = path;
+        self
     }
 
     fn fast_export(&self) -> Command {
@@ -162,7 +181,7 @@ impl<'a> GitHistory<'a> {
         cmd
     }
 
-    fn fast_import(&self) -> Command {
+    fn fast_import(&self, marks_path: &Path) -> Command {
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(self.git.target);
         // Config overrides must precede subcommand
@@ -172,11 +191,9 @@ impl<'a> GitHistory<'a> {
         if self.git.caps.fast_export_anonymize_map {
             cmd.arg("--date-format=raw-permissive");
         }
-        // Export marks so we can build commit-map without in-stream get-mark.
-        // The caller passes the already-resolved target git dir to avoid an extra
-        // `git rev-parse --git-dir` spawn.
-        let marks_path = self.target_git_dir.join("filter-repo").join("target-marks");
-        cmd.arg(format!("--export-marks={}", marks_path.to_string_lossy()));
+        let mut export_marks = OsString::from("--export-marks=");
+        export_marks.push(marks_path);
+        cmd.arg(export_marks);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         // A raw importer diagnostic can quote the failing line of history.
@@ -201,7 +218,6 @@ mod tests {
     fn export(policy: &ExportPolicy, caps: &GitCapabilities) -> io::Result<Command> {
         Ok(GitHistory::prepare(
             git(caps),
-            Path::new("target/.git"),
             policy,
             &["--all".into()],
             &OutputPolicy::default(),
@@ -265,8 +281,9 @@ mod tests {
             fast_export_reencode: false,
             ..Default::default()
         };
+        let input = tempfile::NamedTempFile::new().unwrap();
         let transport = GitSettings {
-            stream_override: Some(Path::new("export.data")),
+            stream_override: Some(input.path()),
             ..git(&caps)
         };
         let policy = ExportPolicy {
@@ -276,7 +293,6 @@ mod tests {
         let prepare = |debug_mode| {
             GitHistory::prepare(
                 transport,
-                Path::new("meta"),
                 &policy,
                 &[],
                 &OutputPolicy {
@@ -287,7 +303,7 @@ mod tests {
         };
         assert!(matches!(prepare(false), Err(e) if e.kind()==io::ErrorKind::PermissionDenied));
         let export = prepare(true).unwrap().fast_export();
-        assert!(has_arg(&export, "export.data"));
+        assert!(export.get_args().any(|arg| arg == input.path()));
         assert!(!has_arg(&export, "fast-export"));
     }
 
@@ -295,24 +311,26 @@ mod tests {
     fn fast_import_respects_raw_permissive_capability() {
         let refs = ["refs/heads/a".into(), "refs/heads/b".into()];
         let policy = ExportPolicy::default();
-        let dir = Path::new("resolved-target");
+        let marks = Path::new("resolved-target")
+            .join("filter-repo")
+            .join("unique")
+            .join("target-marks");
         for enabled in [true, false] {
             let caps = GitCapabilities {
                 fast_export_anonymize_map: enabled,
                 ..Default::default()
             };
-            let history =
-                GitHistory::prepare(git(&caps), dir, &policy, &refs, &OutputPolicy::default())
-                    .unwrap();
+            let history = GitHistory::prepare(git(&caps), &policy, &refs, &OutputPolicy::default())
+                .unwrap()
+                .with_marks(Some(marks.clone()));
             let export = history.fast_export();
             assert!(has_arg(&export, "source"));
             for name in &refs {
                 assert!(has_arg(&export, name));
             }
-            let import = history.fast_import();
+            let import = history.fast_import(history.marks_path.as_deref().unwrap());
             assert!(has_arg(&import, "target"));
             assert_eq!(has_arg(&import, "--date-format=raw-permissive"), enabled);
-            let marks = dir.join("filter-repo").join("target-marks");
             assert!(has_arg(
                 &import,
                 &format!("--export-marks={}", marks.display())

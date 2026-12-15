@@ -1,174 +1,135 @@
 //! ID lists for --strip-blobs-with-ids. Keep only the lookup table on disk for large lists.
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
+use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::ports::StripIds;
+use tempfile::NamedTempFile;
 
-const SHA_HEX_LEN: usize = 40;
-const SHA_BIN_LEN: usize = 20;
 const STRIP_SHA_ON_DISK_THRESHOLD: usize = 10_000;
-
-type ShaBytes = [u8; SHA_BIN_LEN];
-
-static TEMP_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) enum StripShaLookup {
     Empty,
-    InMemory(Vec<ShaBytes>),
-    OnDisk(TempSortedFile),
+    Sha1(SortedIds<{ ObjectFormat::Sha1.hex_len() / 2 }>),
+    Sha256(SortedIds<{ ObjectFormat::Sha256.hex_len() / 2 }>),
 }
 
-// Sorting and deduplication still happen in memory before the optional spill.
+// Each row uses the repository's exact binary width, in memory and on disk.
+pub(crate) enum SortedIds<const N: usize> {
+    InMemory(Vec<[u8; N]>),
+    OnDisk {
+        file: RefCell<NamedTempFile>,
+        entries: usize,
+    },
+}
+
 impl StripShaLookup {
     pub(crate) fn empty() -> Self {
-        StripShaLookup::Empty
+        Self::Empty
     }
 
-    pub(crate) fn from_path(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        let mut entries: Vec<ShaBytes> = Vec::new();
-        for line in reader.lines() {
+    pub(crate) fn from_path(path: &Path, format: ObjectFormat) -> io::Result<Self> {
+        match format {
+            ObjectFormat::Sha1 => Self::load(path, Self::Sha1),
+            ObjectFormat::Sha256 => Self::load(path, Self::Sha256),
+        }
+    }
+
+    // Sorting and deduplication still happen in memory before the optional spill.
+    fn load<const N: usize>(path: &Path, wrap: fn(SortedIds<N>) -> Self) -> io::Result<Self> {
+        let reader = BufReader::new(File::open(path)?);
+        let mut entries = Vec::<[u8; N]>::new();
+        for (index, line) in reader.lines().enumerate() {
             let line = line?;
-            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            match parse_sha_line(&line) {
-                Some(bytes) => entries.push(bytes),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid SHA entry in {}: {line}", path.display()),
-                    ))
-                }
-            }
+            entries.push(parse_sha_bytes(line.as_bytes()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid SHA entry in {} at line {}, expected {} hex digits",
+                        path.display(),
+                        index + 1,
+                        N * 2
+                    ),
+                )
+            })?);
         }
         if entries.is_empty() {
-            return Ok(StripShaLookup::Empty);
+            return Ok(Self::Empty);
         }
         entries.sort_unstable();
         entries.dedup();
-        if entries.len() > STRIP_SHA_ON_DISK_THRESHOLD {
-            TempSortedFile::from_entries(entries).map(StripShaLookup::OnDisk)
-        } else {
-            Ok(StripShaLookup::InMemory(entries))
+        if entries.len() <= STRIP_SHA_ON_DISK_THRESHOLD {
+            entries.shrink_to_fit();
+            return Ok(wrap(SortedIds::InMemory(entries)));
         }
+
+        let mut file = tempfile::Builder::new()
+            .prefix("filter-repo-strip-sha-")
+            .tempfile()?;
+        file.write_all(entries.as_flattened())?;
+        file.flush()?;
+        Ok(wrap(SortedIds::OnDisk {
+            file: RefCell::new(file),
+            entries: entries.len(),
+        }))
     }
 }
 
 impl StripIds for StripShaLookup {
     fn contains_hex(&self, sha_hex: &[u8]) -> io::Result<bool> {
-        let needle = match parse_sha_bytes(sha_hex) {
-            Some(bytes) => bytes,
-            None => return Ok(false),
-        };
         match self {
-            StripShaLookup::Empty => Ok(false),
-            StripShaLookup::InMemory(entries) => Ok(entries.binary_search(&needle).is_ok()),
-            StripShaLookup::OnDisk(file) => file.contains(&needle),
+            Self::Empty => Ok(false),
+            Self::Sha1(ids) => ids.contains_hex(sha_hex),
+            Self::Sha256(ids) => ids.contains_hex(sha_hex),
         }
     }
 }
 
-pub(crate) struct TempSortedFile {
-    path: PathBuf,
-    file: RefCell<File>,
-    entries: u64,
-}
-
-impl TempSortedFile {
-    fn from_entries(entries: Vec<ShaBytes>) -> io::Result<Self> {
-        let (path, file) = create_temp_file("filter-repo-strip-sha")?;
-        // Own the path before writing so errors also trigger cleanup.
-        let mut lookup = Self {
-            path,
-            file: RefCell::new(file),
-            entries: entries.len() as u64,
-        };
-        let file = lookup.file.get_mut();
-        for entry in entries {
-            file.write_all(&entry)?;
-        }
-        file.flush()?;
-        Ok(lookup)
-    }
-
-    fn contains(&self, needle: &ShaBytes) -> io::Result<bool> {
-        let mut file = self.file.borrow_mut();
-        let mut left: u64 = 0;
-        let mut right: u64 = self.entries;
-        let mut buf: ShaBytes = [0u8; SHA_BIN_LEN];
-        while left < right {
-            let mid = (left + right) / 2;
-            file.seek(SeekFrom::Start(mid.saturating_mul(SHA_BIN_LEN as u64)))?;
-            file.read_exact(&mut buf)?;
-            match buf.cmp(needle) {
-                Ordering::Less => left = mid + 1,
-                Ordering::Greater => right = mid,
-                Ordering::Equal => return Ok(true),
+impl<const N: usize> SortedIds<N> {
+    fn contains_hex(&self, sha_hex: &[u8]) -> io::Result<bool> {
+        let needle = parse_sha_bytes::<N>(sha_hex).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid object ID for strip lookup",
+            )
+        })?;
+        match self {
+            Self::InMemory(entries) => Ok(entries.binary_search(&needle).is_ok()),
+            Self::OnDisk { file, entries } => {
+                let mut file = file.borrow_mut();
+                let mut left = 0;
+                let mut right = *entries;
+                let mut buf = [0; N];
+                while left < right {
+                    let mid = left + (right - left) / 2;
+                    file.seek(SeekFrom::Start((mid * N) as u64))?;
+                    file.read_exact(&mut buf)?;
+                    match buf.cmp(&needle) {
+                        Ordering::Less => left = mid + 1,
+                        Ordering::Greater => right = mid,
+                        Ordering::Equal => return Ok(true),
+                    }
+                }
+                Ok(false)
             }
         }
-        Ok(false)
     }
 }
 
-impl Drop for TempSortedFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn create_temp_file(prefix: &str) -> io::Result<(PathBuf, File)> {
-    let temp_dir = std::env::temp_dir();
-    for attempt in 0..1000 {
-        let counter = TEMP_FILE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed) + attempt;
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let name = format!(
-            "{}-{}-{}",
-            prefix,
-            std::process::id(),
-            timestamp + counter as u128
-        );
-        let path = temp_dir.join(name);
-        let mut options = OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.read(true).write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "failed to create temporary sha lookup file",
-    ))
-}
-
-fn parse_sha_line(line: &str) -> Option<ShaBytes> {
-    parse_sha_bytes(line.trim().as_bytes())
-}
-
-fn parse_sha_bytes(bytes: &[u8]) -> Option<ShaBytes> {
-    if bytes.len() != SHA_HEX_LEN {
+fn parse_sha_bytes<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    if bytes.len() != N * 2 {
         return None;
     }
-    let mut out = [0u8; SHA_BIN_LEN];
-    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
-        let hi = hex_val(chunk[0])?;
-        let lo = hex_val(chunk[1])?;
-        out[i] = (hi << 4) | lo;
+    let mut out = [0; N];
+    for (byte, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        *byte = (hex_val(pair[0])? << 4) | hex_val(pair[1])?;
     }
     Some(out)
 }
@@ -186,27 +147,130 @@ fn hex_val(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    const FORMATS: [ObjectFormat; 2] = [ObjectFormat::Sha1, ObjectFormat::Sha256];
+
+    #[test]
+    fn in_memory_lookup_matches_all_digits_and_deduplicates_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ids");
+        for format in FORMATS {
+            let id = "ab".repeat(format.hex_len() / 2);
+            let different_suffix = format!("{}c", &id[..id.len() - 1]);
+            std::fs::write(
+                &path,
+                format!(" # comment\n\t{id}\r\n{}\n", id.to_uppercase()),
+            )
+            .unwrap();
+            let lookup = StripShaLookup::from_path(&path, format).unwrap();
+            let count = match &lookup {
+                StripShaLookup::Sha1(SortedIds::InMemory(ids)) => ids.len(),
+                StripShaLookup::Sha256(SortedIds::InMemory(ids)) => ids.len(),
+                _ => panic!("expected in-memory lookup"),
+            };
+            assert_eq!(count, 1);
+            assert!(lookup.contains_hex(id.as_bytes()).unwrap());
+            assert!(lookup.contains_hex(id.to_uppercase().as_bytes()).unwrap());
+            assert!(!lookup.contains_hex(different_suffix.as_bytes()).unwrap());
+        }
+    }
+
+    #[test]
+    fn empty_or_comment_only_list_disables_lookup() {
+        assert!(!StripShaLookup::empty().contains_hex(b"").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ids");
+        for input in ["", "  \n\t # only a comment\r\n"] {
+            std::fs::write(&path, input).unwrap();
+            for format in FORMATS {
+                let lookup = StripShaLookup::from_path(&path, format).unwrap();
+                assert!(matches!(lookup, StripShaLookup::Empty));
+                assert!(!lookup.contains_hex(b"").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn repository_format_controls_the_entire_list_and_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ids");
+        for format in FORMATS {
+            let other = FORMATS.into_iter().find(|f| *f != format).unwrap();
+            let id = "a".repeat(format.hex_len());
+            std::fs::write(&path, &id).unwrap();
+            assert!(StripShaLookup::from_path(&path, other).is_err());
+            let lookup = StripShaLookup::from_path(&path, format).unwrap();
+            for invalid in [
+                String::new(),
+                "a".repeat(other.hex_len()),
+                "g".repeat(format.hex_len()),
+            ] {
+                let err = lookup.contains_hex(invalid.as_bytes()).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_and_mixed_lists_report_line_without_echoing_rule_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ids");
+        for format in FORMATS {
+            let width = format.hex_len();
+            let valid = "a".repeat(width);
+            let other = FORMATS.into_iter().find(|f| *f != format).unwrap();
+            for invalid in [
+                "z".repeat(width),
+                "c".repeat(width - 1),
+                "c".repeat(width + 1),
+                "b".repeat(other.hex_len()),
+            ] {
+                std::fs::write(&path, format!("# comment\n{valid}\n{invalid}\n")).unwrap();
+                let err = StripShaLookup::from_path(&path, format)
+                    .err()
+                    .expect("invalid ID");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                assert!(err.to_string().contains("line 3"));
+                assert!(!err.to_string().contains(&invalid));
+            }
+        }
+    }
+
     #[test]
     fn large_list_uses_sorted_lookup_and_removes_its_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("ids");
-        let mut writer = std::io::BufWriter::new(File::create(&list).unwrap());
-        for id in (0..=STRIP_SHA_ON_DISK_THRESHOLD).rev() {
-            writeln!(writer, "{id:040x}").unwrap();
+        for format in FORMATS {
+            let width = format.hex_len();
+            let mut writer = std::io::BufWriter::new(File::create(&list).unwrap());
+            for id in (0..=STRIP_SHA_ON_DISK_THRESHOLD).rev() {
+                writeln!(writer, "{id:0width$x}").unwrap();
+            }
+            writeln!(writer, "{:0width$X}", 127).unwrap();
+            writer.flush().unwrap();
+            let lookup = StripShaLookup::from_path(&list, format).unwrap();
+            let file = match &lookup {
+                StripShaLookup::Sha1(SortedIds::OnDisk { file, .. })
+                | StripShaLookup::Sha256(SortedIds::OnDisk { file, .. }) => file,
+                _ => panic!("expected on-disk lookup"),
+            };
+            let path = file.borrow().path().to_owned();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                ((STRIP_SHA_ON_DISK_THRESHOLD + 1) * width / 2) as u64
+            );
+            for id in [0, 127, STRIP_SHA_ON_DISK_THRESHOLD] {
+                assert!(lookup
+                    .contains_hex(format!("{id:0width$X}").as_bytes())
+                    .unwrap());
+            }
+            assert!(!lookup.contains_hex(&vec![b'f'; width]).unwrap());
+            file.borrow().as_file().set_len(0).unwrap();
+            assert_eq!(
+                lookup.contains_hex(&vec![b'0'; width]).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            drop(lookup);
+            assert!(!path.exists());
         }
-        writer.flush().unwrap();
-        let lookup = StripShaLookup::from_path(&list).unwrap();
-        let StripShaLookup::OnDisk(file) = &lookup else {
-            panic!("expected on-disk lookup");
-        };
-        let path = file.path.clone();
-        for id in [0, 127, STRIP_SHA_ON_DISK_THRESHOLD] {
-            assert!(lookup
-                .contains_hex(format!("{id:040X}").as_bytes())
-                .unwrap());
-        }
-        assert!(!lookup.contains_hex(&[b'f'; SHA_HEX_LEN]).unwrap());
-        drop(lookup);
-        assert!(!path.exists());
     }
 }

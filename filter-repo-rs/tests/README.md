@@ -10,7 +10,7 @@ Layout
 - `architecture.rs` — dependency checks for [argument parsing, preflight and rewrite adapters](../../docs/rewrite-architecture.md)
 - `backup.rs` — bundle scope, source and target separation, and failures before migration (see Windows note)
 - `blobs.rs` — core max-blob-size checks
-- `blobs_more.rs` — extended blob-size scenarios and edge cases
+- `blobs_more.rs` — object size limits, partial inventory, fallback, malformed responses and child exit status
 - `detect_secrets.rs` — draft output, custom rules, concurrent pipe handling and interrupted scans
 - `errors.rs` — invalid inputs and graceful error handling
 - `finalize_failures.rs` — Git and artifact failures, worktree state and skipped cleanup
@@ -21,6 +21,8 @@ Layout
 - `messages.rs` — commit/tag message rewriting and short-hash remapping
 - `merge.rs` — merge/parent deduplication when branches are pruned
 - `multi_feature.rs` — combined flags (paths/renames/size/invert) interactions
+- `no_data_gate.rs` — CLI and library validation and automatic export optimization
+- `object_format.rs` — SHA-1 and SHA-256 detection, filters, maps, messages and format mismatches
 - `paths.rs` — path selection, globs, regex, quoting behavior
 - `performance.rs` — larger data set timings and scaling smoke checks
 - `platform.rs` — cross‑platform path, Unicode, line endings, permissions
@@ -28,6 +30,9 @@ Layout
 - `rename.rs` — branch and tag renames (HEAD tracking)
 - `replace.rs` — replace-text content filters
 - `reports.rs` — human report counters and samples
+- `repository_paths.rs` — relative paths, repeated rewrites, isolated marks and linked files
+- `rule_preparation.rs` — invalid inputs cannot create backups, fetch or migrate refs
+- `sanity_quick.rs` — early exits, failed Git probes, whitespace filenames and bare clones
 - `rewrite_golden.rs` — fixed Git history, exact commit/ref maps, HEAD, tree and report statistics
 - `sensitive.rs` — sensitive/partial modes vs remotes
 - `stream.rs` — custom fast-export stream overrides

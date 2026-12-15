@@ -311,6 +311,60 @@ fn real_rewrite_restricts_both_refs_and_preserves_historical_same_prefix_file() 
 }
 
 #[test]
+fn library_revision_selection_preserves_the_same_refs_and_origin_as_the_cli() {
+    let main = "refs/heads/main";
+    let topic = "refs/heads/topic";
+    for refs in [&[main][..], &[main, topic][..]] {
+        let root = fixture();
+        let cli_repo = root.path().join("clone");
+        let library_repo = root.path().join("library");
+        git(
+            root.path(),
+            &["clone", "--no-local", "-q", "seed", "library"],
+        );
+        if refs.contains(&topic) {
+            for repo in [&cli_repo, &library_repo] {
+                git(repo, &["branch", "topic", "origin/topic"]);
+            }
+        }
+        let remotes = [
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/remotes",
+        ];
+        let before = git(&library_repo, &remotes);
+        assert!(before.contains("refs/remotes/origin/control "));
+
+        let mut args = vec!["--path-rename", "docs/:renamed/"];
+        for name in refs {
+            args.extend(["--ref", *name]);
+        }
+        cli(&cli_repo, &args, 0);
+        let opts = filter_repo_rs::Options {
+            source: library_repo.clone(),
+            target: library_repo.clone(),
+            refs: refs.iter().map(|name| name.to_string()).collect(),
+            path_renames: vec![(b"docs/".to_vec(), b"renamed/".to_vec())],
+            ..Default::default()
+        };
+        filter_repo_rs::run(&opts).unwrap();
+
+        assert_eq!(git(&library_repo, &["remote"]).trim(), "origin");
+        assert_eq!(git(&library_repo, &remotes), before);
+        assert_eq!(
+            git(&library_repo, &["show-ref"]),
+            git(&cli_repo, &["show-ref"])
+        );
+        for name in refs {
+            assert_eq!(
+                git(&library_repo, &["show", &format!("{name}:renamed/name")]),
+                "v2"
+            );
+        }
+    }
+}
+
+#[test]
 fn malformed_scope_is_an_error_never_a_fallback_or_a_miss() {
     let root = fixture();
     let repo = root.path().join("clone");

@@ -73,6 +73,9 @@ impl Default for AnalyzeConfig {
 pub struct Options {
     pub source: PathBuf,
     pub target: PathBuf,
+    /// Revisions to export. Any selection other than the default `["--all"]`
+    /// implies a partial rewrite, skipping origin migration and removal.
+    /// Set `partial` explicitly for the equivalent of CLI `--refs --all`.
     pub refs: Vec<String>,
     pub date_order: bool,
     pub no_data: bool,
@@ -199,6 +202,7 @@ fn guard_debug(flag: &str, debug_mode: bool) -> Result<(), FilterRepoError> {
 }
 
 fn validate_options(opts: &Options) -> Result<(), FilterRepoError> {
+    opts.validate_blob_inputs()?;
     if opts.refs.is_empty() || opts.refs.iter().any(|r| !valid_ref_argument(r)) {
         return Err(FilterRepoError::invalid_options(
             "expected at least one non-empty ref or --all",
@@ -244,6 +248,22 @@ fn validate_options(opts: &Options) -> Result<(), FilterRepoError> {
 }
 
 impl Options {
+    // Direct library callers can select revisions without going through
+    // the CLI parser. Only the default all-refs scope may be full.
+    fn is_partial_rewrite(&self) -> bool {
+        self.partial || self.refs != ["--all"]
+    }
+
+    // Called both by argument resolution and by direct library users.
+    fn validate_blob_inputs(&self) -> Result<(), FilterRepoError> {
+        if self.no_data && self.replace_text_file.is_some() {
+            return Err(FilterRepoError::invalid_options(
+                "--no-data cannot be combined with --replace-text because replacement requires blob contents",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn ref_policy(&self) -> RefPolicy {
         RefPolicy {
             tag_rename: self.tag_rename.clone(),
@@ -325,7 +345,7 @@ impl Options {
             },
             scope: RefScope {
                 refs: self.refs.clone(),
-                partial: self.partial,
+                partial: self.is_partial_rewrite(),
                 sensitive: self.sensitive,
                 no_fetch: self.no_fetch,
             },
@@ -462,6 +482,32 @@ mod tests {
         );
         assert!(plan.safety_policy.dry_run);
         assert!(plan.safety_policy.force);
+    }
+
+    #[test]
+    fn partial_scope_preserves_explicit_policies_and_the_default_all_refs_scope() {
+        let default = Options::default().to_rewrite_plan().unwrap();
+        assert_eq!(default.scope.refs, ["--all"]);
+        assert!(!default.scope.partial);
+        for (refs, explicit) in [
+            (vec!["--all".into()], true),
+            (vec!["refs/heads/main".into()], false),
+            (vec!["main".into(), "topic".into()], false),
+            (vec!["--all".into(), "^topic".into()], false),
+        ] {
+            let opts = Options {
+                refs,
+                partial: explicit,
+                cleanup: CleanupMode::Standard,
+                sensitive: true,
+                no_fetch: true,
+                ..Options::default()
+            };
+            let plan = opts.to_rewrite_plan().unwrap();
+            assert_eq!(plan.scope.refs, opts.refs);
+            assert!(plan.scope.partial && plan.scope.sensitive && plan.scope.no_fetch);
+            assert_eq!(plan.safety_policy.cleanup, CleanupPolicy::Standard);
+        }
     }
 
     #[test]

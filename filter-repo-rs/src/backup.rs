@@ -54,6 +54,7 @@ pub(crate) fn create_backup(
         }
         None => {
             let dest = git_dir.join("filter-repo");
+            crate::artifacts::validate_directory(&dest)?;
             fs::create_dir_all(&dest)?;
             dest.join(&bundle_name)
         }
@@ -71,7 +72,9 @@ pub(crate) fn create_backup(
         .arg(source)
         .arg("bundle")
         .arg("create")
-        .arg(&bundle_path)
+        // Git changes cwd to the source. Preserve the user-facing path but
+        // pass Git the same absolute location used by our filesystem calls.
+        .arg(std::path::absolute(&bundle_path)?)
         .args(refs)
         .status()
         .map_err(|e| io::Error::other(format!("failed to run git bundle create: {e}")))?;

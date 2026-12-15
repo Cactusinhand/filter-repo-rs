@@ -1,18 +1,26 @@
 //! Size filtering for objects referenced by ID (e.g. fast-export --no-data).
-use std::collections::HashSet;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
-use crate::gitutil::{format_child_stderr, join_reader, spawn_reader, ChildGuard};
+use crate::gitutil::ChildGuard;
+use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::ports::{BlobSizes, EventSink, RewriteEvent};
 
+// Cache only explicit observations. Oversized IDs alone cannot distinguish a
+// small object from an object omitted by --batch-all-objects (e.g. a partial
+// clone). Bound the cache independently of repository size, and reuse one
+// persistent Git process for any IDs that did not fit.
+const MAX_CACHED_BLOBS: usize = 65_536;
+// 64 hex digits, type, decimal size, separators and CRLF fit comfortably.
+const MAX_SIZE_RECORD: u64 = 128;
+
 pub(crate) struct BlobSizeTracker<'a> {
-    events: EventSink<'a>,
+    events: Option<EventSink<'a>>,
     source: PathBuf,
     max_blob_size: Option<usize>,
-    oversize: HashSet<Vec<u8>>,
-    prefetch_ok: bool,
+    oversize: HashMap<Box<[u8]>, bool>,
     batch: Option<BatchCat>,
 }
 
@@ -24,11 +32,10 @@ impl<'a> BlobSizeTracker<'a> {
         events: EventSink<'a>,
     ) -> Self {
         let mut tracker = Self {
-            events,
+            events: (!quiet).then_some(events),
             source: source.to_path_buf(),
             max_blob_size,
-            oversize: HashSet::new(),
-            prefetch_ok: false,
+            oversize: HashMap::new(),
             batch: None,
         };
         if let Some(max) = max_blob_size {
@@ -68,14 +75,14 @@ impl<'a> BlobSizeTracker<'a> {
             .take()
             .ok_or_else(|| io::Error::other("missing stdout for cat-file batch"))?;
         self.batch = Some(BatchCat {
-            _child: child,
+            child,
             stdin: BufWriter::new(stdin),
             stdout: BufReader::new(stdout),
         });
         Ok(())
     }
 
-    fn query_size_via_batch(&mut self, sha: &[u8]) -> io::Result<usize> {
+    fn query_size_via_batch(&mut self, sha: &[u8]) -> io::Result<u64> {
         self.ensure_batch()?;
         let batch = self
             .batch
@@ -85,28 +92,26 @@ impl<'a> BlobSizeTracker<'a> {
         batch.stdin.write_all(sha)?;
         batch.stdin.write_all(b"\n")?;
         batch.stdin.flush()?;
-        // Read one line: "<sha> <type> <size>"
-        let mut line = Vec::with_capacity(64);
-        batch.stdout.read_until(b'\n', &mut line)?;
-        // Trim CRLF
-        while line.last().copied() == Some(b'\n') || line.last().copied() == Some(b'\r') {
-            line.pop();
+        let mut line = Vec::with_capacity(MAX_SIZE_RECORD as usize);
+        batch
+            .stdout
+            .by_ref()
+            .take(MAX_SIZE_RECORD)
+            .read_until(b'\n', &mut line)?;
+        let (oid, kind, size) = parse_object(&line).inspect_err(|error| {
+            if let Some(events) = self
+                .events
+                .filter(|_| error.kind() == io::ErrorKind::InvalidData)
+            {
+                events(RewriteEvent::InvalidBlobSize(sha.to_vec()));
+            }
+        })?;
+        if !oid.eq_ignore_ascii_case(sha) || kind != b"blob" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "git cat-file response does not match the requested blob",
+            ));
         }
-        let mut it = line.split(|b| *b == b' ');
-        let _sha_out = it.next();
-        let kind = it.next().unwrap_or(b"");
-        if kind != b"blob" {
-            // Non-blob objects are not counted towards size limits
-            return Ok(0);
-        }
-        let size_bytes = it.next().unwrap_or(b"0");
-        let size = std::str::from_utf8(size_bytes)
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or_else(|| {
-                (self.events)(RewriteEvent::InvalidBlobSize(sha.to_vec()));
-                0
-            });
         Ok(size)
     }
 
@@ -118,7 +123,8 @@ impl<'a> BlobSizeTracker<'a> {
             .arg("--batch-all-objects")
             .arg("--batch-check=%(objectname) %(objecttype) %(objectsize)")
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            // Git diagnostics can contain remote URLs or object contents.
+            .stderr(Stdio::null());
         let mut child = ChildGuard::new(
             cmd.spawn()
                 .map_err(|e| io::Error::other(format!("failed to run git cat-file batch: {e}")))?,
@@ -128,68 +134,45 @@ impl<'a> BlobSizeTracker<'a> {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("missing stdout from git cat-file batch"))?;
-        let stderr = child
-            .child_mut()
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("missing stderr from git cat-file batch"))?;
-        let stderr_reader = spawn_reader(stderr);
-        let status = self
-            .read_oversize(BufReader::new(stdout), max)
-            .and_then(|_| child.wait());
-        // If reading or waiting failed, stop the process before joining its stderr reader.
-        drop(child);
-        let stderr_buf = join_reader(stderr_reader, "git cat-file batch stderr");
-        let status = status?;
-        let stderr_buf = stderr_buf?;
+        self.read_oversize(BufReader::new(stdout), max)?;
+        let status = child.wait()?;
         if !status.success() {
             return Err(io::Error::other(format!(
-                "git cat-file batch failed: {}",
-                format_child_stderr(&stderr_buf)
+                "git cat-file batch failed: {status}"
             )));
         }
-        self.prefetch_ok = true;
+        Ok(())
+    }
+
+    fn cache(&mut self, oid: &[u8], oversize: bool) -> io::Result<()> {
+        if let Some(&cached) = self.oversize.get(oid) {
+            if cached != oversize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "conflicting git cat-file size records",
+                ));
+            }
+        } else if self.oversize.len() < MAX_CACHED_BLOBS {
+            self.oversize.insert(oid.into(), oversize);
+        }
         Ok(())
     }
 
     fn read_oversize(&mut self, mut reader: impl BufRead, max: usize) -> io::Result<()> {
-        let mut line = Vec::with_capacity(128);
+        let mut line = Vec::with_capacity(MAX_SIZE_RECORD as usize);
         loop {
             line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
+            if reader
+                .by_ref()
+                .take(MAX_SIZE_RECORD)
+                .read_until(b'\n', &mut line)?
+                == 0
+            {
                 break;
             }
-            if line.ends_with(b"\n") {
-                line.pop();
-                if line.ends_with(b"\r") {
-                    line.pop();
-                }
-            }
-            if line.is_empty() {
-                continue;
-            }
-            let mut it = line.split(|b| *b == b' ');
-            let sha = match it.next() {
-                Some(s) if !s.is_empty() => s,
-                _ => continue,
-            };
-            let kind = match it.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            if kind != b"blob" {
-                continue;
-            }
-            let size_bytes = match it.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let size = std::str::from_utf8(size_bytes)
-                .ok()
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if size > max {
-                self.oversize.insert(sha.to_vec());
+            let (oid, kind, size) = parse_object(&line)?;
+            if kind == b"blob" {
+                self.cache(oid, size > max as u64)?;
             }
         }
         Ok(())
@@ -197,31 +180,103 @@ impl<'a> BlobSizeTracker<'a> {
 }
 
 impl BlobSizes for BlobSizeTracker<'_> {
-    fn is_oversize(&mut self, sha: &[u8]) -> bool {
+    fn is_oversize(&mut self, sha: &[u8]) -> io::Result<bool> {
         let max = match self.max_blob_size {
             Some(m) => m,
-            None => return false,
+            None => return Ok(false),
         };
-        if self.oversize.contains(sha) {
-            return true;
+        if let Some(&oversize) = self.oversize.get(sha) {
+            return Ok(oversize);
         }
-        if self.prefetch_ok {
-            return false;
+        let size = self.query_size_via_batch(sha).map_err(size_error)?;
+        let oversize = size > max as u64;
+        self.cache(sha, oversize)?;
+        Ok(oversize)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some(batch) = self.batch.take() {
+            batch.finish().map_err(size_error)?;
         }
-        let size = self.query_size_via_batch(sha).unwrap_or_default();
-        if size > max {
-            self.oversize.insert(sha.to_vec());
-            true
-        } else {
-            false
-        }
+        Ok(())
     }
 }
 
+fn size_error(e: io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!("failed to query blob size with git cat-file: {e}"),
+    )
+}
+
+/// Git's machine-readable format is `<oid> <type> <decimal size>\n`.
+/// Never echo malformed output, which may contain repository content.
+fn parse_object(line: &[u8]) -> io::Result<(&[u8], &[u8], u64)> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid git cat-file size record",
+        )
+    };
+    let line = line.strip_suffix(b"\n").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "incomplete git cat-file size record",
+        )
+    })?;
+    let mut fields = line
+        .strip_suffix(b"\r")
+        .unwrap_or(line)
+        .split(|b| *b == b' ');
+    let oid = fields.next().ok_or_else(invalid)?;
+    if ObjectFormat::from_hex(oid).is_none() {
+        return Err(invalid());
+    }
+    let kind = fields.next().ok_or_else(invalid)?;
+    if kind == b"missing" {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "git cat-file reported a missing object",
+        ));
+    }
+    if !matches!(kind, b"blob" | b"commit" | b"tree" | b"tag") {
+        return Err(invalid());
+    }
+    let size = fields.next().ok_or_else(invalid)?;
+    if fields.next().is_some() || !size.iter().all(u8::is_ascii_digit) {
+        return Err(invalid());
+    }
+    let size = std::str::from_utf8(size)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(invalid)?;
+    Ok((oid, kind, size))
+}
+
 struct BatchCat {
-    _child: ChildGuard,
+    child: ChildGuard,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+}
+
+impl BatchCat {
+    fn finish(mut self) -> io::Result<()> {
+        // Each query flushed its request and consumed one line. Closing input
+        // lets Git exit. Any extra response is a protocol error, so stop the
+        // producer with ChildGuard instead of waiting with a full pipe.
+        drop(self.stdin);
+        if !self.stdout.fill_buf()?.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected extra git cat-file response",
+            ));
+        }
+        let status = self.child.wait()?;
+        if !status.success() {
+            return Err(io::Error::other(format!("batch exited with {status}")));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -254,12 +309,46 @@ mod tests {
     }
 
     #[test]
+    fn disabled_size_filter_does_not_query_the_repository() {
+        let dir = TempDir::new().unwrap();
+        let mut tracker = BlobSizeTracker::new(&dir.path().join("missing"), None, false, &|_| {
+            panic!("disabled size filter attempted to prefetch");
+        });
+        assert!(!tracker.is_oversize(&[b'a'; 40]).unwrap());
+        tracker.finish().unwrap();
+    }
+
+    #[test]
+    fn size_inventory_accepts_both_id_widths_and_strictly_numeric_sizes() {
+        for width in [40, 64] {
+            let oid = "b".repeat(width);
+            for kind in ["blob", "tree", "commit", "tag"] {
+                let line = format!("{oid} {kind} 18446744073709551615\r\n");
+                assert_eq!(
+                    parse_object(line.as_bytes()).unwrap(),
+                    (oid.as_bytes(), kind.as_bytes(), u64::MAX)
+                );
+            }
+            let line = format!("{oid} blob 0\n");
+            assert_eq!(parse_object(line.as_bytes()).unwrap().2, 0);
+            for invalid in ["", "-1", "+1", "NaN", "1 trailing", "18446744073709551616"] {
+                let line = format!("{oid} blob {invalid}\n");
+                let err = parse_object(line.as_bytes()).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(!err.to_string().contains(&oid));
+            }
+        }
+    }
+
+    #[test]
     fn test_blob_size_tracker_empty_repo() {
         let repo = TempDir::new().unwrap();
         git(repo.path(), &["init", "--bare"]);
         let mut tracker = BlobSizeTracker::new(repo.path(), Some(1024), false, &|_| {});
-        assert!(tracker.prefetch_ok);
-        assert!(!tracker.is_oversize(b"0000000000000000000000000000000000000000"));
+        assert!(tracker.oversize.is_empty());
+        assert!(tracker
+            .is_oversize(b"0000000000000000000000000000000000000000")
+            .is_err());
     }
 
     #[test]
@@ -268,13 +357,14 @@ mod tests {
         let repo = dir.path().join("source");
         // Start without a repository so prefetch fails and the cache really is empty.
         let mut tracker = BlobSizeTracker::new(&repo, Some(1024), true, &|_| {});
-        assert!(!tracker.prefetch_ok);
+        assert!(tracker.oversize.is_empty());
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init"]);
         let large = store_blob(&repo, 8192);
         let at_limit = store_blob(&repo, 1024);
-        assert!(tracker.is_oversize(&large));
-        assert!(!tracker.is_oversize(&at_limit));
+        assert!(tracker.is_oversize(&large).unwrap());
+        assert!(!tracker.is_oversize(&at_limit).unwrap());
+        tracker.finish().unwrap();
     }
 
     #[test]
@@ -284,9 +374,8 @@ mod tests {
         let large = store_blob(repo.path(), 4096);
         let small = store_blob(repo.path(), 5);
         let mut tracker = BlobSizeTracker::new(repo.path(), Some(2048), false, &|_| {});
-        assert!(tracker.prefetch_ok);
-        assert!(tracker.is_oversize(&large));
-        assert!(!tracker.is_oversize(&small));
+        assert!(tracker.is_oversize(&large).unwrap());
+        assert!(!tracker.is_oversize(&small).unwrap());
         assert!(tracker.batch.is_none());
     }
 
@@ -298,8 +387,10 @@ mod tests {
             let record = |event| events.borrow_mut().push(event);
             let mut tracker =
                 BlobSizeTracker::new(&dir.path().join("missing"), Some(100), quiet, &record);
-            assert!(!tracker.prefetch_ok);
-            assert!(!tracker.is_oversize(b"0000000000000000000000000000000000000000"));
+            assert!(tracker.oversize.is_empty());
+            assert!(tracker
+                .is_oversize(b"0000000000000000000000000000000000000000")
+                .is_err());
             if quiet {
                 assert!(events.borrow().is_empty());
             } else {

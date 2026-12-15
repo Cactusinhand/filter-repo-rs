@@ -4,6 +4,7 @@ use std::process::{ChildStdin, ChildStdout, Command};
 
 use crate::gitutil::stage_error;
 use crate::gitutil::ChildGuard;
+use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::ports::{ImportChannel, RewriteSession, RewriteStreams};
 
 pub(crate) struct GitRewriteSession {
@@ -169,9 +170,13 @@ impl ImportChannel for GitImportChannel {
             } else {
                 &line[..]
             };
-            if oid.iter().all(u8::is_ascii_hexdigit) {
-                return Ok(Some(oid.to_ascii_lowercase()));
+            if ObjectFormat::from_hex(oid).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid get-mark object ID",
+                ));
             }
+            return Ok(Some(oid.to_ascii_lowercase()));
         }
     }
 }

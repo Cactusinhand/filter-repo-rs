@@ -226,7 +226,10 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                 },
                 HelpOption {
                     name: "--no-data".to_string(),
-                    description: vec!["Do not include blob data in fast-export".to_string()],
+                    description: vec![
+                        "Do not include blob data in fast-export".to_string(),
+                        "Incompatible with --replace-text.".to_string(),
+                    ],
                 },
             ],
         },
@@ -280,7 +283,9 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                 },
                 HelpOption {
                     name: "--strip-blobs-with-ids FILE".to_string(),
-                    description: vec!["Drop blobs by 40-hex id (one per line)".to_string()],
+                    description: vec![
+                        "Drop blobs by full ID (40 or 64 hex digits, one per line)".to_string()
+                    ],
                 },
             ],
         },

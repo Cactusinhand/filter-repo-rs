@@ -10,6 +10,7 @@ categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 filter-repo-core = { version = "=0.1.0", path = "../filter-repo-core" }
+tempfile = "3.10"
 regex = "1"
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,7 +32,6 @@ bench = false
 
 [dev-dependencies]
 aho-corasick = "1.1"
-tempfile = "3.8"
 filetime = "0.2"
 criterion = { version = "0.5", features = ["html_reports"] }
 

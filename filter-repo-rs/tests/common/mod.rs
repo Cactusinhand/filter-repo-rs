@@ -181,6 +181,25 @@ fn main() {
         line.push(b'\n');
         let _ = file.write_all(&line);
     }
+    if let Ok(pattern) = env::var("FRRS_SPY_MATCH") {
+        let mut command = &fields[1..];
+        while command.len() >= 2 && matches!(command[0].as_str(), "-C" | "-c") {
+            command = &command[2..];
+        }
+        if command.join(" ").starts_with(&pattern) {
+            let response = env::var("FRRS_SPY_OUTPUT").unwrap_or_default();
+            if args.iter().any(|arg| arg == "fast-import") {
+                std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+                if !response.is_empty() {
+                    let path = command.iter().find_map(|arg| arg.strip_prefix("--export-marks=")).unwrap();
+                    std::fs::write(path, &response).unwrap();
+                }
+            } else {
+                std::io::stdout().write_all(response.as_bytes()).unwrap();
+            }
+            std::process::exit(env::var("FRRS_SPY_STATUS").unwrap().parse().unwrap());
+        }
+    }
     let status = Command::new(real_git).args(&args).status();
     match status {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
@@ -283,21 +302,49 @@ pub fn find_git_command<'a>(commands: &'a [Vec<String>], name: &str) -> Option<&
 
 #[allow(dead_code)]
 pub fn run_cli_with_git_spy(repo: &Path, extra_args: &[&str]) -> (Output, Vec<GitInvocation>) {
+    run_spy(repo, extra_args, None, true)
+}
+
+#[allow(dead_code)]
+pub fn run_cli_in_repo_with_git_spy(
+    repo: &Path,
+    extra_args: &[&str],
+) -> (Output, Vec<GitInvocation>) {
+    run_spy(repo, extra_args, None, false)
+}
+
+/// Intercept a specific Git operation only in this CLI child.
+#[allow(dead_code)]
+pub fn run_cli_with_git_fault(
+    repo: &Path,
+    extra_args: &[&str],
+    match_args: &str,
+    code: i32,
+    stdout: &str,
+) -> (Output, Vec<GitInvocation>) {
+    run_spy(repo, extra_args, Some((match_args, code, stdout)), true)
+}
+
+fn run_spy(
+    repo: &Path,
+    extra_args: &[&str],
+    fault: Option<(&str, i32, &str)>,
+    explicit_paths: bool,
+) -> (Output, Vec<GitInvocation>) {
     let spy = ensure_git_spy();
     let log_path = next_log_path(&spy.bin_dir);
     if log_path.exists() {
         let _ = fs::remove_file(&log_path);
     }
     let repo_abs = canonicalize_for_git(repo);
-    let repo_str = repo_abs.to_string_lossy().to_string();
     let mut cmd = cli_command();
-    let cwd = repo_abs
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_abs.clone());
-    cmd.current_dir(cwd);
-    cmd.arg("--source").arg(&repo_str);
-    cmd.arg("--target").arg(&repo_str);
+    if explicit_paths {
+        cmd.current_dir(repo_abs.parent().unwrap_or(&repo_abs));
+        cmd.arg("--source").arg(&repo_abs);
+        cmd.arg("--target").arg(&repo_abs);
+    } else {
+        cmd.current_dir(&repo_abs);
+    }
     for arg in extra_args {
         cmd.arg(arg);
     }
@@ -308,6 +355,12 @@ pub fn run_cli_with_git_spy(repo: &Path, extra_args: &[&str]) -> (Output, Vec<Gi
     cmd.env("PATH", joined);
     cmd.env("FRRS_REAL_GIT", &spy.real_git);
     cmd.env("FRRS_GIT_LOG", &log_path);
+    cmd.env_remove("FRRS_SPY_MATCH");
+    if let Some((pattern, status, output)) = fault {
+        cmd.env("FRRS_SPY_MATCH", pattern)
+            .env("FRRS_SPY_STATUS", status.to_string())
+            .env("FRRS_SPY_OUTPUT", output);
+    }
     let output = cmd.output().expect("run filter-repo-rs with git spy");
     let invocations = parse_git_invocations(&log_path);
     (output, invocations)

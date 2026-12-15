@@ -16,6 +16,7 @@ pub mod identity;
 pub mod inspection;
 mod limits;
 pub mod message;
+pub mod object_id;
 pub mod pathutil;
 pub mod plan;
 pub mod ports;

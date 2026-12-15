@@ -28,6 +28,8 @@ Repeat `--refs` for each revision. Omitting the flag selects all refs. Path matc
 
 - Start each job in a new clone. A normal full rewrite removes `origin`. Partial rewrites may leave other refs pointing to old history.
 - Filter previews leave rewrite maps and markers untouched. Optional reports use `.git/filter-repo/preview/`.
+- Leave out `--no-data` when using `--replace-text`. Store one full blob ID per line for `--strip-blobs-with-ids`, matching the repository format. Use the same object format for both repositories.
+- Rust callers selecting specific `Options.refs` get a partial rewrite. The default `["--all"]` means a full rewrite unless `partial` is set.
 - Only `--dump-streams` writes raw debug exports. They can contain removed data. Inspect reports, old exports, backups and detection drafts before sharing.
 - Stop on any failure. Some refs may already have changed. There is no automatic rollback or push.
 

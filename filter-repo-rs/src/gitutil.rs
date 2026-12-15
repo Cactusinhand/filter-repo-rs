@@ -5,6 +5,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 
 use colored::*;
+use filter_repo_core::object_id::ObjectFormat;
 
 pub(crate) fn stage_error(stage: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{stage} failed: {err}"))
@@ -262,6 +263,8 @@ pub fn probe_git_capabilities() -> io::Result<GitCapabilities> {
     ))
 }
 
+/// Resolve Git's answer against the repository, keeping paths relative to
+/// the caller when possible. Make file arguments absolute before using -C.
 pub fn git_dir(repo: &Path) -> io::Result<PathBuf> {
     let out = Command::new("git")
         .arg("-C")
@@ -278,13 +281,59 @@ pub fn git_dir(repo: &Path) -> io::Result<PathBuf> {
             repo
         )));
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let p = PathBuf::from(&s);
-    if p.is_absolute() {
-        Ok(p)
-    } else {
-        // Make relative .git paths absolute to the repo directory
-        Ok(repo.join(p))
+    // Trim only the record terminator. Spaces and non-UTF-8 bytes can be
+    // part of a Unix directory name and must never select a different path.
+    let raw = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+    #[cfg(windows)]
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid git --git-dir response",
+        ));
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(raw))
+    };
+    #[cfg(not(unix))]
+    let path = Path::new(
+        std::str::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+    );
+    let resolved = repo.join(path);
+    if !resolved.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a Git directory",
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Ask for the storage format, including in an empty target repository.
+/// Older Git versions echo an unrecognised rev-parse option verbatim.
+pub(crate) fn object_format(repo: &Path) -> io::Result<ObjectFormat> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--show-object-format"])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            "git could not determine the repository object format",
+        ));
+    }
+    let response = String::from_utf8_lossy(&output.stdout);
+    match response.trim_end() {
+        "sha1" => Ok(ObjectFormat::Sha1),
+        "sha256" => Ok(ObjectFormat::Sha256),
+        // Git predating --show-object-format supports only SHA-1.
+        "--show-object-format" => Ok(ObjectFormat::Sha1),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported Git object format",
+        )),
     }
 }
 
@@ -334,12 +383,16 @@ pub fn get_all_refs(repo_path: &Path) -> io::Result<HashMap<String, String>> {
     let output_str = String::from_utf8_lossy(&output.stdout);
 
     for line in output_str.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            let refname = parts[0].to_string();
-            let hash = parts[1].to_string();
-            refs.insert(refname, hash);
-        }
+        let (name, oid) = line
+            .split_once(' ')
+            .filter(|(name, oid)| name.starts_with("refs/") && valid_object_id(oid))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid git for-each-ref response",
+                )
+            })?;
+        refs.insert(name.to_owned(), oid.to_owned());
     }
 
     Ok(refs)
@@ -378,7 +431,18 @@ pub fn is_bare_repository(repo_path: &Path) -> io::Result<bool> {
     let result = String::from_utf8_lossy(&output.stdout)
         .trim()
         .to_lowercase();
-    Ok(result == "true")
+    match result.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid git --is-bare-repository response",
+        )),
+    }
+}
+
+fn valid_object_id(oid: &str) -> bool {
+    ObjectFormat::from_hex(oid.as_bytes()).is_some()
 }
 
 /// Get reflog entries for a specific reference
@@ -395,6 +459,24 @@ pub fn is_bare_repository(repo_path: &Path) -> io::Result<bool> {
 ///
 /// Returns a vector of reflog entry hashes, or empty vector if no reflog exists.
 pub fn get_reflog_entries(repo_path: &Path, refname: &str) -> io::Result<Vec<String>> {
+    let result = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["reflog", "exists", refname])
+        .output()?;
+    match result.status.code() {
+        Some(0) => read_existing_reflog(repo_path, refname),
+        Some(1) if result.stderr.is_empty() => Ok(Vec::new()),
+        _ => Err(io::Error::other(format!(
+            "git reflog exists failed: {}",
+            result.status
+        ))),
+    }
+}
+
+/// Preflight has already enumerated this log. A disappearing or unreadable
+/// entry cannot establish freshness, even if the public lookup allows absence.
+pub(crate) fn read_existing_reflog(repo_path: &Path, refname: &str) -> io::Result<Vec<String>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_path)
@@ -407,18 +489,26 @@ pub fn get_reflog_entries(repo_path: &Path, refname: &str) -> io::Result<Vec<Str
         .output()?;
 
     if !output.status.success() {
-        // Reflog might not exist, return empty vector
-        return Ok(Vec::new());
+        return Err(io::Error::other(format!(
+            "git reflog show failed: {}",
+            output.status
+        )));
     }
 
     let output_str = String::from_utf8_lossy(&output.stdout);
-    let entries: Vec<String> = output_str
+    output_str
         .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| line.trim().to_string())
-        .collect();
-
-    Ok(entries)
+        .map(|oid| {
+            if valid_object_id(oid) {
+                Ok(oid.to_owned())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid git reflog show response",
+                ))
+            }
+        })
+        .collect()
 }
 
 /// List all reflogs in the repository
@@ -437,7 +527,7 @@ pub fn list_all_reflogs(repo_path: &Path) -> io::Result<Vec<String>> {
     let git_dir = git_dir(repo_path)?;
     let logs_dir = git_dir.join("logs").join("refs");
 
-    if !logs_dir.exists() {
+    if !metadata_directory_exists(&logs_dir)? {
         return Ok(Vec::new());
     }
 
@@ -447,19 +537,29 @@ pub fn list_all_reflogs(repo_path: &Path) -> io::Result<Vec<String>> {
     Ok(reflogs)
 }
 
+// Missing metadata directories are expected in a new repository. Other
+// failures must not be confused with an empty inventory.
+fn metadata_directory_exists(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Expected a Git metadata directory at {}", path.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Recursively collect reflog names from the logs directory
 fn collect_reflogs(dir: &Path, prefix: &str, reflogs: &mut Vec<String>) -> io::Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
-        if path.is_dir() {
+        if entry.file_type()?.is_dir() {
             let new_prefix = format!("{}/{}", prefix, name_str);
             collect_reflogs(&path, &new_prefix, reflogs)?;
         } else {
@@ -536,7 +636,7 @@ pub fn get_replace_refs(repo_path: &Path) -> io::Result<HashSet<String>> {
     let git_dir = git_dir(repo_path)?;
     let replace_dir = git_dir.join("refs").join("replace");
 
-    if !replace_dir.exists() {
+    if !metadata_directory_exists(&replace_dir)? {
         return Ok(HashSet::new());
     }
 
@@ -548,15 +648,11 @@ pub fn get_replace_refs(repo_path: &Path) -> io::Result<HashSet<String>> {
 
 /// Recursively collect replace reference object IDs
 fn collect_replace_refs(dir: &Path, replace_refs: &mut HashSet<String>) -> io::Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_dir() {
+        if entry.file_type()?.is_dir() {
             collect_replace_refs(&path, replace_refs)?;
         } else {
             let name = entry.file_name();

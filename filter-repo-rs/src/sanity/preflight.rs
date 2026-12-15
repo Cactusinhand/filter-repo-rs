@@ -102,7 +102,13 @@ pub(super) fn run(
     })?;
     check(Check::Remotes, &|| checks::remotes(repo.remotes()?))?;
     check(Check::Stash, &|| checks::stash(repo.has_stash()?))?;
-    check(Check::Tracked, &|| repo.worktree()?.validate())?;
+    check(Check::Tracked, &|| {
+        if ctx.is_bare {
+            Ok(())
+        } else {
+            repo.worktree()?.validate()
+        }
+    })?;
     check(Check::Untracked, &|| {
         if ctx.is_bare {
             Ok(())
@@ -117,9 +123,7 @@ pub(super) fn run(
 }
 
 fn early_worktree(repo: &impl Repository) -> Outcome {
-    // A failed fast probe falls back to the normal checks. The snapshot
-    // later requires a definitive answer about repository type.
-    if repo.is_bare().unwrap_or(false) {
+    if repo.is_bare()? {
         return Ok(());
     }
     repo.worktree()?.validate()?;

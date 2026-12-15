@@ -27,6 +27,7 @@ enum Fault {
     Finish,
     Publication(&'static str),
     MissingMark,
+    FailedSizeBatch,
 }
 
 #[derive(Default, Clone)]
@@ -185,14 +186,26 @@ impl HistorySource for Memory {
     }
 
     fn blob_sizes<'a>(&self, _: Option<usize>, _: EventSink<'a>) -> Box<dyn BlobSizes + 'a> {
-        Box::new(Sizes)
+        Box::new(Sizes {
+            fail_on_finish: self.fault == Fault::FailedSizeBatch,
+        })
     }
 }
 
-struct Sizes;
+struct Sizes {
+    fail_on_finish: bool,
+}
 impl BlobSizes for Sizes {
-    fn is_oversize(&mut self, sha: &[u8]) -> bool {
-        sha == [b'b'; 40]
+    fn is_oversize(&mut self, sha: &[u8]) -> io::Result<bool> {
+        Ok(sha == [b'b'; 40])
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if self.fail_on_finish {
+            Err(io::Error::other("size batch failed"))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -217,6 +230,10 @@ impl ArtifactStore for Memory {
             return Ok(TargetMarks::new());
         }
         Ok([(2, vec![b'f'; 40].into())].into())
+    }
+
+    fn publish_marks(&self) -> io::Result<()> {
+        self.record("publish_marks")
     }
 
     fn write_maps(&self, commits: &CommitMap, refs: &RefMap) -> io::Result<()> {
@@ -320,7 +337,16 @@ M 100644 :1 app/a\n\nreset refs/tags/v1\nfrom :2\ndone\n";
     assert_eq!(
         *memory.stages.borrow(),
         [
-            "dumps", "open", "finish", "marks", "snapshot", "head", "maps", "reset", "report",
+            "dumps",
+            "open",
+            "finish",
+            "marks",
+            "publish_marks",
+            "snapshot",
+            "head",
+            "maps",
+            "reset",
+            "report",
             "origin"
         ]
     );
@@ -363,6 +389,52 @@ M 100644 cccccccccccccccccccccccccccccccccccccccc private\n\ndone\n",
         .0
         .borrow()
         .ends_with(b"D big\nD private\n\ndone\n"));
+}
+
+#[test]
+fn gitlinks_never_use_the_blob_size_or_exclusion_lookup() {
+    let memory = Memory {
+        input: b"commit refs/heads/main\nmark :1\ndata 0\n\
+M 160000 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb external\n\
+M 160000 cccccccccccccccccccccccccccccccccccccccc other\n\ndone\n",
+        ..Default::default()
+    };
+    let mut plan = plan();
+    plan.path_policy.paths.clear();
+    plan.blob_policy.max_size = Some(100);
+    let summary = execute(&plan, memory.ports(), None).unwrap().summary;
+    assert_eq!((summary.stripped_by_size, summary.stripped_by_sha), (0, 0));
+    assert_eq!(memory.imported.0.borrow().as_slice(), memory.input);
+}
+
+#[test]
+fn batch_failure_never_sends_the_importers_done_command() {
+    let memory = Memory {
+        input: HISTORY,
+        fault: Fault::FailedSizeBatch,
+        ..Default::default()
+    };
+    let mut plan = plan();
+    plan.blob_policy.max_size = Some(100);
+    plan.output_policy.dump_streams = true;
+    let error = execute(&plan, memory.ports(), None).unwrap_err();
+    assert_eq!(error.to_string(), "size batch failed");
+    assert_eq!(memory.stages.take(), ["dumps", "open", "abort"]);
+    assert!(!memory.imported.0.borrow().ends_with(b"done\n"));
+    assert!(!memory.filtered.0.borrow().ends_with(b"done\n"));
+}
+
+#[test]
+fn a_malformed_raw_id_cannot_bypass_the_size_policy() {
+    let memory = Memory {
+        input: b"commit refs/heads/main\nmark :2\ndata 0\nM 100644 abcdef1234 src/large\n\ndone\n",
+        ..Default::default()
+    };
+    let mut plan = plan();
+    plan.blob_policy.max_size = Some(100);
+    let error = execute(&plan, memory.ports(), None).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(memory.stages.take(), ["open", "abort"]);
 }
 
 #[test]
@@ -410,8 +482,19 @@ fn rename_plan() -> RewritePlan {
 #[test]
 fn publication_stops_at_the_first_failed_stage() {
     let sequence = [
-        "open", "finish", "marks", "snapshot", "refs", "head", "set_head", "maps", "reset",
-        "report", "origin", "gc",
+        "open",
+        "finish",
+        "marks",
+        "publish_marks",
+        "snapshot",
+        "refs",
+        "head",
+        "set_head",
+        "maps",
+        "reset",
+        "report",
+        "origin",
+        "gc",
     ];
     for (idx, stage) in sequence.iter().enumerate().skip(2) {
         let memory = Memory {
@@ -422,6 +505,7 @@ fn publication_stops_at_the_first_failed_stage() {
         let err = execute(&rename_plan(), memory.ports(), None).unwrap_err();
         let expected = match *stage {
             "marks" => Stage::ReadMarks,
+            "publish_marks" => Stage::PublishMarks,
             "snapshot" | "refs" => Stage::UpdateRefs,
             "head" | "set_head" => Stage::UpdateHead,
             "maps" => Stage::WriteMaps,
@@ -489,6 +573,7 @@ fn partial_and_sensitive_preserve_origin_even_with_explicit_cleanup() {
                 "open",
                 "finish",
                 "marks",
+                "publish_marks",
                 "snapshot",
                 "head",
                 "maps",
@@ -583,6 +668,47 @@ fn reset_targets_use_marks_and_hex_locally_and_look_up_only_named_revisions() {
 }
 
 #[test]
+fn inline_payloads_follow_the_selected_destination_and_stay_in_frame() {
+    let memory = Memory {
+        input: b"commit refs/heads/main\nmark :2\ndata 0\n\
+M 100644 inline ignored/a\ndata 5\nABCDE\
+M 100644 inline ignored/b\ndata 2\nxx\
+M 100644 inline \"src/big file\"\ndata 5\n12345\
+M 100644 inline src/file two\ndata 3\nab\n\
+D src/file three\n\ndone\n",
+        ..Default::default()
+    };
+    let mut plan = plan();
+    plan.blob_policy.max_size = Some(3);
+    let result = execute(&plan, memory.ports(), None).unwrap();
+    assert_eq!(
+        memory.imported.0.borrow().as_slice(),
+        b"commit refs/heads/main\nmark :2\ndata 0\n\
+D \"app/big file\"\nM 100644 inline \"app/file two\"\ndata 3\nab\n\
+D \"app/file three\"\n\ndone\n"
+    );
+    assert_eq!(result.summary.stripped_by_size, 1);
+    plan.output_policy.preview_json = true;
+    plan.safety_policy.dry_run = true;
+    let counts = execute(&plan, memory.ports(), None)
+        .unwrap()
+        .preview
+        .unwrap();
+    assert_eq!((counts.total, counts.selected), (5, 3));
+}
+
+#[test]
+fn missing_inline_payload_aborts_even_if_path_is_excluded() {
+    let memory = Memory {
+        input: b"commit refs/heads/main\nmark :2\ndata 0\nM 100644 inline ignored/file\ndone\n",
+        ..Default::default()
+    };
+    let err = execute(&plan(), memory.ports(), None).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(memory.stages.take(), ["open", "abort"]);
+}
+
+#[test]
 fn prepared_policies_rewrite_blob_inline_commit_and_tag_in_one_pass() {
     let memory = Memory {
         input: b"blob\nmark :1\ndata 3\nX\0\n\
@@ -616,7 +742,7 @@ reset refs/heads/main\nfrom :2\ndone\n",
         memory.imported.0.borrow().as_slice(),
         b"blob\nmark :1\ndata 4\nZb\0\ncommit refs/heads/next\nmark :2\n\
 author Jamie <j@example.org> 52 +0100\ncommitter J <j@example.org> 52 +0100\ndata 9\nreview-7\n\
-M 100644 :1 app/keep\nM 100644 inline app/inline\ndata 4\nk$b\nD src/large\n\n\
+M 100644 :1 app/keep\nM 100644 inline app/inline\ndata 4\nk$b\nD app/large\n\n\
 tag release/1\nfrom :2\ndata 9\nreview-7\nreset refs/heads/next\ndone\n"
     );
     assert_eq!(result.statistics.refs_rewritten, 2);
@@ -654,7 +780,7 @@ fn run_with_repository(
             RewriteEvent::Completed => "completed",
         });
     };
-    crate::application::run(&mut plan, memory, &events, |plan, events| {
+    crate::application::run(&plan, memory, &events, |plan, events| {
         memory.record("prepare").at(Stage::Prepare)?;
         let ports = RewritePorts {
             events,
@@ -760,6 +886,7 @@ fn failures_stop_at_the_first_error_and_only_writes_warn_about_partial_results()
         "open",
         "finish",
         "marks",
+        "publish_marks",
         "snapshot",
         "refs",
         "head",

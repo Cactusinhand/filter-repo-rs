@@ -6,6 +6,7 @@ use std::path::Path;
 
 use filter_repo_core::identity;
 use filter_repo_core::message::ShortHashMapper;
+use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::plan::{BlobPolicy, IdentityPolicy, MessagePolicy, RewritePlan};
 
 use crate::strip_ids::StripShaLookup;
@@ -21,12 +22,12 @@ pub(crate) struct RuleFiles<'a> {
 }
 
 impl RuleFiles<'_> {
-    /// Keep the original error precedence and load each file just once, before
-    /// opening either dump or spawning the exporter and importer.
+    /// Snapshot and compile each input once before any repository writes.
     pub(crate) fn load(
         self,
         plan: &mut RewritePlan,
         debug_dir: &Path,
+        format: ObjectFormat,
     ) -> io::Result<(Option<ShortHashMapper>, StripShaLookup)> {
         if let Some(path) = self.message {
             plan.message_policy = load_rules(path, "--replace-message", MessagePolicy::from_bytes)?;
@@ -51,7 +52,7 @@ impl RuleFiles<'_> {
                 .transpose()?,
         };
         let strip_ids = match self.strip_ids {
-            Some(path) => StripShaLookup::from_path(path).map_err(|e| {
+            Some(path) => StripShaLookup::from_path(path, format).map_err(|e| {
                 io::Error::other(format!("failed to load --strip-blobs-with-ids: {e}"))
             })?,
             None => StripShaLookup::empty(),

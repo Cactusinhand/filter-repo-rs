@@ -9,6 +9,8 @@ use std::io::{Read, Write};
 use aho_corasick::AhoCorasick;
 use regex::bytes::{Captures, NoExpand, Regex, RegexBuilder};
 
+use crate::object_id::ObjectFormat;
+
 /// Commit and annotated-tag messages share the same literal and regex rules.
 /// The short-hash mapping evolves as the importer assigns object IDs.
 #[derive(Default)]
@@ -215,7 +217,15 @@ impl MessageReplacer {
 
 const MIN_SHORT_HASH_LEN: usize = 7;
 
-const NULL_OID: &[u8] = b"0000000000000000000000000000000000000000";
+// Old maps may pair different object formats. Both fields must still be
+// complete IDs so malformed records cannot shadow genuine prefixes.
+fn valid_mapping(old: &[u8], new: &[u8]) -> bool {
+    ObjectFormat::from_hex(old).is_some() && ObjectFormat::from_hex(new).is_some()
+}
+
+fn mapped_oid(new: &[u8]) -> Option<Vec<u8>> {
+    (!new.iter().all(|&byte| byte == b'0')).then(|| new.to_ascii_lowercase())
+}
 
 pub struct ShortHashMapper {
     lookup: HashMap<Vec<u8>, Option<Vec<u8>>>,
@@ -228,49 +238,31 @@ impl ShortHashMapper {
     pub fn from_reader(mut rdr: impl BufRead) -> io::Result<Option<Self>> {
         let mut lookup: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
         let mut prefix_index: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
-        let mut line = Vec::with_capacity(128);
-        let mut has_any = false;
+        let mut line = Vec::with_capacity(2 * ObjectFormat::Sha256.hex_len() + 3);
         while rdr.read_until(b'\n', &mut line)? > 0 {
             while line.last().copied() == Some(b'\n') || line.last().copied() == Some(b'\r') {
                 line.pop();
             }
-            if line.is_empty() {
-                line.clear();
-                continue;
-            }
             let mut parts = line.splitn(2, |&b| b == b' ');
-            let old = match parts.next() {
-                Some(v) if !v.is_empty() => v,
-                _ => {
-                    line.clear();
-                    continue;
+            if let (Some(old), Some(new)) = (parts.next(), parts.next()) {
+                if valid_mapping(old, new) {
+                    lookup.insert(old.to_ascii_lowercase(), mapped_oid(new));
                 }
-            };
-            let new = match parts.next() {
-                Some(v) if !v.is_empty() => v,
-                _ => {
-                    line.clear();
-                    continue;
-                }
-            };
-            let old_norm = old.to_ascii_lowercase();
-            let new_entry = if new == NULL_OID {
-                None
-            } else {
-                Some(new.to_ascii_lowercase())
-            };
-            prefix_index
-                .entry(old_norm[..MIN_SHORT_HASH_LEN.min(old_norm.len())].to_vec())
-                .or_default()
-                .push(old_norm.clone());
-            lookup.insert(old_norm, new_entry);
-            has_any = true;
+            }
             line.clear();
         }
-        if !has_any {
+        if lookup.is_empty() {
             return Ok(None);
         }
-        let regex = RegexBuilder::new(r"(?i)\b[0-9a-f]{7,40}\b")
+        for old in lookup.keys() {
+            prefix_index
+                .entry(old[..MIN_SHORT_HASH_LEN].to_vec())
+                .or_default()
+                .push(old.clone());
+        }
+        let max_len = ObjectFormat::Sha256.hex_len();
+        let pattern = format!(r"(?i)\b[0-9a-f]{{{MIN_SHORT_HASH_LEN},{max_len}}}\b");
+        let regex = RegexBuilder::new(&pattern)
             .size_limit(10 << 20)
             .dfa_size_limit(10 << 20)
             .build()
@@ -302,48 +294,41 @@ impl ShortHashMapper {
         if let Some(entry) = cache.get(&key) {
             return entry.clone();
         }
-        let resolved = if candidate.len() == 40 {
-            self.lookup.get(&key).cloned().flatten()
+        // A 40-digit token can name a SHA-1 object or abbreviate SHA-256.
+        // A full record (including a pruned commit) always takes precedence.
+        let resolved = if let Some(exact) = self.lookup.get(&key) {
+            exact.clone()
         } else {
-            self.lookup_prefix(&key, candidate.len())
+            self.lookup_prefix(&key)
         };
         cache.insert(key, resolved.clone());
         resolved
     }
 
     pub fn update_mapping(&mut self, old_full: &[u8], new_full: &[u8]) {
-        if old_full.is_empty() || new_full.is_empty() {
+        if !valid_mapping(old_full, new_full) {
             return;
         }
         let old_norm = old_full.to_ascii_lowercase();
-        let new_norm = new_full.to_ascii_lowercase();
-        let prefix_len = MIN_SHORT_HASH_LEN.min(old_norm.len());
-        let prefix = old_norm[..prefix_len].to_vec();
-        let entry = self.prefix_index.entry(prefix).or_default();
-        if !entry.iter().any(|existing| existing == &old_norm) {
-            entry.push(old_norm.clone());
+        if !self.lookup.contains_key(&old_norm) {
+            self.prefix_index
+                .entry(old_norm[..MIN_SHORT_HASH_LEN].to_vec())
+                .or_default()
+                .push(old_norm.clone());
         }
-        self.lookup.insert(old_norm, Some(new_norm));
-        self.cache.borrow_mut().clear();
+        self.lookup.insert(old_norm, mapped_oid(new_full));
+        self.cache.get_mut().clear();
     }
 
-    fn lookup_prefix(&self, short: &[u8], orig_len: usize) -> Option<Vec<u8>> {
-        if short.len() < MIN_SHORT_HASH_LEN {
-            return None;
-        }
-        let key = short[..MIN_SHORT_HASH_LEN].to_vec();
-        let entries = self.prefix_index.get(&key)?;
-        let mut matches_iter = entries
-            .iter()
-            .filter(|full| full.len() >= orig_len && &full[..orig_len] == short);
+    fn lookup_prefix(&self, short: &[u8]) -> Option<Vec<u8>> {
+        let entries = self.prefix_index.get(short.get(..MIN_SHORT_HASH_LEN)?)?;
+        let mut matches_iter = entries.iter().filter(|full| full.starts_with(short));
         let full_old = matches_iter.next()?;
         if matches_iter.next().is_some() {
             return None;
         }
-        match self.lookup.get(full_old) {
-            Some(Some(new_full)) => Some(new_full[..orig_len].to_vec()),
-            _ => None,
-        }
+        let new_full = self.lookup.get(full_old)?.as_ref()?;
+        Some(new_full.get(..short.len())?.to_vec())
     }
 }
 
@@ -558,6 +543,102 @@ mod tests {
     }
 
     #[test]
+    fn short_hash_mapper_rewrites_sha256_full_ids_and_unique_prefixes_at_original_width() {
+        let old = "a".repeat(64);
+        let new = "B".repeat(64);
+        let map = format!("{old} {new}\r\n");
+        let mapper = ShortHashMapper::from_reader(map.as_bytes())
+            .unwrap()
+            .unwrap();
+        for width in [64, 63, 41, 40, 12, 7] {
+            let input = format!("see [{}]", "A".repeat(width));
+            let expected = format!("see [{}]", "b".repeat(width));
+            assert_eq!(
+                mapper.rewrite(input.into_bytes()),
+                expected.as_bytes(),
+                "width {width}"
+            );
+        }
+        for untouched in [
+            "a".repeat(6),
+            "a".repeat(65),
+            format!("_{old}"),
+            format!("{old}g"),
+        ] {
+            assert_eq!(
+                mapper.rewrite(untouched.as_bytes().to_vec()),
+                untouched.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn short_hash_mapper_preserves_pruned_sha256_ids_and_treats_shared_prefixes_as_ambiguous() {
+        let first = "1".repeat(64);
+        let second = format!("{}2", "1".repeat(63));
+        let removed = "3".repeat(64);
+        let null = "0".repeat(64);
+        let map = format!(
+            "{first} {}\n{second} {null}\n{removed} {null}\n",
+            "a".repeat(64)
+        );
+        let mut mapper = ShortHashMapper::from_reader(map.as_bytes())
+            .unwrap()
+            .unwrap();
+        let unchanged = format!(
+            "{} {} {second} {removed} 3333333",
+            &first[..40],
+            &first[..63]
+        );
+        assert_eq!(
+            mapper.rewrite(unchanged.as_bytes().to_vec()),
+            unchanged.as_bytes()
+        );
+        assert_eq!(mapper.rewrite(first.as_bytes().to_vec()), vec![b'a'; 64]);
+        mapper.update_mapping(removed.as_bytes(), &[b'B'; 64]);
+        assert_eq!(mapper.rewrite(b"3333333".to_vec()), b"bbbbbbb");
+        mapper.update_mapping(removed.as_bytes(), null.as_bytes());
+        assert_eq!(mapper.rewrite(b"3333333".to_vec()), b"3333333");
+    }
+
+    #[test]
+    fn short_hash_mapper_uses_exact_ids_before_prefixes_in_mixed_maps() {
+        let sha1 = "a".repeat(40);
+        let sha256 = "a".repeat(64);
+        let map = format!("{sha1} {}\n{sha256} {}\n", "c".repeat(64), "d".repeat(40));
+        let mapper = ShortHashMapper::from_reader(map.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapper.rewrite(sha1.into_bytes()), vec![b'c'; 64]);
+        assert_eq!(mapper.rewrite(sha256.into_bytes()), vec![b'd'; 40]);
+        assert_eq!(mapper.rewrite(vec![b'a'; 7]), vec![b'a'; 7]);
+        // The destination cannot represent an abbreviation wider than its full ID.
+        assert_eq!(mapper.rewrite(vec![b'a'; 41]), vec![b'a'; 41]);
+    }
+
+    #[test]
+    fn short_hash_mapper_ignores_invalid_rows_and_updates_without_losing_valid_mappings() {
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let invalid = format!(
+            "{old} short\n{old} {}\n{} {new}\n{old} {new} extra\n",
+            "z".repeat(64),
+            "a".repeat(63),
+        );
+        assert!(ShortHashMapper::from_reader(invalid.as_bytes())
+            .unwrap()
+            .is_none());
+        let map = format!("{old} {new}\n{invalid}");
+        let mut mapper = ShortHashMapper::from_reader(map.as_bytes())
+            .unwrap()
+            .unwrap();
+        mapper.update_mapping(old.as_bytes(), b"bad");
+        mapper.update_mapping(&[b'a'; 50], new.as_bytes());
+        assert_eq!(mapper.rewrite(b"aaaaaaa".to_vec()), b"bbbbbbb");
+        assert_eq!(mapper.rewrite(old.into_bytes()), new.as_bytes());
+    }
+
+    #[test]
     fn short_hash_mapper_rewrites_full_and_unique_short_hashes() {
         let old_a = hex40(b'a');
         let new_b = hex40(b'b');
@@ -567,7 +648,7 @@ mod tests {
             String::from_utf8_lossy(&old_a),
             String::from_utf8_lossy(&new_b),
             String::from_utf8_lossy(&old_c),
-            String::from_utf8_lossy(NULL_OID),
+            "0".repeat(40),
         );
         let mapper = ShortHashMapper::from_reader(map.as_bytes())
             .expect("load map")

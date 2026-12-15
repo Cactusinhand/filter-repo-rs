@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Preflight stops when required Git checks fail or their responses are malformed. It preserves whitespace-only filenames and skips worktree file checks in bare repositories.
+- Relative source and target paths now resolve consistently for backups and importer marks. Rewrites use a private marks file and validate it before replacing the previous one.
+- Size filtering verifies uncached objects with Git and aborts on unresolved sizes, even in quiet mode. Gitlinks are excluded from blob lookups.
+- The CLI and library reject `--no-data` with `--replace-text`, including during preview.
+- Filtering out a blob update removes the selected destination after renaming. Excluded paths cannot delete another path's destination.
+- Detection, size filters, ID lists, commit maps and message references handle SHA-256 as well as SHA-1. Mixed source and target formats are rejected.
+- External rules and export settings are checked before backups, sensitive fetches or ref migration.
+- Setting `Options.refs` to specific revisions now implies partial mode, preserving `origin` and its tracking refs just as the CLI does.
+
 ## [1.1.0] - 2026-12-13
 
 Preview path filters in scripts before rewriting Git history. Run this in an independent clone to see how many changes on local `main` touch `data/` and how many pass the inverted filter.

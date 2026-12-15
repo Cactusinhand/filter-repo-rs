@@ -4,7 +4,9 @@ use std::io::{self, Write};
 
 use crate::blob::{BlobPolicy, BlobRewrite, Suppression};
 use crate::commit_policy::{self as commit, Commit};
+use crate::file_changes::{handle_file_change_with_policy, modify_fields};
 use crate::message::ShortHashMapper;
+use crate::object_id::ObjectFormat;
 use crate::plan::{
     PathCompatStats, PathPolicy, Preview, RefChanges, RewritePlan, RewriteResult,
     RewriteStatistics, StreamSummary,
@@ -214,7 +216,7 @@ struct BlobTracker {
 
 impl BlobTracker {
     fn finish(mut self) -> StreamSummary {
-        self.summary.stripped_by_size = self.by_size.count();
+        self.summary.stripped_by_size += self.by_size.count();
         self.summary.stripped_by_sha = self.by_id.count();
         self.summary.modified = self.modified_marks.len() + self.modified_inline.len();
         self.summary
@@ -260,11 +262,14 @@ impl BlobTracker {
             }
             return Ok(by_size || by_id);
         }
-        if id.len() != 40 || !id.iter().all(u8::is_ascii_hexdigit) {
-            return Ok(false);
+        if ObjectFormat::from_hex(id).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid blob object ID in export",
+            ));
         }
         let by_id = lookups.strip_ids.contains_hex(id)?;
-        let by_size = lookups.sizes.is_oversize(id);
+        let by_size = lookups.sizes.is_oversize(id)?;
         if by_id {
             self.by_id.ids.insert(id.to_vec());
         }
@@ -300,47 +305,14 @@ impl BlobLookups<'_> {
     }
 }
 
-fn replace_with_deletion(
-    commit: &mut Commit,
-    path: &[u8],
-    paths: &PathPolicy,
-    stats: &mut PathCompatStats,
-) -> io::Result<()> {
-    let decoded = crate::pathutil::decode_fast_export_path_bytes(path);
-    let (encoded, event) =
-        crate::pathutil::encode_path_for_fi_with_policy(&decoded, paths.path_compat_policy)
-            .map_err(io::Error::other)?;
-    if let Some(event) = event {
-        record_path_compat_event(stats, event);
-    }
-    if let Some(encoded) = encoded {
-        commit.push_change(b"D ");
-        commit.header.extend_from_slice(&encoded);
-        commit.header.push(b'\n');
-    }
+/// Reuse the selected, renamed, fast-import encoded destination. Passing the
+/// destination through the policy again could rename it a second time.
+fn delete_destination(commit: &mut Commit, change: &[u8]) -> io::Result<()> {
+    let (_, _, destination) = modify_fields(change)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid modify record"))?;
+    commit.push_change(b"D ");
+    commit.header.extend_from_slice(destination);
     Ok(())
-}
-
-struct PendingInline {
-    offset: usize,
-    path: Vec<u8>,
-}
-
-fn parse_commit_m_line_id_and_path(line: &[u8]) -> (&[u8], &[u8]) {
-    let mut i = 2;
-    while i < line.len() && line[i] != b' ' {
-        i += 1;
-    }
-    if i < line.len() {
-        i += 1;
-    }
-    let id_start = i;
-    while i < line.len() && line[i] != b' ' {
-        i += 1;
-    }
-    let id_end = i;
-    let path_start = if i < line.len() { i + 1 } else { line.len() };
-    (&line[id_start..id_end], &line[path_start..])
 }
 
 /// Process a single change or header; commit boundaries are handled by the
@@ -350,7 +322,6 @@ struct CommitContext<'a> {
     blobs: BlobTracker,
     lookups: BlobLookups<'a>,
     preview: Option<Preview>,
-    inline: Option<PendingInline>,
 }
 
 impl CommitContext<'_> {
@@ -368,45 +339,47 @@ impl CommitContext<'_> {
 
         if line.starts_with(b"data ") {
             let payload = input.read_data(line)?;
-            if let Some(pending) = self.inline.take() {
-                return self.inline_data(commit, pending, payload);
-            }
             let message = self.plan.message_policy.rewrite(payload, mapper);
             return write_data(&mut commit.header, &message);
         }
-        if line.starts_with(b"M ") {
-            let (id, path) = parse_commit_m_line_id_and_path(line);
-            if id == b"inline" {
-                self.inline = Some(PendingInline {
-                    offset: commit.header.len(),
-                    path: path.strip_suffix(b"\n").unwrap_or(path).to_vec(),
-                });
-            } else if self.blobs.suppress_reference(id, path, &mut self.lookups)? {
-                return replace_with_deletion(
-                    commit,
-                    path,
-                    paths,
-                    &mut self.blobs.summary.path_compat,
-                );
-            }
+        if !matches!(line, [b'M' | b'D' | b'C' | b'R', b' ', ..] | b"deleteall\n") {
+            let header = self
+                .plan
+                .identity_policy
+                .rewrite(line, self.plan.date_policy);
+            commit.push_header(&header);
+            return Ok(());
         }
 
-        let line = self
-            .plan
-            .identity_policy
-            .rewrite(line, self.plan.date_policy);
-        let line = line.as_ref();
-        if matches!(line, [b'M' | b'D' | b'C' | b'R', b' ', ..] | b"deleteall\n") {
-            let outcome = crate::file_changes::handle_file_change_with_policy(line, paths)
-                .map_err(io::Error::other)?;
-            for event in outcome.path_compat_events {
-                record_path_compat_event(&mut self.blobs.summary.path_compat, event);
+        let outcome = handle_file_change_with_policy(line, paths).map_err(io::Error::other)?;
+        for event in outcome.path_compat_events {
+            record_path_compat_event(&mut self.blobs.summary.path_compat, event);
+        }
+        let change = outcome.line.as_deref();
+        if let Some((mode, id, path)) = modify_fields(line) {
+            // An inline payload belongs to this record. Consume it even for
+            // excluded paths, without interpreting it as a commit message.
+            if id == b"inline" {
+                let mut header = Vec::new();
+                input.read_line(&mut header)?;
+                let data = input.read_data(&header)?;
+                if let Some(change) = change {
+                    let path = path.strip_suffix(b"\n").unwrap_or(path);
+                    self.inline_data(commit, change, path, data)?;
+                }
+                return Ok(());
             }
-            if let Some(change) = outcome.line {
-                commit.push_change(&change);
+            // A gitlink names a commit which need not exist locally.
+            if let Some(change) = change {
+                if mode != b"160000"
+                    && self.blobs.suppress_reference(id, path, &mut self.lookups)?
+                {
+                    return delete_destination(commit, change);
+                }
             }
-        } else {
-            commit.push_header(line);
+        }
+        if let Some(change) = change {
+            commit.push_change(change);
         }
         Ok(())
     }
@@ -414,27 +387,23 @@ impl CommitContext<'_> {
     fn inline_data(
         &mut self,
         commit: &mut Commit,
-        pending: PendingInline,
+        change: &[u8],
+        path: &[u8],
         data: Vec<u8>,
     ) -> io::Result<()> {
         let summary = &mut self.blobs.summary;
         match self.plan.blob_policy.rewrite(data, false) {
             BlobRewrite::Drop(_) => {
-                commit.header.truncate(pending.offset);
-                replace_with_deletion(
-                    commit,
-                    &pending.path,
-                    &self.plan.path_policy,
-                    &mut summary.path_compat,
-                )?;
-                add_sample(&mut summary.size_samples, &pending.path);
+                delete_destination(commit, change)?;
+                summary.stripped_by_size += 1;
+                add_sample(&mut summary.size_samples, path);
             }
             BlobRewrite::Keep { data, modified } => {
+                commit.push_change(change);
                 write_data(&mut commit.header, &data)?;
-                commit.has_changes = true;
                 if modified {
-                    add_sample(&mut summary.modified_samples, &pending.path);
-                    self.blobs.modified_inline.insert(pending.path);
+                    add_sample(&mut summary.modified_samples, path);
+                    self.blobs.modified_inline.insert(path.to_vec());
                 }
             }
         }
@@ -500,7 +469,6 @@ pub(crate) fn process(
             sizes: blob_size_tracker,
         },
         preview: plan.output_policy.preview_json.then(Preview::default),
-        inline: None,
     };
     context.blobs.summary.path_compat.policy =
         plan.path_policy.path_compat_policy.as_str().to_string();
@@ -517,6 +485,7 @@ pub(crate) fn process(
     let mut statistics = RewriteStatistics::default();
     let mut line = Vec::with_capacity(8192);
     let mut replay_line: Option<Vec<u8>> = None;
+    let mut done = false;
 
     while !output.broken {
         let current_line = if let Some(replayed) = replay_line.take() {
@@ -528,6 +497,15 @@ pub(crate) fn process(
             line.clone()
         };
 
+        if done {
+            if current_line == b"\n" {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected input after done",
+            ));
+        }
         if matches!(state, ParseState::SkippingTagBlock) {
             if state.consumes_tag_data_header(&current_line) {
                 input.read_data(&current_line)?;
@@ -613,12 +591,7 @@ pub(crate) fn process(
                     output.write_all(&payload)?;
                     ParseState::Idle
                 } else if current_line == b"done\n" {
-                    crate::tag::flush_lightweight_tag_resets(
-                        &mut buffered_tag_resets,
-                        &annotated_tag_refs,
-                        &mut output,
-                    )?;
-                    output.write_all(&current_line)?;
+                    done = true;
                     ParseState::Idle
                 } else if let Some(name) = current_line.strip_prefix(b"reset ") {
                     let name = name.strip_suffix(b"\n").unwrap_or(name);
@@ -728,11 +701,20 @@ pub(crate) fn process(
         };
     }
 
+    // A size provider may fail on exit after returning a valid final row.
+    // Never send the importer's completion command until it has succeeded.
+    // A broken importer takes precedence and is diagnosed by session.finish.
+    if !output.broken {
+        context.lookups.sizes.finish()?;
+    }
     crate::tag::flush_lightweight_tag_resets(
         &mut buffered_tag_resets,
         &annotated_tag_refs,
         &mut output,
     )?;
+    if done {
+        output.write_all(b"done\n")?;
+    }
     Ok(StreamOutcome {
         result: RewriteResult {
             preview: context.preview,

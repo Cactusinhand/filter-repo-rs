@@ -254,3 +254,91 @@ fn multi_feature_performance_with_multiple_filters() {
     let dur = start.elapsed();
     assert!(dur > std::time::Duration::from_millis(0));
 }
+
+// Keep the old version in its original commit but remove it at the point
+// where a filtered blob would otherwise replace it.
+#[test]
+fn suppressed_update_deletes_the_renamed_path_across_commits() {
+    for filter in ["size", "id", "marked"] {
+        let repo = init_repo();
+        let name = "src/item with spaces";
+        write_file(&repo, name, "previous");
+        assert_eq!(run_git(&repo, &["add", "."]).0, 0);
+        assert_eq!(run_git(&repo, &["commit", "-qm", "small"]).0, 0);
+        write_file(&repo, name, &"x".repeat(1024));
+        assert_eq!(run_git(&repo, &["commit", "-qam", "large"]).0, 0);
+        let (code, oid, _) = run_git(&repo, &["rev-parse", "HEAD:src/item with spaces"]);
+        assert_eq!(code, 0);
+        let rules = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            rules.path(),
+            if filter == "id" {
+                oid.as_bytes()
+            } else {
+                b"unused==>other\n"
+            },
+        )
+        .unwrap();
+        let mut cmd = cli_command();
+        cmd.current_dir(&repo).args([
+            "--force",
+            "--path",
+            "src/",
+            "--path-rename",
+            "src/:mid/",
+            "--path-rename",
+            "mid/:out/",
+        ]);
+        match filter {
+            "id" => {
+                cmd.arg("--strip-blobs-with-ids").arg(rules.path());
+            }
+            "size" => {
+                cmd.args(["--max-blob-size", "100"]);
+            }
+            "marked" => {
+                cmd.args(["--max-blob-size", "100", "--replace-text"])
+                    .arg(rules.path());
+            }
+            _ => unreachable!(),
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{filter}: {out:?}");
+        let (code, tree, _) = run_git(&repo, &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert_eq!(code, 0);
+        assert!(tree.is_empty(), "{filter}: {tree}");
+        assert_eq!(
+            run_git(&repo, &["show", "HEAD^:out/item with spaces"]).1,
+            "previous"
+        );
+    }
+}
+
+#[test]
+fn excluded_blob_cannot_delete_another_renamed_file() {
+    let repo = init_repo();
+    write_file(&repo, "src/a", "keep this");
+    assert_eq!(run_git(&repo, &["add", "."]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "kept"]).0, 0);
+    write_file(&repo, "out/a", &"x".repeat(1000));
+    assert_eq!(run_git(&repo, &["add", "."]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "excluded"]).0, 0);
+    let out = cli_command()
+        .current_dir(&repo)
+        .args([
+            "--force",
+            "--path-regex",
+            "^out/",
+            "--invert-paths",
+            "--path-rename",
+            "src/:out/",
+            "--max-blob-size",
+            "100",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let (code, content, err) = run_git(&repo, &["show", "HEAD:out/a"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(content, "keep this");
+}
