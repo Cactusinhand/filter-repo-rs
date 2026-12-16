@@ -13,6 +13,8 @@ pub fn run(opts: &Options) -> FilterRepoResult<()> {
 }
 
 pub(crate) fn generate_report(opts: &Options) -> FilterRepoResult<DetectionReport> {
+    crate::gitutil::require_repository_environment()
+        .map_err(|e| FilterRepoError::detect("checking detection repository", e))?;
     let plan = DetectPlan::new(&opts.detect_patterns).map_err(|err| {
         let source = match err {
             PatternError::Builtin(error) => error,

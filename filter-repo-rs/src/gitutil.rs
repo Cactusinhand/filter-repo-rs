@@ -167,24 +167,6 @@ pub(crate) fn join_optional_reader(
     }
 }
 
-/// Render captured child stderr bytes into a bounded, human-readable summary
-/// for error messages.
-pub(crate) fn format_child_stderr(stderr: &[u8]) -> String {
-    let message = String::from_utf8_lossy(stderr);
-    let trimmed = message.trim();
-    if trimmed.is_empty() {
-        return "no stderr output".to_string();
-    }
-    const MAX_STDERR_CHARS: usize = 4096;
-    let mut chars = trimmed.chars();
-    let summary: String = chars.by_ref().take(MAX_STDERR_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{summary}...")
-    } else {
-        summary
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCapabilities {
     pub fast_export_anonymize_map: bool,

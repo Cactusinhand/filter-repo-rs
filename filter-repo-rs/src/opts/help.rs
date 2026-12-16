@@ -457,7 +457,7 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                     name: "--detect-secrets".to_string(),
                     description: vec![
                         "Detect likely secret values in reachable history".to_string(),
-                        "and write matches to detected-secrets.txt".to_string(),
+                        "and create a private detected-secrets.txt draft, even in dry runs.".to_string(),
                     ],
                 },
                 HelpOption {

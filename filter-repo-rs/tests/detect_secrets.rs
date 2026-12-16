@@ -612,3 +612,449 @@ QWEN_API_KEY={qwen_api_key}\n"
         content
     );
 }
+
+#[test]
+fn detect_never_replaces_a_reviewed_draft_or_a_tracked_path() {
+    let repo = init_repo();
+    let path = repo.join("detected-secrets.txt");
+    let marker = b"review-in-progress\n";
+    std::fs::write(&path, marker).unwrap();
+    for stage in ["untracked", "tracked", "tracked but deleted locally"] {
+        if stage == "tracked" {
+            assert_eq!(run_git(&repo, &["add", "detected-secrets.txt"]).0, 0);
+            assert_eq!(
+                run_git(&repo, &["commit", "-qm", "track existing draft"]).0,
+                0
+            );
+        } else if stage == "tracked but deleted locally" {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let result = cli_command()
+            .current_dir(&repo)
+            .args(["--detect-secrets", "--dry-run", "--force"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{stage}: {result:?}");
+        assert!(result.stdout.is_empty());
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(err.contains("detected-secrets.txt"), "{err}");
+        assert!(!err.contains("review-in-progress"));
+        if stage == "tracked but deleted locally" {
+            assert!(!path.exists());
+        } else {
+            assert_eq!(std::fs::read(&path).unwrap(), marker);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn detect_refuses_links_and_publishes_a_private_draft_once() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let repo = init_repo();
+    let path = repo.join("detected-secrets.txt");
+    let outside = tempfile::tempdir().unwrap();
+    let other = outside.path().join("unrelated");
+    let detect = || {
+        cli_command()
+            .current_dir(&repo)
+            .args(["--detect-secrets", "--dry-run"])
+            .output()
+            .unwrap()
+    };
+    symlink(&other, &path).unwrap();
+    assert!(!detect().status.success());
+    assert!(
+        !other.exists(),
+        "dangling link must not create another file"
+    );
+    std::fs::write(&other, b"private\n").unwrap();
+    assert!(!detect().status.success());
+    assert_eq!(std::fs::read(&other).unwrap(), b"private\n");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::hard_link(&other, &path).unwrap();
+    assert!(!detect().status.success());
+    assert_eq!(std::fs::read(&other).unwrap(), b"private\n");
+    std::fs::remove_file(&path).unwrap();
+
+    assert!(detect().status.success());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+        0
+    );
+    let original = std::fs::read(&path).unwrap();
+    let second = detect();
+    assert!(!second.status.success());
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn detect_scans_large_unicode_and_binary_blobs_without_truncating_matches() {
+    let repo = init_repo();
+    let mut large = vec![b'x'; 3 * 1024 * 1024];
+    large.extend_from_slice(b"\nreview-bloblarge\n");
+    std::fs::write(repo.join("large.txt"), large).unwrap();
+    write_file(
+        &repo,
+        "zh.txt",
+        &format!("{}\nreview-unicode\n", "历史内容测试".repeat(1000)),
+    );
+    std::fs::write(repo.join("binary.bin"), b"\xff\0review-inbinary\0\xaa").unwrap();
+    let lines = (0..540)
+        .map(|i| format!("review-value{i:04}\n"))
+        .collect::<String>();
+    write_file(&repo, "many.txt", &lines);
+    assert_eq!(run_git(&repo, &["add", "."]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "fixture"]).0, 0);
+
+    let out = cli_command()
+        .current_dir(&repo)
+        .args([
+            "--detect-secrets",
+            "--detect-pattern",
+            "(review-[a-z0-9]+)",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let contents = std::fs::read_to_string(repo.join("detected-secrets.txt")).unwrap();
+    for value in [
+        "review-bloblarge",
+        "review-inbinary",
+        "review-unicode",
+        "review-value0539",
+    ] {
+        assert!(
+            contents.contains(&fake_secrets::removed_rule(value)),
+            "missed {value}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(value));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(value));
+    }
+    assert_eq!(
+        contents
+            .lines()
+            .filter(|s| s.ends_with("==>***REMOVED***"))
+            .count(),
+        543
+    );
+}
+
+#[test]
+fn detect_commit_and_tag_messages_can_be_redacted_with_the_reviewed_draft() {
+    let repo = init_repo();
+    write_file(&repo, "note", "review-blobvalue\n");
+    assert_eq!(run_git(&repo, &["add", "."]).0, 0);
+    assert_eq!(
+        run_git(&repo, &["commit", "-qm", "contains review-commitvalue"]).0,
+        0
+    );
+    assert_eq!(
+        run_git(
+            &repo,
+            &["tag", "-a", "release", "-m", "contains review-tagvalue"]
+        )
+        .0,
+        0
+    );
+    let out = cli_command()
+        .current_dir(&repo)
+        .args([
+            "--detect-secrets",
+            "--detect-pattern",
+            "(review-[a-z]+)",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let contents = std::fs::read_to_string(repo.join("detected-secrets.txt")).unwrap();
+    for value in ["review-blobvalue", "review-commitvalue", "review-tagvalue"] {
+        assert!(
+            contents.contains(&fake_secrets::removed_rule(value)),
+            "missed {value}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(value));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(value));
+    }
+    assert!(contents.contains("--replace-message"));
+    assert!(contents.contains("commit message") && contents.contains("tag message"));
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("reviewed.txt");
+    std::fs::write(&rules, contents).unwrap();
+    std::fs::remove_file(repo.join("detected-secrets.txt")).unwrap();
+    let out = cli_command()
+        .current_dir(&repo)
+        .args(["--force", "--replace-text"])
+        .arg(&rules)
+        .arg("--replace-message")
+        .arg(&rules)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for cmd in [
+        &["show", "HEAD:note"][..],
+        &["log", "-1", "--format=%B"],
+        &["cat-file", "-p", "refs/tags/release"],
+    ] {
+        let (code, text, err) = run_git(&repo, cmd);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            text.contains("***REMOVED***") && !text.contains("review-"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn missing_blob_metadata_cannot_be_reported_as_a_complete_scan() {
+    let repo = init_repo();
+    let (code, lines, err) = run_git(&repo, &["rev-list", "--objects", "--all"]);
+    assert_eq!(code, 0, "{err}");
+    let missing: String = lines
+        .lines()
+        .map(|l| format!("{} missing\n", l.split_whitespace().next().unwrap()))
+        .collect();
+    let (out, _) = run_cli_with_git_fault(
+        &repo,
+        &["--detect-secrets", "--dry-run"],
+        "cat-file --batch-check",
+        0,
+        &missing,
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("missing"),
+        "{out:?}"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!repo.join("detected-secrets.txt").exists());
+}
+
+#[test]
+fn detection_uses_a_single_git_batch_per_stage_for_a_long_history() {
+    let repo = init_repo();
+    import_many_plain_text_blobs(&repo, 6000);
+    let (out, log) = run_cli_with_git_spy(&repo, &["--detect-secrets", "--dry-run"]);
+    assert!(out.status.success(), "{out:?}");
+    let commands = git_commands_for_repo(&repo, &log);
+    let n = |op: &str| {
+        commands
+            .iter()
+            .filter(|cmd| cmd.iter().any(|arg| arg.starts_with(op)))
+            .count()
+    };
+    assert_eq!(n("--batch-check="), 1);
+    assert_eq!(n("--batch"), 2);
+    assert_eq!(n("rev-list"), 1);
+    let summary = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        summary.contains("6001 blobs") && summary.contains("2 commit messages"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn over_limit_or_malformed_underlying_objects_stop_before_publication() {
+    let repo = init_repo();
+    let (code, lines, err) = run_git(&repo, &["rev-list", "--objects", "--all"]);
+    assert_eq!(code, 0, "{err}");
+    let mut lines = lines.lines().map(|l| l.split_whitespace().next().unwrap());
+    let oversized = format!(
+        "{} commit 9\n{} tree 16\n{} blob 134217729\n",
+        lines.next().unwrap(),
+        lines.next().unwrap(),
+        lines.next().unwrap()
+    );
+    let (out, _) = run_cli_with_git_fault(
+        &repo,
+        &["--detect-secrets", "--dry-run"],
+        "cat-file --batch-check",
+        0,
+        &oversized,
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("128 MiB"),
+        "{out:?}"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!repo.join("detected-secrets.txt").exists());
+}
+
+#[test]
+fn shallow_history_is_not_reported_as_a_complete_scan() {
+    let src = init_repo();
+    write_file(&src, "next", "next\n");
+    assert_eq!(run_git(&src, &["add", "."]).0, 0);
+    assert_eq!(run_git(&src, &["commit", "-qm", "another"]).0, 0);
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (code, _, err) = run_git(
+        &src,
+        &[
+            "clone",
+            "--quiet",
+            "--no-local",
+            "--depth=1",
+            ".",
+            dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let out = cli_command()
+        .current_dir(dir)
+        .args(["--detect-secrets", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("shallow"));
+    assert!(!dir.join("detected-secrets.txt").exists());
+}
+
+#[test]
+fn detection_draft_cannot_turn_a_match_into_an_executable_rule() {
+    let repo = init_repo();
+    let mark = "regex:reviewdanger";
+    write_file(&repo, "file", &format!("line {mark}\n"));
+    assert_eq!(run_git(&repo, &["add", "."]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "fixture"]).0, 0);
+    let out = cli_command()
+        .current_dir(&repo)
+        .args([
+            "--detect-secrets",
+            "--dry-run",
+            "--detect-pattern",
+            "(regex:review[a-z]+)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("rule"), "{err}");
+    assert!(!err.contains(mark));
+    assert!(out.stdout.is_empty());
+    assert!(!repo.join("detected-secrets.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn detection_cannot_certify_a_missing_payload() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = init_repo();
+    let dir = tempfile::tempdir().unwrap();
+    let git = dir.path().join("git");
+    std::fs::write(
+        &git,
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--batch" ]; then
+    while read -r oid; do printf '%s missing\n' "$oid"; done
+    exit 0
+  fi
+done
+exec "$FRRS_REAL_GIT" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = cli_command();
+    cmd.current_dir(&repo)
+        .args(["--detect-secrets", "--dry-run"])
+        .env("FRRS_REAL_GIT", find_git_on_path());
+    prepend_path(&mut cmd, dir.path());
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("missing") && err.contains("scan blob candidates"),
+        "{err}"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!repo.join("detected-secrets.txt").exists());
+}
+
+#[test]
+fn unrepresentable_binary_capture_cannot_appear_as_a_clean_scan() {
+    let repo = init_repo();
+    std::fs::write(repo.join("bytes"), b"review-raw-\xff\x00").unwrap();
+    assert_eq!(run_git(&repo, &["add", "."]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "binary"]).0, 0);
+    let out = cli_command()
+        .current_dir(&repo)
+        .args([
+            "--detect-secrets",
+            "--dry-run",
+            "--detect-pattern",
+            r"(?-u:(review-raw-\xFF))",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("UTF-8") && !err.contains("review-raw"),
+        "{err}"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!repo.join("detected-secrets.txt").exists());
+}
+
+#[test]
+fn replacement_refs_cannot_hide_an_original_payload_from_detection() {
+    let repo = init_repo();
+    write_file(&repo, "file", "review-obscured\n");
+    assert_eq!(run_git(&repo, &["add", "."]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "add file"]).0, 0);
+    let oid = run_git(&repo, &["rev-parse", "HEAD:file"]).1;
+    let replacement = run_git(&repo, &["rev-parse", "HEAD:README.md"]).1;
+    assert_eq!(
+        run_git(&repo, &["replace", oid.trim(), replacement.trim()]).0,
+        0
+    );
+    assert_eq!(run_git(&repo, &["show", "HEAD:file"]).1, "hello");
+    let out = cli_command()
+        .current_dir(&repo)
+        .args([
+            "--detect-secrets",
+            "--dry-run",
+            "--detect-pattern",
+            "(review-obscured)",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let draft = std::fs::read_to_string(repo.join("detected-secrets.txt")).unwrap();
+    assert!(draft.contains("review-obscured"));
+}
+
+#[test]
+fn detection_cannot_certify_an_empty_inventory_when_a_branch_exists() {
+    let repo = init_repo();
+    let (out, _) = run_cli_with_git_fault(
+        &repo,
+        &["--detect-secrets", "--dry-run"],
+        "rev-list --objects --all",
+        0,
+        "",
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!repo.join("detected-secrets.txt").exists());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn detection_cannot_follow_git_environment_to_another_repository() {
+    let first = init_repo();
+    let second = init_repo();
+    let out = cli_command()
+        .current_dir(&first)
+        .args(["--detect-secrets", "--dry-run"])
+        .env("GIT_DIR", second.join(".git"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!first.join("detected-secrets.txt").exists());
+    assert!(!second.join("detected-secrets.txt").exists());
+}

@@ -1,14 +1,38 @@
 //! Git transport shared by the read-only use cases. Pipe management stays here;
 //! the caller selects which objects need more than their type and size.
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
-use crate::gitutil::{format_child_stderr, join_optional_reader, spawn_reader, ChildGuard};
-use filter_repo_core::inspection::{Inventory, Object, ObjectReader};
+use crate::gitutil::ChildGuard;
+use filter_repo_core::inspection::{Inventory, Object, ObjectReadError, ObjectReader};
 use filter_repo_core::object_id::ObjectFormat;
+
+/// Do not recreate a tracked file deleted from the working tree. On-disk
+/// conflicts, including symlinks, are checked atomically by the draft writer.
+pub(crate) fn require_untracked(repo: &Path, name: &str) -> io::Result<()> {
+    let result = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["ls-files", "--cached", "-z", "--"])
+        .arg(format!(":(icase,literal){name}"))
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(
+            "failed to check the detection draft against the Git index",
+        ));
+    }
+    if !result.stdout.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("refusing to write a detection draft at tracked path {name}"),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -48,27 +72,79 @@ impl Query {
             Self::Contents => "git cat-file --batch",
         }
     }
+}
 
-    fn failure(self, stderr: &[u8]) -> io::Error {
-        match self {
-            Self::Reachable => io::Error::other(format!(
-                "{} failed: {}",
-                self.label(),
-                String::from_utf8_lossy(stderr).trim()
-            )),
-            Self::Metadata | Self::Contents => {
-                let context = match self {
-                    Self::Metadata => "collecting blob metadata",
-                    _ => "scanning blobs",
-                };
-                io::Error::other(format!(
-                    "{} failed while {context}: {}",
-                    self.label(),
-                    format_child_stderr(stderr)
-                ))
-            }
-        }
+// Detection uses Git's unique traversal order. Keep only IDs and paths in
+// private, anonymous files so that working memory is independent of the number
+// of objects and Git never stalls waiting for a full output pipe to drain.
+struct Requests {
+    ids: BufWriter<File>,
+    catalog: BufWriter<File>,
+}
+
+impl Requests {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            ids: BufWriter::new(tempfile::tempfile()?),
+            catalog: BufWriter::new(tempfile::tempfile()?),
+        })
     }
+
+    fn push(&mut self, oid: &str, metadata: &[u8]) -> io::Result<()> {
+        writeln!(self.ids, "{oid}")?;
+        write!(self.catalog, "{oid} ")?;
+        self.catalog.write_all(metadata)?;
+        self.catalog.write_all(b"\n")
+    }
+
+    fn query(
+        self,
+        source: &GitReader<'_>,
+        query: Query,
+        mut handle: impl FnMut(&mut dyn BufRead, &str, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut ids = self.ids.into_inner().map_err(|err| err.into_error())?;
+        ids.rewind()?;
+        let mut catalog = self.catalog.into_inner().map_err(|err| err.into_error())?;
+        catalog.rewind()?;
+        let mut catalog = BufReader::new(catalog);
+        source.with_input(query, Stdio::from(ids), std::iter::empty(), |reader| {
+            let mut line = Vec::new();
+            while catalog.read_until(b'\n', &mut line)? != 0 {
+                let record = line
+                    .strip_suffix(b"\n")
+                    .ok_or_else(|| io::Error::other("incomplete scan catalog"))?;
+                let (oid, rest) = split_object(record)?;
+                handle(reader, oid, rest)?;
+                line.clear();
+            }
+            if !reader.fill_buf()?.is_empty() {
+                return Err(io::Error::other(
+                    "unexpected extra response from git cat-file",
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
+fn split_object(record: &[u8]) -> io::Result<(&str, &[u8])> {
+    let mut parts = record.splitn(2, |&b| b == b' ');
+    let oid = parts.next().unwrap_or_default();
+    if ObjectFormat::from_hex(oid).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid object ID from rev-list",
+        ));
+    }
+    Ok((
+        std::str::from_utf8(oid).expect("hex ID"),
+        parts.next().unwrap_or_default(),
+    ))
+}
+
+fn missing_object() -> io::Error {
+    io::Error::other("incomplete scan: Git reported a missing object")
 }
 
 impl<'a> GitReader<'a> {
@@ -91,8 +167,9 @@ impl<'a> GitReader<'a> {
     pub(crate) fn diagnostics(&self) -> Stdio {
         match self.mode {
             Mode::Analysis => Stdio::inherit(),
-            Mode::QuietAnalysis => Stdio::null(),
-            Mode::Detection => Stdio::piped(),
+            // Never echo Git diagnostics in a detection error. They can
+            // include paths, object contents, or credentials in remote URLs.
+            Mode::QuietAnalysis | Mode::Detection => Stdio::null(),
         }
     }
 
@@ -104,16 +181,35 @@ impl<'a> GitReader<'a> {
         ids: impl Iterator<Item = &'id str> + Send,
         read: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
     ) -> io::Result<T> {
+        let input = if matches!(query, Query::Reachable) {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        };
+        self.with_input(query, input, ids, read)
+    }
+
+    fn with_input<'id, T>(
+        &self,
+        query: Query,
+        input: Stdio,
+        ids: impl Iterator<Item = &'id str> + Send,
+        read: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+    ) -> io::Result<T> {
         let mut cmd = Command::new("git");
         if self.mode == Mode::Detection {
-            cmd.arg("-C").arg(self.repo);
+            // Scan the actual object graph, not replacement views. Avoid
+            // contacting a partial clone's remote for advertised missing data.
+            cmd.arg("-C")
+                .arg(self.repo)
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_TERMINAL_PROMPT", "0");
         } else {
             cmd.current_dir(self.repo);
         }
-        if !matches!(query, Query::Reachable) {
-            cmd.stdin(Stdio::piped());
-        }
-        cmd.args(query.args())
+        cmd.stdin(input)
+            .args(query.args())
             .stdout(Stdio::piped())
             .stderr(self.diagnostics());
         let mut child = ChildGuard::new(cmd.spawn()?);
@@ -123,7 +219,6 @@ impl<'a> GitReader<'a> {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("failed to capture git stdout"))?;
-        let stderr = child.child_mut().stderr.take().map(spawn_reader);
 
         thread::scope(move |scope| {
             let writer = stdin.map(|pipe| {
@@ -154,18 +249,17 @@ impl<'a> GitReader<'a> {
                     })?
                 })
                 .transpose();
-            let stderr = join_optional_reader(stderr, query.label());
+
             if aborted {
                 return result;
             }
             let status = status?;
-            let stderr = stderr?;
+
             if !status.success() {
-                return Err(if self.mode == Mode::Detection {
-                    query.failure(&stderr)
-                } else {
-                    io::Error::other(format!("{} failed: {status}", query.label()))
-                });
+                return Err(io::Error::other(format!(
+                    "{} failed: {status}",
+                    query.label()
+                )));
             }
             written?;
             result
@@ -213,9 +307,122 @@ impl GitReader<'_> {
             Ok(())
         })
     }
+
+    fn selected(&self, select: &dyn Fn(&Object) -> io::Result<bool>) -> io::Result<Requests> {
+        // A shallow boundary hides reachable ancestors without an error from rev-list.
+        let shallow = Command::new("git")
+            .arg("-C")
+            .arg(self.repo)
+            .args(["rev-parse", "--is-shallow-repository"])
+            .output()?;
+        if !shallow.status.success() {
+            return Err(io::Error::other(
+                "unable to determine shallow repository status",
+            ));
+        }
+        match shallow.stdout.trim_ascii() {
+            b"false" => {}
+            b"true" => {
+                return Err(io::Error::other(
+                    "incomplete scan: shallow repository. Scan a full clone.",
+                ))
+            }
+            _ => return Err(io::Error::other("invalid shallow repository status")),
+        }
+        if crate::migrate::common_directory(self.repo)?
+            .join("info/grafts")
+            .try_exists()?
+        {
+            return Err(io::Error::other("incomplete scan: repository has grafts"));
+        }
+        // The rev-list process can end cleanly without delivering every
+        // selected tip. Refuse to certify such an inventory as a clean scan.
+        let mut tips: std::collections::HashSet<_> = crate::gitutil::get_all_refs(self.repo)?
+            .into_values()
+            .collect();
+        let mut all = Requests::new()?;
+        self.query(Query::Reachable, std::iter::empty(), |reader| {
+            let mut line = Vec::new();
+            while (&mut *reader)
+                .take(1024 * 1024)
+                .read_until(b'\n', &mut line)?
+                != 0
+            {
+                let record = line
+                    .strip_suffix(b"\n")
+                    .ok_or_else(|| io::Error::other("incomplete or oversized rev-list record"))?;
+                let (oid, path) = split_object(record)?;
+                if !tips.is_empty() {
+                    tips.remove(oid);
+                }
+                all.push(oid, path)?;
+                line.clear();
+            }
+            Ok(())
+        })?;
+        if !tips.is_empty() {
+            return Err(io::Error::other("incomplete scan: missing ref tips"));
+        }
+        let mut selected = Requests::new()?;
+        let mut header = String::new();
+        all.query(self, Query::Metadata, |reader, oid, path| {
+            let (kind, size) = read_header(reader, &mut header, oid, Query::Metadata)?
+                .ok_or_else(missing_object)?;
+            let object = Object {
+                oid: oid.to_owned(),
+                kind: kind.to_owned(),
+                size,
+                paths: Vec::new(),
+            };
+            if select(&object)? {
+                // Store the expected, validated metadata as well as the first
+                // path. Reading payloads rechecks the identity, kind and size.
+                writeln!(selected.ids, "{oid}")?;
+                write!(selected.catalog, "{oid} {kind} {size} ")?;
+                selected.catalog.write_all(path)?;
+                selected.catalog.write_all(b"\n")?;
+            }
+            Ok(())
+        })?;
+        Ok(selected)
+    }
 }
 
 impl ObjectReader for GitReader<'_> {
+    fn visit_selected(
+        &self,
+        select: &dyn Fn(&Object) -> io::Result<bool>,
+        visit: &mut dyn FnMut(&Object, Vec<u8>) -> io::Result<()>,
+    ) -> Result<(), ObjectReadError> {
+        let selected = self.selected(select).map_err(ObjectReadError::Inventory)?;
+        let mut line = String::new();
+        selected
+            .query(self, Query::Contents, |reader, oid, record| {
+                let mut parts = record.splitn(3, |&b| b == b' ');
+                let invalid = || io::Error::other("invalid scan catalog");
+                let kind = std::str::from_utf8(parts.next().ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+                let size = std::str::from_utf8(parts.next().ok_or_else(invalid)?)
+                    .ok()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(invalid)?;
+                let path = parts.next().ok_or_else(invalid)?;
+                let obj = Object {
+                    oid: oid.to_owned(),
+                    kind: kind.to_owned(),
+                    size,
+                    paths: if path.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![String::from_utf8_lossy(path).into_owned()]
+                    },
+                };
+                let data = read_object(reader, &mut line, &obj)?.ok_or_else(missing_object)?;
+                visit(&obj, data)
+            })
+            .map_err(ObjectReadError::Scan)
+    }
+
     fn inventory(&self) -> io::Result<Inventory> {
         let mut inventory = self.query(Query::Reachable, std::iter::empty(), |reader| {
             read_reachable(reader, self.mode == Mode::Detection)
@@ -411,27 +618,36 @@ fn read_objects(
 ) -> io::Result<()> {
     let mut header = String::new();
     for object in objects {
-        let Some((kind, size)) = read_header(reader, &mut header, &object.oid, Query::Contents)?
-        else {
-            continue;
-        };
-        if kind != object.kind || size != object.size {
-            return Err(io::Error::other(
-                "cat-file object does not match its metadata",
-            ));
+        if let Some(payload) = read_object(reader, &mut header, object)? {
+            visit(object, payload);
         }
-        let size =
-            usize::try_from(size).map_err(|_| io::Error::other("invalid cat-file object size"))?;
-        let mut payload = vec![0; size];
-        reader.read_exact(&mut payload)?;
-        let mut delimiter = [0; 1];
-        reader.read_exact(&mut delimiter)?;
-        if delimiter != [b'\n'] {
-            return Err(io::Error::other("invalid cat-file payload delimiter"));
-        }
-        visit(object, payload);
     }
     Ok(())
+}
+
+fn read_object(
+    reader: &mut dyn BufRead,
+    header: &mut String,
+    object: &Object,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some((kind, size)) = read_header(reader, header, &object.oid, Query::Contents)? else {
+        return Ok(None);
+    };
+    if kind != object.kind || size != object.size {
+        return Err(io::Error::other(
+            "cat-file object does not match its metadata",
+        ));
+    }
+    let size =
+        usize::try_from(size).map_err(|_| io::Error::other("invalid cat-file object size"))?;
+    let mut payload = vec![0; size];
+    reader.read_exact(&mut payload)?;
+    let mut delimiter = [0; 1];
+    reader.read_exact(&mut delimiter)?;
+    if delimiter != [b'\n'] {
+        return Err(io::Error::other("invalid cat-file payload delimiter"));
+    }
+    Ok(Some(payload))
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ fn analyze_with(
     verbose: bool,
     progress: impl FnMut(AnalysisStage),
 ) -> io::Result<AnalysisReport> {
+    crate::gitutil::require_repository_environment()?;
     let plan = AnalyzePlan {
         top: opts.analyze.top,
         thresholds: &opts.analyze.thresholds,
@@ -31,11 +32,12 @@ fn analyze_with(
 pub fn run(opts: &Options) -> io::Result<()> {
     debug_assert_eq!(opts.mode, Mode::Analyze);
     let report = analyze_with(opts, true, analysis_output::progress)?;
-    let directory = (opts.write_report || opts.write_report_json).then(|| {
-        let git_dir =
-            crate::gitutil::git_dir(&opts.target).unwrap_or_else(|_| opts.target.join(".git"));
-        crate::artifacts::directory(&git_dir, opts.dry_run)
-    });
+    let directory = if opts.write_report || opts.write_report_json {
+        let git_dir = crate::gitutil::git_dir(&opts.target)?;
+        Some(crate::artifacts::directory(&git_dir, opts.dry_run))
+    } else {
+        None
+    };
     let files = directory.as_deref().map(|directory| ReportFiles {
         directory,
         text: opts.write_report,

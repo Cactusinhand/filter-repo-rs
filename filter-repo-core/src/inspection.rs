@@ -14,6 +14,14 @@ pub struct Inventory {
     pub objects: Vec<Object>,
 }
 
+/// Reading the inventory and fetching its selected payloads can fail
+/// independently, including when the source streams both incrementally.
+#[derive(Debug)]
+pub enum ObjectReadError {
+    Inventory(io::Error),
+    Scan(io::Error),
+}
+
 pub trait ObjectReader {
     /// Unique objects reachable from all local refs, in traversal order.
     fn inventory(&self) -> io::Result<Inventory>;
@@ -23,6 +31,45 @@ pub trait ObjectReader {
         objects: &[&Object],
         visit: &mut dyn FnMut(&Object, Vec<u8>),
     ) -> io::Result<()>;
+
+    /// Strict traversal. Every selected object must be delivered exactly once.
+    /// Sources may override this to bound memory independently of history size.
+    fn visit_selected(
+        &self,
+        select: &dyn Fn(&Object) -> io::Result<bool>,
+        visit: &mut dyn FnMut(&Object, Vec<u8>) -> io::Result<()>,
+    ) -> Result<(), ObjectReadError> {
+        let inventory = self.inventory().map_err(ObjectReadError::Inventory)?;
+        let mut selected = Vec::new();
+        for object in &inventory.objects {
+            if select(object).map_err(ObjectReadError::Inventory)? {
+                selected.push(object);
+            }
+        }
+        let mut result = Ok(());
+        let mut count = 0;
+        self.visit_objects(&selected, &mut |object, bytes| {
+            if result.is_ok() {
+                result = if selected
+                    .get(count)
+                    .is_some_and(|item| item.oid == object.oid)
+                {
+                    visit(object, bytes)
+                } else {
+                    Err(io::Error::other("incomplete scan: unexpected object"))
+                };
+                count += 1;
+            }
+        })
+        .map_err(ObjectReadError::Scan)?;
+        result.map_err(ObjectReadError::Scan)?;
+        if count != selected.len() {
+            return Err(ObjectReadError::Scan(io::Error::other(
+                "incomplete scan: missing object",
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
