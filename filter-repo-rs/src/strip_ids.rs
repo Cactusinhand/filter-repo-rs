@@ -22,7 +22,7 @@ pub(crate) enum SortedIds<const N: usize> {
     InMemory(Vec<[u8; N]>),
     OnDisk {
         file: RefCell<NamedTempFile>,
-        entries: usize,
+        offsets: Box<[usize]>,
     },
 }
 
@@ -75,14 +75,26 @@ impl StripShaLookup {
             .tempfile()?;
         file.write_all(entries.as_flattened())?;
         file.flush()?;
+        // Index ranges by the first two bytes. Most misses require no
+        // disk read, and an ordinary bucket fits in a single small read.
+        let mut offsets = vec![0usize; 65537];
+        for id in &entries {
+            offsets[bucket(id) + 1] += 1;
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
         Ok(wrap(SortedIds::OnDisk {
             file: RefCell::new(file),
-            entries: entries.len(),
+            offsets: offsets.into_boxed_slice(),
         }))
     }
 }
 
 impl StripIds for StripShaLookup {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
     fn contains_hex(&self, sha_hex: &[u8]) -> io::Result<bool> {
         match self {
             Self::Empty => Ok(false),
@@ -90,6 +102,10 @@ impl StripIds for StripShaLookup {
             Self::Sha256(ids) => ids.contains_hex(sha_hex),
         }
     }
+}
+
+fn bucket(id: &[u8]) -> usize {
+    usize::from(u16::from_be_bytes([id[0], id[1]]))
 }
 
 impl<const N: usize> SortedIds<N> {
@@ -102,10 +118,21 @@ impl<const N: usize> SortedIds<N> {
         })?;
         match self {
             Self::InMemory(entries) => Ok(entries.binary_search(&needle).is_ok()),
-            Self::OnDisk { file, entries } => {
+            Self::OnDisk { file, offsets } => {
+                let key = bucket(&needle);
+                let mut left = offsets[key];
+                let mut right = offsets[key + 1];
+                if left == right {
+                    return Ok(false);
+                }
                 let mut file = file.borrow_mut();
-                let mut left = 0;
-                let mut right = *entries;
+                if right - left <= 64 {
+                    let mut rows = [[0u8; N]; 64];
+                    let block = &mut rows[..right - left];
+                    file.seek(SeekFrom::Start((left * N) as u64))?;
+                    file.read_exact(block.as_flattened_mut())?;
+                    return Ok(block.binary_search(&needle).is_ok());
+                }
                 let mut buf = [0; N];
                 while left < right {
                     let mid = left + (right - left) / 2;
@@ -123,7 +150,7 @@ impl<const N: usize> SortedIds<N> {
     }
 }
 
-fn parse_sha_bytes<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+pub(crate) fn parse_sha_bytes<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
     if bytes.len() != N * 2 {
         return None;
     }
@@ -232,6 +259,33 @@ mod tests {
                 assert!(err.to_string().contains("line 3"));
                 assert!(!err.to_string().contains(&invalid));
             }
+        }
+    }
+
+    #[test]
+    fn prefix_ranges_on_disk_are_exact_for_both_id_widths() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("spread");
+        for format in FORMATS {
+            let tail = format.hex_len() - 4;
+            let mut writer = std::io::BufWriter::new(File::create(&list).unwrap());
+            for key in 0..=STRIP_SHA_ON_DISK_THRESHOLD {
+                writeln!(writer, "{key:04X}{key:0tail$x}").unwrap();
+            }
+            writeln!(writer, "ffff{:0tail$x}", 9).unwrap();
+            writer.flush().unwrap();
+            let lookup = StripShaLookup::from_path(&list, format).unwrap();
+            for key in [0, 1, 256, 2317, STRIP_SHA_ON_DISK_THRESHOLD] {
+                assert!(lookup
+                    .contains_hex(format!("{key:04x}{key:0tail$X}").as_bytes())
+                    .unwrap());
+                assert!(!lookup
+                    .contains_hex(format!("{key:04x}{:0tail$x}", key + 1).as_bytes())
+                    .unwrap());
+            }
+            assert!(lookup
+                .contains_hex(format!("ffff{:0tail$x}", 9).as_bytes())
+                .unwrap());
         }
     }
 

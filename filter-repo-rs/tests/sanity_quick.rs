@@ -238,3 +238,144 @@ fn incomplete_worktree_or_filename_list_does_not_pass_preflight() {
     assert_aborted_query("worktree list", 0, "worktree /tmp/fake\n", "worktree");
     assert_aborted_query("ls-files -o", 0, "unterminated", "untracked");
 }
+
+fn with_many_branch_logs() -> std::path::PathBuf {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let repo = init_repo();
+    let head = run_git(&repo, &["rev-parse", "HEAD"]).1;
+    let mut child = Command::new("git")
+        .current_dir(&repo)
+        .args(["update-ref", "--create-reflog", "--stdin"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for i in 0..140 {
+        writeln!(input, "create refs/heads/team/b{i} {}", head.trim()).unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    repo
+}
+
+#[test]
+fn many_reflogs_are_checked_in_bounded_batches() {
+    let repo = with_many_branch_logs();
+    let (out, log) = run_cli_with_git_spy(&repo, &["--partial", "--refs", "HEAD"]);
+    assert!(out.status.success(), "{out:?}");
+    let cmds = git_commands_for_repo(&repo, &log);
+    let checks: Vec<_> = cmds
+        .iter()
+        .filter(|c| c.windows(2).any(|pair| pair == ["reflog", "show"]))
+        .collect();
+    assert!(
+        (1..=4).contains(&checks.len()),
+        "queried reflogs {} times",
+        checks.len()
+    );
+    assert_eq!(
+        checks
+            .into_iter()
+            .flatten()
+            .filter(|arg| arg.starts_with("refs/heads/team/"))
+            .count(),
+        140
+    );
+}
+
+#[test]
+fn a_second_entry_in_a_large_reflog_set_stops_before_backup() {
+    let repo = with_many_branch_logs();
+    // Only this branch has multiple entries, several branches share a tip.
+    let name = "refs/heads/team/b139";
+    let (code, other, err) = run_git(
+        &repo,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "later"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(run_git(&repo, &["update-ref", name, other.trim()]).0, 0);
+    let (out, log) = run_cli_with_git_spy(&repo, &["--backup"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("multiple reflog entries detected in 1 refs"),
+        "{err}"
+    );
+    let cmds = git_commands_for_repo(&repo, &log);
+    assert!(find_git_command(&cmds, "bundle").is_none());
+    assert!(find_git_command(&cmds, "fast-import").is_none());
+}
+
+#[test]
+fn failed_or_incomplete_reflog_batches_cannot_pass_preflight() {
+    let repo = with_many_branch_logs();
+    let oid = run_git(&repo, &["rev-parse", "HEAD"]).1;
+    let missing = format!("refs/heads/team/b12@{{0}}\t{}", oid);
+    for (code, body) in [
+        (128, ""),
+        (0, ""),
+        (0, "malformed\n"),
+        (0, missing.as_str()),
+    ] {
+        let (out, log) = run_cli_with_git_fault(&repo, &["--backup"], "reflog show", code, body);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("reflog"), "{err}");
+        let cmds = git_commands_for_repo(&repo, &log);
+        assert!(find_git_command(&cmds, "bundle").is_none());
+        assert!(find_git_command(&cmds, "fast-import").is_none());
+    }
+    assert!(!repo.join(".git/filter-repo").exists());
+}
+
+#[test]
+fn missing_or_malformed_physical_logs_are_not_empty_reflogs() {
+    assert_aborted_query("reflog show", 0, "", "reflog");
+    let repo = with_many_branch_logs();
+    let log = repo.join(".git/logs/refs/heads/team/b13");
+    let mut contents = std::fs::read(&log).unwrap();
+    // Git omits an incomplete last row even if it exits successfully.
+    contents.extend_from_slice(b"truncated row");
+    std::fs::write(log, contents).unwrap();
+    let (out, log) = run_cli_with_git_spy(&repo, &["--backup"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .to_lowercase()
+        .contains("reflog"));
+    let cmds = git_commands_for_repo(&repo, &log);
+    assert!(find_git_command(&cmds, "bundle").is_none());
+}
+
+#[test]
+fn expired_logs_and_symbolic_remote_heads_work_with_batched_queries() {
+    let repo = with_many_branch_logs();
+    std::fs::write(repo.join(".git/logs/refs/heads/team/b13"), b"").unwrap();
+    // The symbolic remote HEAD and its target each have their own reflog.
+    assert_eq!(
+        run_git(&repo, &["update-ref", "refs/remotes/control/main", "HEAD"]).0,
+        0
+    );
+    assert_eq!(
+        run_git(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/control/HEAD",
+                "refs/remotes/control/main"
+            ]
+        )
+        .0,
+        0
+    );
+    let (out, log) = run_cli_with_git_spy(&repo, &["--partial", "--refs", "HEAD"]);
+    assert!(out.status.success(), "{out:?}");
+    let cmds = git_commands_for_repo(&repo, &log);
+    let checked = cmds
+        .iter()
+        .filter(|c| c.windows(2).any(|w| w == ["reflog", "show"]))
+        .flatten()
+        .any(|arg| arg == "refs/remotes/control/HEAD");
+    assert!(checked, "the symbolic reflog was missed");
+}

@@ -1,5 +1,7 @@
 //! Git-backed observations for preflight. These functions interpret command
 //! exit codes and output without deciding if a rewrite should proceed.
+mod reflogs;
+
 use std::io;
 use std::path::Path;
 use std::time::Instant;
@@ -173,13 +175,7 @@ impl Repository for GitRepository<'_> {
     }
 
     fn reflogs(&self) -> io::Result<Vec<(String, usize)>> {
-        gitutil::list_all_reflogs(self.dir)?
-            .into_iter()
-            .map(|name| {
-                let entries = gitutil::read_existing_reflog(self.dir, &name)?;
-                Ok((name, entries.len()))
-            })
-            .collect()
+        reflogs::counts(self.dir)
     }
 
     fn packing(&self) -> io::Result<(usize, usize)> {

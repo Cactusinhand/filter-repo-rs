@@ -73,6 +73,9 @@ pub trait BlobSizes {
 }
 
 pub trait StripIds {
+    fn is_empty(&self) -> bool {
+        false
+    }
     fn contains_hex(&self, sha_hex: &[u8]) -> io::Result<bool>;
 }
 

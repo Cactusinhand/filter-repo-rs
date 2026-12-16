@@ -228,6 +228,57 @@ fn max_blob_size_batch_optimization_verification() {
 
 #[cfg(unix)]
 #[test]
+fn max_blob_size_uses_late_inventory_entries_without_a_second_query() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.invalid"],
+    ] {
+        assert_eq!(run_git(repo, args).0, 0);
+    }
+    write_file(repo, "large", &"x".repeat(200));
+    write_file(repo, "keep", "short");
+    assert_eq!(run_git(repo, &["add", "large", "keep"]).0, 0);
+    assert_eq!(
+        run_git(repo, &["commit", "--no-gpg-sign", "-qm", "seed"]).0,
+        0
+    );
+    let catalog = repo.join(".git/catalog");
+    let mut inventory = std::io::BufWriter::new(std::fs::File::create(&catalog).unwrap());
+    let width = run_git(repo, &["rev-parse", "HEAD"]).1.trim().len();
+    for i in 0..65_536 {
+        writeln!(inventory, "{i:0width$x} blob 12").unwrap();
+    }
+    inventory.flush().unwrap();
+    let bin = write_fake_git(
+        repo,
+        r#"#!/bin/sh
+case " $* " in
+  *" cat-file --batch-all-objects "*) cat "$FRRS_CATALOG" || exit 1 ;;
+  *" cat-file --batch-check="*) exit 128 ;;
+esac
+exec "$FRRS_REAL_GIT" "$@"
+"#,
+    );
+    let mut cmd = cli_command();
+    cmd.current_dir(repo)
+        .args(["--force", "--max-blob-size", "100"])
+        .env("FRRS_CATALOG", catalog)
+        .env("FRRS_REAL_GIT", find_git_on_path());
+    prepend_path(&mut cmd, &bin);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        run_git(repo, &["ls-tree", "--name-only", "HEAD"]).1.trim(),
+        "keep"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn max_blob_size_prefetch_drains_cat_file_stderr_before_fallback() {
     let repo = init_repo();
     write_file(&repo, "small.txt", "small content\n");
