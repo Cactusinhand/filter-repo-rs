@@ -1,25 +1,96 @@
-# Performance Testing Framework
+# History integrity and performance
 
-This directory contains tools for benchmarking and performance testing of filter-repo-rs.
+Build the release binary and run the checks from the workspace root with Python 3.10+
+and a recent Git on Linux or macOS. The Python scripts use only the standard library.
 
-## Quick Start
-
-```bash
-# Run a quick performance test (small repo)
-python3 scripts/perf_test.py
-
-# Run with specific scenario
-python3 scripts/perf_test.py --scenario medium
-
-# Run multiple test types
-python3 scripts/perf_test.py --scenario small --test analyze --test dryrun
+```sh
+cargo build --release --locked -p filter-repo-rs
+python3 -B scripts/test_history_benchmark.py
+python3 -B scripts/history_benchmark.py target/release/filter-repo-rs --case smoke
+python3 -B scripts/history_benchmark.py target/release/filter-repo-rs --case dag10
 ```
+
+## Reproducible histories
+
+| Case | Commits | Merges | Branches | Tags |
+| --- | ---: | ---: | ---: | ---: |
+| `smoke` (default) | 4 | 1 | 1 | 4 |
+| `dag10` | 10,000 | 1,000 | 101 | 300 |
+| `dag100` | 100,000 | 10,000 | 1,001 | 3,000 |
+| `dag300` | 300,000 | 30,000 | 2,001 | 6,000 |
+| `dag1m` | 1,000,000 | 100,000 | 2,001 | 6,000 |
+
+The small case exercises three independent roots, two joined only under an
+annotated tag, plus a lightweight commit tag and both types of direct blob tag.
+The larger fixtures use the same deterministic history as the dc53136 audit.
+Each commit adds a distinct 512-byte blob under one of 128 paths. Every tenth
+commit merges two diverging paths. Half the tags are annotated. Reserve several
+GiB of temporary storage for the largest case.
+
+```sh
+python3 -B scripts/history_benchmark.py target/release/filter-repo-rs --case dag1m --repeat 3
+```
+
+For a real history, supply a trusted, complete, local bare clone with a symbolic
+HEAD, branches and tags only. The seed must have no alternates or promisor packs.
+Keep it idle during the run. Use `--rename old/:new/` for a pair of distinct
+top-level directories. The default with `--seed` is `Documentation/:docs-audit/`.
+
+```sh
+seed_dir="$(mktemp -d)"
+git clone --bare https://github.com/git/git.git "$seed_dir/git.git"
+python3 -B scripts/history_benchmark.py target/release/filter-repo-rs --seed "$seed_dir/git.git"
+```
+
+The supplied seed remains in place. The script only invokes the tool in a fresh
+bare clone under its own temporary directory, with no object hardlinks or
+alternates. It disables automatic background maintenance and inherited Git
+settings. The CLI runs with default preflight, pruning and cleanup. A pure
+directory rename must preserve the original commit graph, including existing
+empty commits. The script never checks out a seed's files or calls a network remote.
+
+## Reading a result
+
+The script emits one JSON object on stdout. Save it outside the repository if
+needed. Require both a zero exit status and `passed: true`. Every run checks the
+entire commit map, each ordered parent list, all root trees, HEAD, tag and branch
+names, embedded annotation names, types and mapped targets, then runs `git fsck --full --no-dangling`.
+A direct blob tag must still point to the same blob. The verifier reconstructs
+each expected root tree from the source, including subtree IDs, directory sort
+order, byte-exact filenames and Git's historical `100664` to `100644` normalization
+at the top level. It rejects collisions and a source directory absent from all
+commits. This check covers directory renames and graph integrity. Commit messages,
+signature validity, tag messages and secret removal need their own checks.
+
+`median_seconds` covers the CLI from startup through exit. Fixture generation,
+cloning and validation are outside the timer. `peak_main_mib` and `peak_tree_mib`
+are sampled process RSS for the CLI and its descendants, respectively, at about
+12 ms intervals. Shared pages can be counted more than once and short peaks
+can be missed. Unavailable samples appear as null. Compare identical inputs,
+flags, platforms, and Git versions. Optionally set `--max-seconds` for the
+median or `--max-rss-mib` for the highest sampled process-tree peak on a
+controlled runner. Configured limits fail the command on overrun or unavailable
+memory data.
+
+[History CI](../.github/workflows/history-integrity.yml) runs the verifier unit
+tests, smoke case and 10k case on pull requests and pushes to main. Manual
+dispatch on main additionally runs three independent repetitions each for the
+million-commit fixture and the current upstream git/git bare clone. Check the
+recorded HEAD and ref counts because upstream changes. Only JSON results are
+uploaded. The workflow uses read-only repository permissions.
+
+## Legacy local experiments
+
+The older scripts below are exploratory helpers. Use the verified runner above
+for regression checks. The legacy scripts assume disposable directories, use
+fixed paths, and may remove old fixtures or operate on the current repository.
+Run them only in a separate scratch workspace.
 
 ## Scripts
 
 | Script | Description |
 |--------|-------------|
-| `perf_test.py` | Main Python test framework |
+| `perf_test.py` | Legacy small-fixture timing and CSV output |
 | `memory_profile.sh` | Memory profiling script |
 | `create-perf-test-repo.sh` | Create test repositories |
 | `benchmark.sh` | Basic benchmark script |
@@ -57,29 +128,9 @@ python3 scripts/perf_test.py --scenario medium --test analyze --test dryrun
 python3 scripts/perf_test.py --scenario small --clean
 ```
 
-### Memory Profiling
-
-```bash
-# Profile memory usage
-./scripts/memory_profile.sh /path/to/repo
-```
-
-### Manual Testing
-
-```bash
-# Build release binary
-cargo build --release -p filter-repo-rs
-
-# Time analysis
-/usr/bin/time -l ./target/release/filter-repo-rs --analyze --source /path/to/repo
-
-# Time filter
-/usr/bin/time -l ./target/release/filter-repo-rs --source /path/to/repo --target /path/to/filtered
-```
-
 ## Results
 
-Test results are saved to:
+Legacy CSV results are written under
 - `scripts/perf_results/perf_results_*.csv`
 
 CSV format includes:
