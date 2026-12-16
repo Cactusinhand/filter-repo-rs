@@ -29,8 +29,9 @@ façade continues to accept `Options` and exposes no plan execution API.
   export policy and transport settings.
 - `ports.rs` defines the repository and stream interfaces and the
   `RewriteEvent` callback. `rewrite_output.rs` formats backup, remote,
-  dump, blob lookup, path compatibility and success messages. The public
-  entry point retains its original stdout and stderr behavior.
+  dump, blob lookup, tag removal, path compatibility and success messages.
+  `signatures.rs` drains the exporter's diagnostics and emits a bounded
+  warning for each affected kind without echoing repository data.
   `preview.rs` presents dry-run results.
 - `stream::process` parses the export and applies the immutable plan.
   Its output is a `RewriteResult` plus pending `RefChanges`. A commit mark is
@@ -74,11 +75,12 @@ renders events. The public `SanityCheckContext` remains available to callers.
 The adapter moves its ref map into a `RepositorySnapshot` for the pure rules
 in `sanity/checks.rs`, leaving out the path and remote URL.
 
-- Forced or disabled checks perform no reads and emit no events.
+- `--force` skips freshness checks. It still runs the rewrite-specific
+  checks for repository isolation, ambiguous outputs and safe publication.
 - Preview validates the previous-run marker without prompting, checks
   sensitive options and verifies the target. It stops before worktree checks.
 - Non-bare rewrites check the worktree before scanning refs or reflogs and
-  recheck it after the scan. Bare repositories still validate refs, packing,
+  recheck it after the scan and again before publishing a reset. Bare repositories still validate refs, packing,
   remotes, stash and worktree count.
 - A failed query cannot establish a clean state. Untracked filenames are
   NUL-delimited. A quiet missing stash or missing config key is expected.
@@ -86,24 +88,27 @@ in `sanity/checks.rs`, leaving out the path and remote URL.
 
 ## Rewrite order and failure boundary
 
-1. Run target preflight, resolve artifact paths and check that source and
-   target object formats agree. Read external rules and the previous map,
-   then check the export settings. Pass the immutable plan to
-   `application::run` for revision validation. Preview skips steps 2 and 3.
-2. If requested, create the backup from those same source revisions. Emit the
-   bundle path immediately, even in quiet mode. A failure here or during
-   validation leaves the rewrite unstarted.
-3. For sensitive rewrites, fetch from the source origin unless `--no-fetch`
-   was selected. A missing origin emits a warning. Partial mode skips migration
-   of origin tracking refs but can still fetch. Full mode migrates those refs
-   before the export. From this step onward a failure can leave partial changes.
-4. Allocate a private importer marks directory in the target for real runs.
-   Git runs under `-C`, so it receives absolute bundle and marks paths.
-   Execute the stream and publish. Preview can write its own reports and
-   dumps and never allocates importer marks or writes the success marker.
-5. After successful publication, write `already_ran` in the target. Only then
-   announce completion, unless quiet. A marker failure carries the same
-   partial-rewrite warning as a failed import.
+1. Validate the Git environment, preflight, object formats, local rules and
+   export settings. Capture target refs, symbolic aliases and HEAD before
+   backup or network access. Reject shallow or grafted history, promisor
+   packs and separate worktrees sharing the same repository on writes.
+2. Resolve positive named revisions. Check rename destinations against all
+   refs, including unselected ones. A requested backup saves the complete
+   local ancestry of those names. Validate the bundle header, original ref
+   IDs and compressed pack before publishing without overwriting any file.
+3. Full sensitive rewrites may fetch origin into an isolated bare repository.
+   Local and fetched tips must agree or admit a fast-forward. Full rewrites
+   stage tracking refs as local branches without changing the source.
+   Partial runs never fetch or migrate. Preview skips backup and source staging.
+4. `inventory.rs` checks the effective source refs and peels tag targets in
+   batches. `import.rs` creates a second private bare repository under the
+   target artifact directory. Both staging repositories read existing objects
+   via one-way alternates. Fast-import can only update its private refs.
+   Preview opens no importer.
+5. Run the stream once, finish both processes and publish through the ports.
+   Write `already_ran` only after all requested steps succeed. A failure after
+   the ref transaction can leave the worktree or reports out of sync. Stop
+   automation and inspect the clone before retrying.
 
 ## Policy inputs and ordering
 
@@ -115,38 +120,69 @@ from the immutable policies. The original file-based constructors live in
 - Commit and annotated tag messages use the same `MessagePolicy`. Literal
   replacements precede regex replacements and short-hash remapping. A full
   ID wins over an abbreviated match. Ambiguous prefixes are left alone.
+  Register live marks immediately but query the importer only when a message
+  can use a unique mapping. Resolve it before framing the message or tag.
 - `ObjectFormat` recognizes SHA-1 and SHA-256. ID lists use the source's
-  full width, including the binary search index for large lists.
+  full width. Large sorted ID tables spill to a private file. A two-byte
+  prefix index bounds the search without approximating matches.
 - `BlobPolicy` checks the original size and excluded ID before replacements.
   The stream selects and rewrites the destination once. A suppressed update
   emits a deletion at that destination. An excluded inline change consumes
   its payload without emitting it. Gitlinks skip blob lookup.
-- The size adapter caches up to 65,536 explicit blob observations. Cache
-  misses use one persistent `git cat-file` process. If prefetch fails, its
+  In-place path and metadata changes can reuse object IDs. Separate targets
+  and fetched sources transfer payloads. Raw dumps and reports preserve their
+  historical stream semantics. The adapter primes fast-import's alternate
+  lookup before data transfer to avoid repacking unchanged objects.
+- Large literal replacements use ordered passes over private spools with an
+  8 MiB in-memory threshold and a per-pass limit of the larger of 500 MiB or
+  four times the input length. Regex and glob replacements, inline data and
+  messages retain the 500 MiB buffer limit. Dropped blobs are fully consumed.
+- `path_guard.rs` in core checks ownership on the actual first-parent tree.
+  A reversible log and a bounded set of recent tips avoid copying all paths
+  per commit. The Git adapter supplies paths of external range parents.
+- `tagged_blobs.rs` reconciles direct blob targets omitted by Git. Selected
+  light and annotated tags on discarded blobs are retired in the same batch.
+  A replacement uses the new blob mark. Hidden nested annotations never
+  introduce extra refs. Unsupported tree targets abort the operation.
+- The size adapter uses a sorted binary index of up to 30 MiB. Misses
+  use one persistent `git cat-file` process with a separate 8,192-entry
+  cache. If prefetch fails, its
   partial cache is discarded. The size batch must finish successfully before
   the stream forwards `done`. A failed required lookup aborts publication.
 - `IdentityPolicy` applies mailmap exclusively when configured. Otherwise
   email rewriting precedes author or committer rewriting. Dates apply last.
 - `Commit` resolves parent aliases and drops duplicate marks before
   `CommitPolicy` decides whether an empty or degenerate merge survives.
+  Automatic pruning preserves originally empty commits. A tag reset without
+  a parent clears importer state before the next independent root.
   `RefPolicy` uses byte prefixes for commit, reset and annotated-tag names.
 
 ## Post-import order
 
-1. `ArtifactStore` reads only the current import's private marks. Reject
-   duplicate numbers, incomplete records and incorrect object widths.
-   Resolve all required commit and reset marks before replacing `target-marks`
-   by a same-filesystem rename. Pruned commits use a zero ID of the original
-   width in `commit-map`.
-2. Read the target ref snapshot once. `refs.rs` validates replacements and
-   `GitRefs` applies the batch. Only a
-   successful batch is reflected in the snapshot used to select HEAD.
-3. Update HEAD if needed. Write the ref map when there are renames and always
-   write the commit map in stream order. No debug dump is read to derive a map.
-4. `GitCleanup` resets the worktree when requested and non-bare. `Reports`
-   renders the text, JSON and path compatibility reports from the result.
-5. Remove origin on full, non-sensitive rewrites if present. Run reflog
-   expiration and GC only for the selected cleanup policy.
+1. Read only the new private marks file. Validate widths, uniqueness and
+   required marks. The compact commit map shares this index. Pruned commits
+   map to the zero ID of the correct width.
+2. Compare imported refs and explicit mark-based updates to the selected
+   inventory before merging untouched target refs. For 128 or more refs,
+   private imports resolve eligible branch and lightweight tag tips from
+   the final mark for each name. Keep an actual imported tip and all
+   annotations. Explicit resets take precedence. Disable this optimization
+   for replayable dumps and external streams. Stage maps and requested
+   reports privately and check known output and lock failures.
+3. Check reachable objects for sensitive rewrites and blob exclusions.
+   Include the requested ID list even if the stream contains no matching
+   modification. Recheck proposed checkout paths against ignored and
+   untracked files, including new backups. Recheck target refs and HEAD.
+4. Make the required objects available in the target and submit all direct
+   ref edits, including tracking-ref retirement, in one `update-ref --stdin`
+   transaction with expected old IDs. Update symbolic HEAD separately when
+   necessary. If that command fails, attempt to restore the original refs
+   and aliases. Read the published state back before replacing marks and maps.
+5. Reset the worktree when requested, publish reports, and remove origin only
+   for full, non-sensitive, in-place rewrites. The CLI enables automatic
+   reflog expiration and GC only for full in-place runs. Explicit
+   `--cleanup=none` disables both. Neither the whole operation nor the set
+   of individual artifact renames is a single atomic filesystem transaction.
 
 ## Failure and preview semantics
 
@@ -164,7 +200,8 @@ importer. It returns empty maps and zero rewritten refs and only runs the
 report stage in the preview directory. It never reads or replaces the real
 rewrite's marks or maps.
 
-Emit pending lightweight tag resets before `done` (or at EOF). Flush the
+Real Git exports must end with `done`. Emit pending lightweight commit tag
+resets first. A test stream without the done feature can end at EOF. Flush the
 original dump, finish the session, then flush the filtered dump. A broken
 import pipe is reported by the session so the importer exit status takes
 precedence over a stopped exporter. A parser or I/O error drops the unfinished
@@ -186,14 +223,19 @@ session. `inspection.rs` defines their shared read-only contracts.
   `analysis::run` uses `analysis_output.rs` for stderr progress, stdout tables or
   JSON, and optional reports in the target repository's metadata directory.
 - `scanner::scan` takes an `ObjectReader` and compiled `DetectPlan`. It scans
-  eligible text blobs in batches of up to 256 payloads or 8 MiB. The inventory
-  and unique matches still scale with the repository. The internal
+  blob bytes and commit and tag messages in batches of up to 256 payloads
+  or 8 MiB, processing a larger payload on its own. Anonymous files hold
+  object IDs and paths between the three streaming Git queries. Incomplete
+  input, an object over 128 MiB, invalid captures and match limit overruns
+  stop detection without publishing a draft. The internal
   `DetectionReport` preserves the first location per value, sorted by value.
   Only `detect::run` invokes `detection_output.rs` to write the draft in the
-  source repository, including in dry-run mode.
+  source repository, including in dry-run mode. It refuses existing files,
+  links and tracked output paths, even if the tracked file was deleted locally.
 - `git_reader.rs` accepts full SHA-1 and SHA-256 IDs for both use cases.
   Each batch row must match the requested ID. An explicit `missing` record
-  consumes one response. Truncated, mismatched or malformed rows fail before
+  consumes one response for analysis and aborts detection. Truncated,
+  mismatched or malformed rows fail before
   the presenter can publish partial results.
   `git_inspect.rs` supplies ref names, disk usage and checkout entries.
 
@@ -234,6 +276,7 @@ cargo test -p filter-repo-rs --lib git_session
 cargo test -p filter-repo-rs --lib -- artifacts::maps git_refs::tests git_cleanup::tests reports::tests
 cargo test -p filter-repo-rs --lib -- inspection_tests git_reader::tests git_inspect::tests
 cargo test -p filter-repo-rs --test analyze --test detect_secrets -- --test-threads=1
+cargo test -p filter-repo-rs --test history_integrity --test nested_tags --test ref_safety --test path_safety --test object_reachability --test large_payload --test signature_policy -- --test-threads=1
 cargo test -p filter-repo-rs --test architecture --test rewrite_golden --test preview --test finalize_failures -- --test-threads=1
 ```
 

@@ -34,7 +34,7 @@ filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 | 0 | `no_match` | 没有原始文件变更命中 |
 | 1 或 2 | `error` | 执行失败（1）或参数错误（2），请查看 `stage` 和 stderr |
 
-- `scope.refs` 是导出参数，`scope.effective_refs` 是本地导出流中实际出现的重命名前引用。预演不会拉取远端或迁移远端跟踪引用。`--refs REF` 和 `--ref REF` 每次接收一个值，可重复。显式指定引用会替换默认的 `--all` 并启用部分改写。如果脚本要求指定引用，**组装命令前先拒绝空列表**。完全省略引用参数会选择全部引用。
+- `scope.refs` 是导出参数，`scope.effective_refs` 是本地导出流中的引用以及选中的直接指向文件对象的标签，均使用重命名前的名称。预演不会拉取远端或迁移远端跟踪引用。`--refs REF` 和 `--ref REF` 每次接收一个值，可重复。显式指定引用会替换默认的 `--all` 并启用部分改写。如果脚本要求指定引用，**组装命令前先拒绝空列表**。完全省略引用参数会选择全部引用。
 - `counts.total` 按导出流中的文件变更计数，包含删除和跨提交的重复修改。复制或重命名记录任一路径命中就算一次。`counts.matched` 是反选前命中数，`counts.selected` 是反选后选中数，均在改名和 blob 过滤前统计。没有路径选择器时默认全部命中。这些数字不能预测多少提交 ID 会改变。`--analyze-json` 仍用于仓库分析。
 - `--path docs/secret.md` 按字节前缀匹配，也会选中 `docs/secret.md.bak`。精确选择单文件请用上表中的首尾锚定正则，选择目录请带上结尾的斜杠。
 
@@ -76,7 +76,7 @@ filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 # 扫描可达历史中的潜在敏感信息
 filter-repo-rs --detect-secrets --dry-run
 
-# 需要时可追加自定义正则（可重复）
+# 或者在首次扫描时加入自定义正则（可重复）
 filter-repo-rs --detect-secrets \
   --detect-pattern 'ZZZ-CUSTOM-SECRET-[0-9]{4}' \
   --detect-pattern 'my_internal_token_[A-Za-z0-9_-]{16,}' \
@@ -84,7 +84,8 @@ filter-repo-rs --detect-secrets \
 
 # 检测模式即使带 --dry-run 也会写入可能含密钥的 detected-secrets.txt。
 # 请私下审核，并将文件移到克隆外再执行清理。
-filter-repo-rs --replace-text ../detected-secrets.txt --sensitive --write-report
+filter-repo-rs --replace-text ../detected-secrets.txt \
+  --replace-message ../detected-secrets.txt --sensitive --write-report
 ```
 
 ### 仓库瘦身
@@ -140,7 +141,7 @@ filter-repo-rs --author-rewrite author.txt \
 | `--preview-json` | 预演并向 stdout 输出选择器命中和范围 |
 | `--dump-streams` | 显式保存可能含敏感信息的原始和过滤后导出 |
 | `--write-report` / `--write-report-json` | 保存摘要统计及路径样本 |
-| `--sensitive`    | 正式改写前默认从 origin 拉取引用  |
+| `--sensitive`    | 全量改写时默认在隔离仓库中拉取 origin 的引用  |
 | `--path-compat-policy` | Windows 路径兼容策略（`sanitize`、`skip`、`error`） |
 | `--detect-secrets` | 检测可达历史中的潜在敏感信息 |
 
@@ -150,7 +151,14 @@ filter-repo-rs --author-rewrite author.txt \
 
 - CLI 和 `filter_repo_rs::run(&Options)` 都拒绝同时使用 `--no-data` 和 `--replace-text`，预演也一样。需要替换文件内容时，请去掉 `--no-data`。
 - 安全检查失败或规则文件无法读取时，工具会在备份、拉取或迁移引用之前停止。相对的 `--backup-path` 从源仓库目录解析。
-- Rust 调用者用 `Options.refs` 指定具体引用时，工具自动启用部分改写。默认的 `["--all"]` 表示全量改写。要复现 CLI 显式传入 `--refs --all` 的行为，请同时设置 `partial = true`。敏感模式仍可能拉取远端，可用 `--no-fetch` 关闭。
+- Rust 调用者用 `Options.refs` 指定具体引用时，工具自动启用部分改写。默认的 `["--all"]` 表示全量改写。要复现 CLI 显式传入 `--refs --all` 的行为，请同时设置 `partial = true`。即使启用 `--sensitive`，部分改写也只处理本地范围。只有全量敏感改写才会在隔离仓库中拉取远端，可用 `--no-fetch` 关闭。标签指向不一致或分支发生分叉时会停止。
+- 单纯改名时，独立根提交、合并父节点顺序和原有空提交都会保留。路径或引用冲突、检出时会覆盖未跟踪文件或忽略文件、导入结果不完整等情况，即使使用 `--force` 也会停止发布。强制重置仍可能丢弃已跟踪文件的本地修改。
+- 按大小或 ID 删除文件对象时，选中范围内直接或间接指向它的标签也会移除。请核对警告和 JSON 报告中的 `summary.blob_tags_removed`。文本替换会让标签指向新内容。直接指向文件对象的标签没有对应文件名，单独使用路径条件无法匹配它。选中直接指向目录树的标签时，工具会停止。
+- 同仓库路径和元数据改写在不需要正文时自动复用对象 ID。报告和流转储保留原有导出语义。大文件支持流式复制、丢弃和按顺序执行字面量替换。正则和 glob 替换需要缓冲整个对象，单个对象上限为 500 MiB。
+- 检测会扫描可达文件的原始字节、提交消息和附注标签消息。即使指定 `--dry-run`，也会创建一次私有草稿。如果目标已存在、已被 Git 跟踪、历史不完整、规则无法安全表示或单个扫描对象超过 128 MiB，检测会失败。上限为 10 万个不同匹配值、每个 4,096 字节、合计 32 MiB。使用前请私下审核文件和消息两类规则。
+- 改写可能剥离提交和标签签名。请查看标准错误输出，单独保留原始签名历史，验证新历史后按需重新签名。
+
+有关大仓库的校验方法，见[架构与失败边界](docs/rewrite-architecture.md)和[历史校验脚本](scripts/README_PERF.md)。
 
 ## 安装
 
@@ -328,17 +336,20 @@ warn_commit_msg_bytes = 4096
 
 ## 备份与恢复
 
+`--backup` 会先核对选中的本地源引用和包体，再将私有备份保存到新文件。按范围改写时，备份包含正向选中的分支或标签及其完整祖先。建议把备份放在两个仓库之外，在独立目录验证恢复。备份不包含未提交的改动、仓库配置或随后才拉取的远端提交。
+
 ```sh
 # --backup 会接着执行正式改写。只需备份时请使用 Git。
 git bundle create ../backup.bundle --all
 
 # 恢复
-git clone ../backup.bundle restored-repo
+git clone --mirror ../backup.bundle restored-repo.git
+git -C restored-repo.git fsck --full
 ```
 
 ## 产物
 
-每个任务请用独立完整克隆。多个 worktree 共享 Git 元数据，全量改写也可能调整 `--source` 中的引用。普通全量改写会移除 `origin`，部分改写可能留下可达的旧历史。CLI 不会自动推送。
+每个任务请用独立完整克隆。普通同仓全量改写会移除 `origin`，CLI 默认清理 reflog 并执行 GC。显式指定 `--cleanup=none` 会跳过这两项清理。部分改写和跨仓库改写默认保留 `origin` 并跳过自动清理。未选中的引用、其他副本、远端、备份及保留的 reflog 仍可能访问原始数据。CLI 不会自动推送。
 
 正式改写保留安全检查。旧标记需要人工确认时，关闭或重定向 stdin 会快速失败。遇到 Python git-filter-repo 的标记格式，请检查上次改写或使用新克隆。必需步骤失败会返回非零，引用或工作树可能已部分改变。请停止后续任务并检查当前克隆，工具不会自动回滚。
 

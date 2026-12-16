@@ -14,6 +14,8 @@ Layout
 - `detect_secrets.rs` — draft output, custom rules, concurrent pipe handling and interrupted scans
 - `errors.rs` — invalid inputs and graceful error handling
 - `finalize_failures.rs` — Git and artifact failures, worktree state and skipped cleanup
+- `history_integrity.rs` — independent roots, empty commits, incomplete streams, concurrent edits and ref transaction failures
+- `large_payload.rs` — streamed replacements, discarded payload framing and packed-object reuse
 - `keep_latest_data.rs` — isolated POSIX snapshot script and tree verification
 - `library_compat.rs` — public paths, helper signatures, file constructors and replacement fields
 - `maps.rs` — commit-map and ref-map content
@@ -21,8 +23,13 @@ Layout
 - `messages.rs` — commit/tag message rewriting and short-hash remapping
 - `merge.rs` — merge/parent deduplication when branches are pruned
 - `multi_feature.rs` — combined flags (paths/renames/size/invert) interactions
+- `nested_tags.rs` — annotated tag chains, aliases, original names and direct object targets
 - `no_data_gate.rs` — CLI and library validation and automatic export optimization
 - `object_format.rs` — SHA-1 and SHA-256 detection, filters, maps, messages and format mismatches
+- `object_reachability.rs` — direct blob tags, unselected history and post-filter reachability
+- `path_safety.rs` — path ownership across branches, checkout and backup collisions
+- `ref_safety.rs` — destination conflicts, staged fetches and preserving unrelated refs
+- `signature_policy.rs` — signature warnings in previews and real rewrites
 - `paths.rs` — path selection, globs, regex, quoting behavior
 - `performance.rs` — larger data set timings and scaling smoke checks
 - `platform.rs` — cross‑platform path, Unicode, line endings, permissions

@@ -26,7 +26,9 @@ Repeat `--refs` for each revision. Omitting the flag selects all refs. Path matc
 
 ## Rewrite safely
 
-- Start each job in a new clone. A normal full rewrite removes `origin`. Partial rewrites may leave other refs pointing to old history.
+- Start each job in a new clone. A normal full in-place rewrite removes `origin` and performs cleanup. Partial rewrites stay local and may leave other refs pointing to old history.
+- In this checkout, size and ID filters also remove selected tags that point at a discarded blob. Review the tag count and signature warnings before publishing. Verify an independent backup before using `--force`.
+- Secret detection creates a private draft even in dry-run mode and refuses to overwrite an existing file. Review the draft outside the clone before using it for file and message replacements.
 - Filter previews leave rewrite maps and markers untouched. Optional reports use `.git/filter-repo/preview/`.
 - Leave out `--no-data` when using `--replace-text`. Store one full blob ID per line for `--strip-blobs-with-ids`, matching the repository format. Use the same object format for both repositories.
 - Rust callers selecting specific `Options.refs` get a partial rewrite. The default `["--all"]` means a full rewrite unless `partial` is set.

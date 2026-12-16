@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Detection, size filters, ID lists, commit maps and message references handle SHA-256 as well as SHA-1. Mixed source and target formats are rejected.
 - External rules and export settings are checked before backups, sensitive fetches or ref migration.
 - Setting `Options.refs` to specific revisions now implies partial mode, preserving `origin` and its tracking refs just as the CLI does.
+- Preserve independent root commits, original empty commits under automatic pruning, and nested tag targets. Warn when Git strips signatures.
+- Reject overlapping paths and refs, incomplete histories and checkout collisions. Verify selected refs, importer results, blob exclusions and output paths before publishing staged rewrites.
+- Fetch full sensitive rewrites in isolation. Partial rewrites stay local. Full rewrites into a separate target preserve the source and skip automatic cleanup. Honor explicit `--cleanup=none`.
+- Apply size, ID and text rules to direct blob tags. Count removed tags in reports and reject unsupported tree targets.
+- Verify self-contained backup bundles and prevent overwrites. Protect detection drafts, scan binary data and commit and tag messages, and fail on incomplete scans.
+
+### Performance
+
+- Reuse blob IDs for eligible in-place rewrites. Stream large blob data and literal replacements. Batch ref and size checks, resolve short hashes on demand and share compact mark storage.
+- Add a reproducible benchmark that checks the full commit graph, each tree and all refs, with an optional million-commit run.
 
 ## [1.1.0] - 2026-12-13
 

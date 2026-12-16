@@ -34,7 +34,7 @@ filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 | 0 | `no_match` | No original file change matched. |
 | 1 or 2 | `error` | Execution failed (1) or arguments were rejected (2). Check `stage` and stderr. |
 
-- `scope.refs` lists export arguments. `scope.effective_refs` lists refs observed in the local export before renaming. Preview skips fetching and remote-tracking ref migration. Repeat `--refs REF` or `--ref REF` once per revision. Explicit refs replace the default `--all` and imply partial mode. If your script requires refs, reject an empty list **before** building the command. Omitting every ref flag selects all refs.
+- `scope.refs` lists export arguments. `scope.effective_refs` includes refs observed in the local export and selected direct blob tags before renaming. Preview skips fetching and remote-tracking ref migration. Repeat `--refs REF` or `--ref REF` once per revision. Explicit refs replace the default `--all` and imply partial mode. If your script requires refs, reject an empty list **before** building the command. Omitting every ref flag selects all refs.
 - `counts.total` counts file changes in the export, including deletions and repeated changes across commits. A copy or rename record counts once if either path matches. `counts.matched` is measured before inversion, `counts.selected` after inversion, both before renaming and blob filtering. With no path selectors all changes count as matches. These counts do not predict changed commit IDs. `--analyze-json` still reports repository health.
 - `--path docs/secret.md` uses a byte prefix and also matches `docs/secret.md.bak`. Use the anchored regex above for a single file. Use a trailing slash for a directory.
 
@@ -76,7 +76,7 @@ filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 # Scan reachable history for potential secrets
 filter-repo-rs --detect-secrets --dry-run
 
-# Add custom regex patterns when needed (repeatable)
+# Alternatively, include custom patterns on that first run
 filter-repo-rs --detect-secrets \
   --detect-pattern 'ZZZ-CUSTOM-SECRET-[0-9]{4}' \
   --detect-pattern 'my_internal_token_[A-Za-z0-9_-]{16,}' \
@@ -84,7 +84,8 @@ filter-repo-rs --detect-secrets \
 
 # Detection writes detected-secrets.txt even with --dry-run. It may contain secrets.
 # Review it privately and move it outside the clone before rewriting.
-filter-repo-rs --replace-text ../detected-secrets.txt --sensitive --write-report
+filter-repo-rs --replace-text ../detected-secrets.txt \
+  --replace-message ../detected-secrets.txt --sensitive --write-report
 ```
 
 ### Slim Down Bloated Repo
@@ -140,7 +141,7 @@ Note: `--mailmap` takes precedence. If `--mailmap` is provided, `--author-rewrit
 | `--preview-json` | Preview selector matches and scope on stdout |
 | `--dump-streams` | Explicitly save potentially sensitive original and filtered streams |
 | `--write-report` / `--write-report-json` | Save summary statistics and sample paths |
-| `--sensitive`    | Fetch refs from origin before rewriting unless disabled           |
+| `--sensitive`    | On full rewrites, fetch from origin into an isolated repository unless disabled           |
 | `--path-compat-policy` | Windows path compatibility mode (`sanitize`, `skip`, `error`) |
 | `--detect-secrets` | Detect potential secrets in reachable history |
 
@@ -150,7 +151,14 @@ These changes are unreleased. Build from this checkout to use them.
 
 - The CLI and `filter_repo_rs::run(&Options)` reject `--no-data` with `--replace-text`, including during preview. Leave out `--no-data` when replacing file contents.
 - A failed safety check or unreadable rule file stops the run before backup, fetch or ref migration. A relative `--backup-path` is resolved from the source repository.
-- In Rust, setting `Options.refs` to specific revisions implies partial mode. The default `["--all"]` selects a full rewrite. Set `partial = true` to reproduce an explicit CLI `--refs --all`. Sensitive mode can still fetch unless `--no-fetch` is set.
+- In Rust, setting `Options.refs` to specific revisions implies partial mode. The default `["--all"]` selects a full rewrite. Set `partial = true` to reproduce an explicit CLI `--refs --all`. Partial rewrites stay local even with `--sensitive`. Only a full sensitive rewrite fetches into an isolated repository, unless `--no-fetch` is set. A conflict with a local tag or a divergent branch stops the rewrite.
+- A rename preserves separate roots, ordered merge parents and existing empty commits under automatic pruning. Ambiguous path and ref destinations, untracked or ignored checkout collisions and incomplete imports stop publication, including with `--force`. Forced resets can still discard tracked edits.
+- Size and ID filters also remove selected tags that point directly or indirectly to a removed blob. Review the warning and `summary.blob_tags_removed` in JSON when present. A text replacement redirects blob tags to the new content. A path selector alone cannot identify a path for a directly tagged blob. Selected tree tags are rejected.
+- In-place path and metadata rewrites reuse existing blob IDs automatically when payloads are unnecessary. Reports and stream dumps retain their original export behavior. Large blobs can be copied, discarded or rewritten using ordered literal rules without buffering the entire file. Regex and glob replacements require a buffered object of at most 500 MiB.
+- Detection scans reachable blob bytes and commit and annotated-tag messages. It creates a private draft once, including in dry-run mode. A pre-existing draft, a tracked output path, incomplete history, an unrepresentable rule or a scanned object over 128 MiB stops the scan. Draft limits are 100,000 distinct values, 4,096 bytes per value and 32 MiB of matches. Keep the draft private and review both rule types before use.
+- Rewrites can strip commit and tag signatures. Check stderr, preserve the original signed history separately and arrange any required re-signing after verification.
+
+See [the architecture and failure boundaries](docs/rewrite-architecture.md) and [the history verifier](scripts/README_PERF.md) for the checks used on large repositories.
 
 ## Installation
 
@@ -328,17 +336,20 @@ warn_commit_msg_bytes = 4096
 
 ## Backup & Recovery
 
+`--backup` verifies the selected local source refs and pack before publishing a private, non-overwriting bundle. A range saves the positive named branches or tags with their full ancestry. Use a path outside both repositories. A bundle excludes uncommitted data, repository configuration and any new remote tips fetched later. Test recovery in a new directory.
+
 ```sh
 # --backup runs as part of a real rewrite. For a standalone backup use Git.
 git bundle create ../backup.bundle --all
 
 # Restore
-git clone ../backup.bundle restored-repo
+git clone --mirror ../backup.bundle restored-repo.git
+git -C restored-repo.git fsck --full
 ```
 
 ## Artifacts
 
-Use a separate complete clone per job. Worktrees share Git metadata, and `--source` can be modified by full rewrites. A normal full rewrite removes `origin`. A partial rewrite can leave old history reachable. The CLI never pushes automatically.
+Use an independent, complete clone per job. A normal full in-place rewrite removes `origin` and the CLI expires reflogs and runs GC by default. Explicit `--cleanup=none` skips both cleanup steps. Partial and separate-target rewrites skip automatic cleanup and preserve `origin`. Unselected refs, other clones, remote repositories, backups and retained reflogs can still expose old history. The CLI never pushes automatically.
 
 Real rewrites retain safety checks. When an old marker requires confirmation, redirected or closed stdin fails promptly. Python git-filter-repo's marker format requires a fresh clone or investigation. A failed required step returns nonzero and can leave refs or the worktree partially updated. Stop the job and inspect the clone before continuing. There is no automatic rollback.
 
