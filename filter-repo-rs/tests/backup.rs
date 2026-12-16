@@ -156,3 +156,230 @@ fn backup_uses_selected_source_refs_and_success_marker_belongs_to_target() {
     assert!(!target.path().join(path).exists());
     assert!(target.path().join("filter-repo/already_ran").is_file());
 }
+
+#[test]
+fn a_preexisting_backup_is_never_replaced_even_with_force() {
+    let repo = init_repo();
+    let old = run_git(&repo, &["show-ref", "--head"]).1;
+    std::fs::write(repo.join("archive.bundle"), "previous backup").unwrap();
+    let out = cli_command()
+        .current_dir(&repo)
+        .args([
+            "--force",
+            "--backup",
+            "--backup-path",
+            "archive.bundle",
+            "--path-rename",
+            "README.md:new",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(run_git(&repo, &["show-ref", "--head"]).1, old);
+    assert_eq!(
+        std::fs::read(repo.join("archive.bundle")).unwrap(),
+        b"previous backup"
+    );
+}
+
+#[test]
+fn broken_bundle_output_is_not_announced_or_published() {
+    for (command, no_payload) in [
+        ("bundle create", true),
+        ("bundle create", false),
+        ("bundle list-heads", false),
+    ] {
+        let repo = init_repo();
+        let old = run_git(&repo, &["show-ref", "--head"]).1;
+        // A header without a pack passes Git's ordinary bundle verify.
+        let header = format!("# v2 git bundle\n{old}\n");
+        let reply = if no_payload { header.as_str() } else { "" };
+        let (out, _) = run_cli_with_git_fault(
+            &repo,
+            &[
+                "--force",
+                "--backup",
+                "--backup-path",
+                "archive.bundle",
+                "--path-rename",
+                "README.md:new",
+            ],
+            command,
+            0,
+            reply,
+        );
+        assert!(!out.status.success(), "{command}: {out:?}");
+        assert!(!repo.join("archive.bundle").exists());
+        assert!(out.stdout.is_empty());
+        assert_eq!(run_git(&repo, &["show-ref", "--head"]).1, old);
+        assert!(!fs::read_dir(&repo).unwrap().any(|f| f
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".backup-")));
+    }
+}
+
+fn assert_backup_rejected(repo: &Path, destination: &Path) {
+    let before = run_git(repo, &["show-ref", "--head"]).1;
+    let out = cli_command()
+        .current_dir(repo)
+        .args([
+            "--force",
+            "--path-rename",
+            "README.md:renamed",
+            "--backup",
+            "--backup-path",
+        ])
+        .arg(destination)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty(), "{out:?}");
+    assert_eq!(run_git(repo, &["show-ref", "--head"]).1, before);
+    assert!(!repo.join(".git/filter-repo/already_ran").exists());
+}
+
+#[test]
+fn backup_rejects_reserved_git_destinations_before_creating_directories() {
+    for path in [
+        ".git/refs/heads/new/old.bundle",
+        ".git/hooks/custom/run.bundle",
+        ".git/objects/../refs/new/old.bundle",
+        ".git/filter-repo/report.json",
+    ] {
+        let repo = init_repo();
+        let dest = repo.join(path);
+        assert_backup_rejected(&repo, &dest);
+        assert!(!dest.exists());
+        assert!(!dest.parent().unwrap().exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_rejects_linked_parents_before_creating_directories() {
+    use std::os::unix::fs::symlink;
+    let outside = tempfile::tempdir().unwrap();
+    let repo = init_repo();
+    symlink(outside.path(), repo.join("link")).unwrap();
+    for path in ["link/deeper/old.bundle", "link"] {
+        assert_backup_rejected(&repo, Path::new(path));
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn backup_protects_bare_target_ref_storage_and_still_allows_custom_bundle_directory() {
+    let repo = init_repo();
+    let target = tempfile::tempdir().unwrap();
+    assert_eq!(run_git(target.path(), &["init", "--bare", "--quiet"]).0, 0);
+    let backup = |relative: &str| {
+        cli_command()
+            .current_dir(&repo)
+            .args(["--force", "--target"])
+            .arg(target.path())
+            .args(["--backup", "--backup-path"])
+            .arg(target.path().join(relative))
+            .output()
+            .unwrap()
+    };
+    for name in [
+        "refs/heads/wrong/old.bundle",
+        "config.lock",
+        "shallow/archive.bundle",
+        "packed-refs/archive.bundle",
+    ] {
+        let out = backup(name);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(!target.path().join(name).exists());
+        assert!(!target.path().join("refs/heads/wrong").exists());
+        assert!(!target.path().join("shallow").exists());
+        assert!(!target.path().join("filter-repo/already_ran").exists());
+    }
+    let out = backup("archives/saved.bak");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        run_git(target.path(), &["bundle", "verify", "archives/saved.bak"]).0,
+        0
+    );
+}
+
+#[test]
+fn shallow_source_cannot_claim_a_standalone_backup_even_when_forced() {
+    let repo = init_repo();
+    assert_eq!(
+        run_git(&repo, &["commit", "-qm", "second", "--allow-empty"]).0,
+        0
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let shallow = temp.path().join("shallow");
+    let (code, _, err) = run_git(
+        &repo,
+        &[
+            "clone",
+            "--no-local",
+            "--depth=1",
+            ".",
+            shallow.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let before = run_git(&shallow, &["show-ref", "--head"]).1;
+    let out = cli_command()
+        .current_dir(&shallow)
+        .args([
+            "--force",
+            "--partial",
+            "--backup",
+            "--backup-path",
+            "old.bundle",
+            "--path-rename",
+            "README.md:new",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("shallow"),
+        "{out:?}"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!shallow.join("old.bundle").exists());
+    assert_eq!(run_git(&shallow, &["show-ref", "--head"]).1, before);
+}
+
+#[test]
+fn backup_restores_full_named_branch_for_head_and_revision_range() {
+    for rev in ["HEAD", "HEAD~1..HEAD"] {
+        let repo = init_repo();
+        write_file(&repo, "another", "contents");
+        assert_eq!(run_git(&repo, &["add", "another"]).0, 0);
+        assert_eq!(run_git(&repo, &["commit", "-qm", "second"]).0, 0);
+        let name = run_git(&repo, &["symbolic-ref", "HEAD"]).1;
+        let before = run_git(&repo, &["rev-parse", "HEAD"]).1;
+        let outside = tempfile::tempdir().unwrap();
+        let bundle = outside.path().join("before.bundle");
+        let out = cli_command()
+            .current_dir(&repo)
+            .args(["--force", "--ref", rev, "--backup", "--backup-path"])
+            .arg(&bundle)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let (code, _, err) = run_git(
+            outside.path(),
+            &["clone", "--mirror", "before.bundle", "restored.git"],
+        );
+        assert_eq!(code, 0, "{err}");
+        let restored = outside.path().join("restored.git");
+        assert_eq!(run_git(&restored, &["rev-parse", name.trim()]).1, before);
+        assert_eq!(
+            run_git(&restored, &["rev-list", "--count", "--all"])
+                .1
+                .trim(),
+            "2"
+        );
+        assert_eq!(run_git(&restored, &["fsck", "--full"]).0, 0);
+    }
+}

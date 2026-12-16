@@ -22,6 +22,53 @@ fn any_cmd_contains_seq(cmds: &[Vec<String>], seq: &[&str]) -> bool {
 }
 
 #[test]
+fn explicit_none_preserves_reflogs_and_old_history_on_full_rewrites() {
+    for flags in [
+        &["--cleanup=none"][..],
+        &["--cleanup", "none"],
+        &["--cleanup", "--cleanup=none"],
+    ] {
+        let repo = init_repo();
+        let old = run_git(&repo, &["rev-parse", "HEAD"]).1;
+        let args = [&["--force", "--path-rename", "README.md:moved"][..], flags].concat();
+        let (out, log) = run_cli_with_git_spy(&repo, &args);
+        assert!(out.status.success(), "{flags:?}: {out:?}");
+        let cmds = git_commands_for_repo(&repo, &log);
+        assert!(
+            !any_cmd_contains_seq(&cmds, &["reflog", "expire"]),
+            "{flags:?}"
+        );
+        assert!(!any_cmd_contains_seq(&cmds, &["gc"]), "{flags:?}");
+        assert_ne!(run_git(&repo, &["rev-parse", "HEAD"]).1, old);
+        assert!(run_git(&repo, &["reflog", "--format=%H"])
+            .1
+            .contains(old.trim()));
+        assert_eq!(
+            run_git(&repo, &["cat-file", "-t", old.trim()]).1.trim(),
+            "commit"
+        );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("simply omit"));
+    }
+}
+
+#[test]
+fn distinct_targets_receive_objects_without_implicit_cleanup() {
+    let source = init_repo();
+    let target = tempfile::tempdir().unwrap();
+    assert_eq!(run_git(target.path(), &["init", "--bare", "-q"]).0, 0);
+    let target = target.path().canonicalize().unwrap();
+    let (out, log) =
+        run_cli_with_git_spy(&source, &["--force", "--target", target.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let cmds = git_commands_for_repo(&target, &log);
+    assert!(find_git_command(&cmds, "fast-import").is_some());
+    assert!(!any_cmd_contains_seq(&cmds, &["reflog", "expire"]));
+    assert!(!any_cmd_contains_seq(&cmds, &["gc"]));
+    let file = format!("refs/heads/{}:README.md", current_branch(&source));
+    assert_eq!(run_git(&target, &["show", &file]).1, "hello");
+}
+
+#[test]
 fn default_cleanup_runs_standard() {
     let repo = init_repo();
     let (out, inv) = run_cli_with_git_spy(&repo, &[]);

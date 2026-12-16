@@ -57,19 +57,33 @@ fn sensitive_fetch_all_from_bare_remote() {
     std::fs::create_dir_all(&bare).unwrap();
     assert_eq!(run_git(&bare, &["init", "--bare"]).0, 0);
 
-    // Seed repo
+    // Establish a common history and then publish a new upstream branch.
+    // Two independent initial commits can differ even when the files agree.
     let seed = init_repo();
+    let bare_str = bare.to_string_lossy().to_string();
+    assert_eq!(run_git(&seed, &["remote", "add", "origin", &bare_str]).0, 0);
+    assert_eq!(run_git(&seed, &["push", "-q", "origin", "--all"]).0, 0);
+    let repo = mktemp("fr_rs_consumer");
+    assert_eq!(
+        run_git(
+            &seed,
+            &[
+                "clone",
+                "--no-local",
+                "-q",
+                &bare_str,
+                repo.to_str().unwrap()
+            ]
+        )
+        .0,
+        0
+    );
     assert_eq!(run_git(&seed, &["checkout", "-b", "extra"]).0, 0);
     write_file(&seed, "extra.txt", "hello\n");
     run_git(&seed, &["add", "."]);
     run_git(&seed, &["commit", "-m", "extra"]);
-    let bare_str = bare.to_string_lossy().to_string();
-    assert_eq!(run_git(&seed, &["remote", "add", "origin", &bare_str]).0, 0);
     assert_eq!(run_git(&seed, &["push", "-q", "origin", "--all"]).0, 0);
 
-    // Consumer
-    let repo = init_repo();
-    assert_eq!(run_git(&repo, &["remote", "add", "origin", &bare_str]).0, 0);
     let (c0, _o0, _e0) = run_git(&repo, &["show-ref", "--verify", "refs/heads/extra"]);
     assert_ne!(c0, 0);
     run_tool_expect_success(&repo, |o| {

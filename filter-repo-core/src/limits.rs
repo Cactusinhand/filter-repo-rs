@@ -1,19 +1,24 @@
 use std::io;
 
-/// Maximum allowed data block size to avoid pathological allocations from
-/// malformed fast-export streams.
-pub const MAX_DATA_BLOCK_SIZE: usize = 500 * 1024 * 1024; // 500 MB
+/// Maximum allocation for an individual buffered block. Streamed blobs
+/// consume exactly the declared length without allocating it.
+pub const MAX_DATA_BLOCK_SIZE: usize = 500 * 1024 * 1024; // 500 MiB
 
-pub fn parse_data_size_header(line: &[u8]) -> io::Result<usize> {
+pub(crate) fn parse_blob_size(line: &[u8]) -> io::Result<u64> {
     let size_bytes = line
         .strip_prefix(b"data ")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid data header"))?;
-    let n = std::str::from_utf8(size_bytes)
+    std::str::from_utf8(size_bytes)
         .ok()
         .map(|s| s.trim())
-        .and_then(|s| s.parse::<usize>().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid data header"))?;
-    if n > MAX_DATA_BLOCK_SIZE {
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid data header"))
+}
+
+pub fn parse_data_size_header(line: &[u8]) -> io::Result<usize> {
+    let n = parse_blob_size(line)?;
+    if n > MAX_DATA_BLOCK_SIZE as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -22,5 +27,5 @@ pub fn parse_data_size_header(line: &[u8]) -> io::Result<usize> {
             ),
         ));
     }
-    Ok(n)
+    Ok(n as usize)
 }

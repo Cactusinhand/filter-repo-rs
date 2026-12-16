@@ -16,21 +16,26 @@ mod git_reader;
 mod git_refs;
 mod git_session;
 pub mod gitutil;
+mod import;
 #[cfg(test)]
 mod inspection_tests;
+mod inventory;
 #[doc(hidden)]
 pub mod message;
 mod migrate;
 pub mod opts;
+mod path_guard;
 mod pipes;
 mod preflight_error;
 mod preflight_output;
 mod preview;
+mod ref_guard;
 mod reports;
 mod rewrite;
 mod rewrite_output;
 mod rules;
 pub mod sanity;
+mod signatures;
 mod strip_ids;
 
 // Preserve the original module paths for library callers and benchmarks.

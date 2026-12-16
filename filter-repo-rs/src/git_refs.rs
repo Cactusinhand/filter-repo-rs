@@ -58,9 +58,14 @@ impl RefStore for GitRefs<'_> {
             .args(["symbolic-ref", "-q", "HEAD"])
             .output()?;
         match head.status.code() {
-            Some(0) => Ok(Some(
-                String::from_utf8_lossy(&head.stdout).trim().to_owned(),
-            )),
+            Some(0) => {
+                let name = std::str::from_utf8(head.stdout.trim_ascii_end())
+                    .map_err(|_| io::Error::other("non-UTF-8 HEAD target"))?;
+                if !name.starts_with("refs/") || !crate::ref_guard::valid_name(name) {
+                    return Err(io::Error::other("invalid symbolic HEAD target"));
+                }
+                Ok(Some(name.to_owned()))
+            }
             Some(1) => Ok(None), // Detached HEAD, not a Git failure.
             _ => Err(io::Error::other(format!(
                 "git symbolic-ref failed: {}",

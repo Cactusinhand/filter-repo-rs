@@ -1025,8 +1025,12 @@ fn test_check_replace_refs_in_loose_objects_with_replace_refs() -> io::Result<()
     let replace_dir = git_dir.join("refs").join("replace");
     fs::create_dir_all(&replace_dir)?;
 
-    // Create a fake replace ref file
-    fs::write(replace_dir.join("abc123def456"), "replacement_hash")?;
+    // A broken ref is now a preflight error. Use a real target object.
+    let head = get_current_commit_hash(temp_repo.path())?;
+    fs::write(
+        replace_dir.join("a".repeat(head.len())),
+        format!("{head}\n"),
+    )?;
 
     // Test with replace refs using context-based function
     let ctx = SanityCheckContext::new(temp_repo.path())?;
@@ -1055,10 +1059,13 @@ fn test_check_replace_refs_in_loose_objects_multiple_replace_refs() -> io::Resul
     let replace_dir = git_dir.join("refs").join("replace");
     fs::create_dir_all(&replace_dir)?;
 
-    // Create multiple fake replace ref files
-    fs::write(replace_dir.join("abc123def456"), "replacement_hash1")?;
-    fs::write(replace_dir.join("def456ghi789"), "replacement_hash2")?;
-    fs::write(replace_dir.join("ghi789jkl012"), "replacement_hash3")?;
+    let head = get_current_commit_hash(temp_repo.path())?;
+    for digit in ["a", "b", "c"] {
+        fs::write(
+            replace_dir.join(digit.repeat(head.len())),
+            format!("{head}\n"),
+        )?;
+    }
 
     // Test with multiple replace refs using context-based function
     let ctx = SanityCheckContext::new(temp_repo.path())?;

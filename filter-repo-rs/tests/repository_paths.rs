@@ -327,7 +327,15 @@ fn ambiguous_or_incomplete_marks_do_not_replace_the_last_valid_file() {
         fs::write(&prior, b"prior run").unwrap();
         let (out, _) = common::run_cli_with_git_fault(
             &repo,
-            &["--partial", "--force", "--path-rename", "old:new"],
+            // The report requests blob data. Mark 1 is a blob and mark 2
+            // is the required commit, so a lone mark 1 is incomplete.
+            &[
+                "--partial",
+                "--force",
+                "--write-report",
+                "--path-rename",
+                "old:new",
+            ],
             "fast-import --force",
             0,
             &replacement,
@@ -339,5 +347,39 @@ fn ambiguous_or_incomplete_marks_do_not_replace_the_last_valid_file() {
         );
         assert_eq!(fs::read(&prior).unwrap(), b"prior run");
         assert_eq!(fs::read_dir(&meta).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn complete_marks_without_imported_refs_cannot_publish_a_rewrite() {
+    let temp = fixture();
+    let repo = temp.path().join("work tree");
+    let before = git(&repo, &["show-ref", "--head"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let meta = repo.join(".git/filter-repo");
+    fs::create_dir(&meta).unwrap();
+    let prior = meta.join("target-marks");
+    fs::write(&prior, b"prior run").unwrap();
+
+    // A valid, existing object and the right mark count are insufficient
+    // when the importer did not write the branch it was given.
+    let (out, log) = common::run_cli_with_git_fault(
+        &repo,
+        &["--force", "--path-rename", "old:new"],
+        "fast-import --force",
+        0,
+        &format!(":1 {head}\n"),
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("New history written"));
+    assert_eq!(git(&repo, &["show-ref", "--head"]), before);
+    assert_eq!(fs::read(&prior).unwrap(), b"prior run");
+    assert_eq!(fs::read_dir(meta).unwrap().count(), 1);
+    let cmds = common::git_commands_for_repo(&repo, &log);
+    for cmd in ["reset", "gc"] {
+        assert!(
+            common::find_git_command(&cmds, cmd).is_none(),
+            "{cmd}: {cmds:?}"
+        );
     }
 }

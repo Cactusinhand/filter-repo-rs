@@ -35,6 +35,8 @@ pub(super) struct Arguments {
     pub options: Options,
     pub config: Option<PathBuf>,
     pub overrides: AnalyzeOverrides,
+    // An omitted flag and an explicit CleanupMode::None have different defaults.
+    pub cleanup: Option<CleanupMode>,
 }
 
 type Args = std::iter::Peekable<std::vec::IntoIter<String>>;
@@ -51,6 +53,7 @@ pub(super) fn parse(
         ..Options::default()
     };
     let mut overrides = AnalyzeOverrides::default();
+    let mut cleanup = None;
     let mut it = args.into_iter().peekable();
     while let Some(arg) = it.next() {
         let flag = arg.as_str();
@@ -248,13 +251,15 @@ pub(super) fn parse(
                 })?;
             }
             "--cleanup" => {
-                if let Some(value) =
-                    it.next_if(|s| matches!(s.as_str(), "none" | "standard" | "aggressive"))
-                {
-                    opts.cleanup = legacy_cleanup(&value, settings, opts.debug_mode, &mut warn)?;
-                } else {
-                    opts.cleanup = CleanupMode::Standard;
-                }
+                cleanup = Some(
+                    if let Some(value) =
+                        it.next_if(|s| matches!(s.as_str(), "none" | "standard" | "aggressive"))
+                    {
+                        legacy_cleanup(&value, settings, opts.debug_mode, &mut warn)?
+                    } else {
+                        CleanupMode::Standard
+                    },
+                );
             }
             arg if arg.starts_with("--cleanup=") => {
                 let value = &arg[10..];
@@ -263,11 +268,11 @@ pub(super) fn parse(
                         "--cleanup= requires a value of none|standard|aggressive",
                     ));
                 }
-                opts.cleanup = legacy_cleanup(value, settings, opts.debug_mode, &mut warn)?;
+                cleanup = Some(legacy_cleanup(value, settings, opts.debug_mode, &mut warn)?);
             }
             "--cleanup-aggressive" => {
                 guard_debug("--cleanup-aggressive", opts.debug_mode)?;
-                opts.cleanup = CleanupMode::Aggressive;
+                cleanup = Some(CleanupMode::Aggressive);
             }
             "--no-reencode" => {
                 guard_debug("--no-reencode", opts.debug_mode)?;
@@ -387,6 +392,7 @@ pub(super) fn parse(
         options: opts,
         config,
         overrides,
+        cleanup,
     })))
 }
 

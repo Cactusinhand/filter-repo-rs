@@ -8,29 +8,43 @@ use crate::gitutil::{is_bare_repository, run_required};
 use crate::migrate::has_origin;
 use filter_repo_core::ports::{Cleanup, EventSink, RewriteEvent};
 
-pub(crate) struct GitCleanup<'a>(pub &'a Path);
+pub(crate) struct GitCleanup<'a> {
+    pub target: &'a Path,
+    pub same_repo: bool,
+}
 
 impl Cleanup for GitCleanup<'_> {
     fn reset_worktree(&self, quiet: bool) -> io::Result<()> {
-        if is_bare_repository(self.0)? {
+        if is_bare_repository(self.target)? {
             return Ok(());
         }
         let mut reset = Command::new("git");
-        reset.arg("-C").arg(self.0).arg("reset");
+        reset.arg("-C").arg(self.target).arg("reset");
         if quiet {
             reset.arg("--quiet");
         }
-        run_required(reset.arg("--hard"), "git reset --hard")
+        run_required(
+            reset.arg("--hard").env("GIT_NO_LAZY_FETCH", "1"),
+            "git reset --hard",
+        )
     }
 
     fn remove_origin(&self, events: EventSink<'_>) -> io::Result<()> {
-        if !has_origin(self.0)? {
+        if !self.same_repo || !has_origin(self.target)? {
             return Ok(());
         }
+        // The staged transaction retired the original tracking refs.
+        // Newly fetched tips must survive a concurrent remote update.
+        if crate::migrate::has_tracking_refs(self.target)? {
+            return Err(io::Error::other(
+                "origin tracking refs changed before remote removal",
+            ));
+        }
+        crate::migrate::validate_origin_removal(self.target)?;
         events(RewriteEvent::RemovingOrigin);
         let status = Command::new("git")
             .arg("-C")
-            .arg(self.0)
+            .arg(self.target)
             .args(["remote", "rm", "origin"])
             .stderr(Stdio::null())
             .status()
@@ -47,7 +61,7 @@ impl Cleanup for GitCleanup<'_> {
         let mut reflog = Command::new("git");
         reflog
             .arg("-C")
-            .arg(self.0)
+            .arg(self.target)
             .args(["reflog", "expire", "--expire=now"]);
         if aggressive {
             reflog.arg("--expire-unreachable=now");
@@ -56,7 +70,7 @@ impl Cleanup for GitCleanup<'_> {
 
         let mut gc = Command::new("git");
         gc.arg("-C")
-            .arg(self.0)
+            .arg(self.target)
             .args(["gc", "--prune=now", "--quiet"]);
         if aggressive {
             gc.arg("--aggressive");
@@ -83,7 +97,12 @@ mod tests {
     fn reset_skips_bare_repositories() {
         let repo = tempfile::tempdir().unwrap();
         git(repo.path(), &["init", "--bare", "--quiet"]);
-        GitCleanup(repo.path()).reset_worktree(true).unwrap();
+        GitCleanup {
+            target: repo.path(),
+            same_repo: true,
+        }
+        .reset_worktree(true)
+        .unwrap();
     }
 
     #[test]
@@ -92,7 +111,10 @@ mod tests {
         git(repo.path(), &["init", "--quiet"]);
         git(repo.path(), &["remote", "add", "origin", "."]);
         git(repo.path(), &["remote", "add", "upstream", "."]);
-        let cleanup = GitCleanup(repo.path());
+        let cleanup = GitCleanup {
+            target: repo.path(),
+            same_repo: true,
+        };
         let events = std::cell::RefCell::new(Vec::new());
         let record = |event| events.borrow_mut().push(event);
         cleanup.remove_origin(&record).unwrap();
@@ -108,7 +130,12 @@ mod tests {
         git(repo.path(), &["init", "--quiet"]);
         git(repo.path(), &["remote", "add", "origin", "."]);
         std::fs::create_dir(repo.path().join(".git/config.lock")).unwrap();
-        let err = GitCleanup(repo.path()).remove_origin(&|_| {}).unwrap_err();
+        let err = GitCleanup {
+            target: repo.path(),
+            same_repo: true,
+        }
+        .remove_origin(&|_| {})
+        .unwrap_err();
         assert!(err.to_string().contains("non-zero exit status"), "{err}");
         assert!(has_origin(repo.path()).unwrap());
     }
@@ -116,7 +143,10 @@ mod tests {
     #[test]
     fn cleanup_propagates_git_errors() {
         let repo = tempfile::tempdir().unwrap();
-        let cleanup = GitCleanup(repo.path());
+        let cleanup = GitCleanup {
+            target: repo.path(),
+            same_repo: true,
+        };
         for aggressive in [false, true] {
             let err = cleanup.cleanup(aggressive).unwrap_err();
             assert!(

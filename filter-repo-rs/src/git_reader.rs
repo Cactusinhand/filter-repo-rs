@@ -1,7 +1,7 @@
 //! Git transport shared by the read-only use cases. Pipe management stays here;
 //! the caller selects which objects need more than their type and size.
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -173,6 +173,48 @@ impl<'a> GitReader<'a> {
     }
 }
 
+impl GitReader<'_> {
+    /// Read only an annotation's direct target and embedded name. Stream
+    /// past messages and signatures, checking every byte count and delimiter.
+    pub(crate) fn tag_headers(
+        &self,
+        ids: &[String],
+        visit: impl FnMut(&str, &str, Option<&str>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.query(Query::Contents, ids.iter().map(String::as_str), |reader| {
+            read_tag_headers(reader, ids, visit)
+        })
+    }
+
+    /// Resolve annotated and nested tags in one Git process. Older versions
+    /// of for-each-ref peel only one layer of an annotated tag.
+    pub(crate) fn peel_refs(
+        &self,
+        ids: &[String],
+        mut visit: impl FnMut(usize, &[u8], &[u8], u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.query(Query::Metadata, ids.iter().map(String::as_str), |reader| {
+            let mut line = Vec::new();
+            for i in 0..ids.len() {
+                line.clear();
+                reader.take(128).read_until(b'\n', &mut line)?;
+                let (id, kind, size) = crate::git_objects::parse_object(&line)?;
+                visit(i, id, kind, size)?;
+            }
+            if !reader.fill_buf()?.is_empty() {
+                return Err(io::Error::other("unexpected extra tag metadata"));
+            }
+            Ok(())
+        })
+    }
+}
+
 impl ObjectReader for GitReader<'_> {
     fn inventory(&self) -> io::Result<Inventory> {
         let mut inventory = self.query(Query::Reachable, std::iter::empty(), |reader| {
@@ -268,7 +310,7 @@ fn read_header<'a>(
     query: Query,
 ) -> io::Result<Option<(&'a str, u64)>> {
     line.clear();
-    reader.read_line(line)?;
+    reader.take(256).read_line(line)?;
     if !line.ends_with('\n') {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -303,6 +345,51 @@ fn read_header<'a>(
             "invalid cat-file batch header",
         )),
     }
+}
+
+fn read_tag_headers(
+    reader: &mut dyn BufRead,
+    ids: &[String],
+    mut visit: impl FnMut(&str, &str, Option<&str>) -> io::Result<()>,
+) -> io::Result<()> {
+    let bad = || io::Error::other("invalid annotated tag batch response");
+    let mut header = String::new();
+    let mut target = String::new();
+    let mut kind = String::new();
+    let mut name = String::new();
+    for id in ids {
+        let Some(("tag", size)) = read_header(reader, &mut header, id, Query::Contents)? else {
+            return Err(bad());
+        };
+        let mut payload = reader.take(size);
+        for field in [&mut target, &mut kind, &mut name] {
+            field.clear();
+            payload.by_ref().take(8192).read_line(field)?;
+            if !field.ends_with('\n') {
+                return Err(bad());
+            }
+            field.pop();
+        }
+        io::copy(&mut payload, &mut io::sink())?;
+        if payload.limit() != 0 || !reader.fill_buf()?.starts_with(b"\n") {
+            return Err(bad());
+        }
+        reader.consume(1);
+        let oid = target.strip_prefix("object ").ok_or_else(bad)?;
+        if ObjectFormat::from_hex(oid.as_bytes()).is_none() || oid.len() != id.len() {
+            return Err(bad());
+        }
+        let inner = match kind.as_str() {
+            "type tag" => Some(oid),
+            "type commit" | "type tree" | "type blob" => None,
+            _ => return Err(bad()),
+        };
+        visit(id, name.strip_prefix("tag ").ok_or_else(bad)?, inner)?;
+    }
+    if !reader.fill_buf()?.is_empty() {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 fn read_metadata(reader: &mut dyn BufRead, objects: &[Object]) -> io::Result<Vec<(String, u64)>> {
@@ -373,6 +460,35 @@ mod tests {
         assert_eq!(candidates.objects.len(), 2);
         assert_eq!(candidates.objects[1].oid, b);
         assert_eq!(candidates.objects[0].paths, ["src/a file"]);
+    }
+
+    #[test]
+    fn tag_headers_check_object_identity_payload_size_and_delimiter() {
+        let ids = ["a".repeat(40)];
+        let inner = "b".repeat(40);
+        let tag = format!("object {inner}\ntype tag\ntag v2\n\nannotation\n");
+        let data = format!("{} tag {}\n{tag}\n", ids[0], tag.len());
+        let mut count = 0;
+        read_tag_headers(&mut data.as_bytes(), &ids, |id, name, target| {
+            assert_eq!(id, ids[0]);
+            assert_eq!(name, "v2");
+            assert_eq!(target, Some(inner.as_str()));
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        for malformed in [
+            data.replace(&ids[0], &inner),
+            data.replace(" tag ", " blob "),
+            data.replace(&inner, "x"),
+            data.trim_end().to_owned(),
+            format!("{}!", &data[..data.len() - 1]),
+            format!("{data}{data}"),
+            format!("{} missing\n", ids[0]),
+        ] {
+            assert!(read_tag_headers(&mut malformed.as_bytes(), &ids, |_, _, _| Ok(())).is_err());
+        }
     }
 
     #[test]

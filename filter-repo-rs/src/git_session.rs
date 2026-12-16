@@ -9,17 +9,35 @@ use filter_repo_core::ports::{ImportChannel, RewriteSession, RewriteStreams};
 
 pub(crate) struct GitRewriteSession {
     exporter: ChildGuard,
+    warnings: Option<std::thread::JoinHandle<io::Result<()>>>,
     export: BufReader<ChildStdout>,
     import: Option<(ChildGuard, GitImportChannel)>,
 }
 
 impl GitRewriteSession {
+    /// Some Git versions load alternates lazily, after fast-import's
+    /// duplicate check. Prime that lookup before sending any blob bodies.
+    pub(crate) fn reuse_packed_objects(&mut self, format: ObjectFormat) {
+        if let Some((_, channel)) = &mut self.import {
+            // Empty blob, never a null OID. Null OIDs bypass object lookup.
+            // Its reply is bounded even when the blob exists in the target.
+            channel.probe = Some(match format {
+                ObjectFormat::Sha1 => "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+                ObjectFormat::Sha256 => {
+                    "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+                }
+            });
+        }
+    }
+
     pub(crate) fn open(mut export: Command, import: Option<Command>) -> io::Result<Self> {
         let mut exporter = ChildGuard::new(
             export
                 .spawn()
                 .map_err(|e| io::Error::other(format!("failed to spawn git fast-export: {e}")))?,
         );
+        let warnings =
+            crate::signatures::drain(exporter.child_mut().stderr.take(), import.is_none())?;
         let stdout = exporter
             .child_mut()
             .stdout
@@ -45,6 +63,8 @@ impl GitRewriteSession {
                 GitImportChannel {
                     input: BufWriter::new(input),
                     output: BufReader::new(output),
+                    probe: None,
+                    pending: None,
                 },
             ))
         } else {
@@ -52,6 +72,7 @@ impl GitRewriteSession {
         };
         Ok(Self {
             exporter,
+            warnings,
             export: BufReader::new(stdout),
             import,
         })
@@ -83,11 +104,12 @@ impl RewriteSession for GitRewriteSession {
     fn finish(mut self: Box<Self>, import_broken: bool) -> io::Result<()> {
         let (importer, flushed) = match self.import.take() {
             Some((child, mut channel)) => {
-                drop(channel.output);
                 let result = channel.input.flush();
                 // Close stdin before waiting; don't retry a failed flush on drop.
                 drop(channel.input.into_parts());
-                (Some(child), result)
+                // A single bounded probe reply may still be in the pipe.
+                // Keep it open until Git exits even if no get-mark followed.
+                (Some((child, channel.output)), result)
             }
             None => (None, Ok(())),
         };
@@ -99,7 +121,18 @@ impl RewriteSession for GitRewriteSession {
         // Always reap both before reporting the first failure. An exporter
         // killed because of a broken importer must not hide the import error.
         let export_status = self.exporter.wait();
-        let import_status = importer.map(|mut child| child.wait()).transpose();
+        let import_status = importer
+            .map(|(mut child, _output)| child.wait())
+            .transpose();
+        let notices = self
+            .warnings
+            .take()
+            .map(|thread| {
+                thread
+                    .join()
+                    .map_err(|_| io::Error::other("signature warning reader failed"))?
+            })
+            .transpose();
         let export_status = export_status.map_err(|e| stage_error("waiting for fast-export", e))?;
         let import_status = import_status.map_err(|e| stage_error("waiting for fast-import", e))?;
         if !export_status.success() && !stop_export {
@@ -112,6 +145,7 @@ impl RewriteSession for GitRewriteSession {
                 return Err(io::Error::other(format!("fast-import failed: {status}")));
             }
         }
+        notices?;
         flushed.map_err(|e| stage_error("flushing fast-import", e))?;
         if import_broken {
             return Err(io::Error::other("fast-import failed: broken pipe"));
@@ -123,10 +157,22 @@ impl RewriteSession for GitRewriteSession {
 struct GitImportChannel {
     input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
+    probe: Option<&'static str>,
+    pending: Option<&'static str>,
 }
 
 impl Write for GitImportChannel {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(oid) = self.probe.take() {
+            // Real fast-export emits this complete header first. Keep
+            // the private query out of replayable stream dumps.
+            if buf == b"feature done\n" {
+                self.input.write_all(buf)?;
+                writeln!(self.input, "cat-blob {oid}")?;
+                self.pending = Some(oid);
+                return Ok(buf.len());
+            }
+        }
         self.input.write(buf)
     }
 
@@ -139,7 +185,24 @@ impl ImportChannel for GitImportChannel {
     fn resolve_mark(&mut self, mark: u32) -> io::Result<Option<Vec<u8>>> {
         writeln!(self.input, "get-mark :{mark}")?;
         self.input.flush()?;
-        let mut line = Vec::with_capacity(64);
+        let mut line = Vec::with_capacity(80);
+        if let Some(oid) = self.pending.take() {
+            self.output.read_until(b'\n', &mut line)?;
+            let tail = line
+                .strip_prefix(oid.as_bytes())
+                .map(<[u8]>::trim_ascii_end);
+            match tail {
+                Some(b" missing") => {}
+                Some(b" blob 0") => {
+                    line.clear();
+                    self.output.read_until(b'\n', &mut line)?;
+                    if line != b"\n" {
+                        return Err(io::Error::other("invalid empty blob response"));
+                    }
+                }
+                _ => return Err(io::Error::other("invalid alternate object lookup response")),
+            }
+        }
         loop {
             line.clear();
             if self.output.read_until(b'\n', &mut line)? == 0 {
@@ -213,14 +276,14 @@ mod tests {
         let mut import = git(&["fast-import", "--quiet"]);
         import.stdin(Stdio::piped());
         let mut session = GitRewriteSession::open(export, Some(import)).unwrap();
+        session.reuse_packed_objects(ObjectFormat::Sha1);
         let streams = session.split();
         let mut stream = String::new();
         streams.export.read_to_string(&mut stream).unwrap();
         assert!(stream.ends_with("done\n"));
         let channel = streams.import.unwrap();
-        channel
-            .write_all(b"feature done\nblob\nmark :1\ndata 0\n\n")
-            .unwrap();
+        channel.write_all(b"feature done\n").unwrap();
+        channel.write_all(b"blob\nmark :1\ndata 0\n\n").unwrap();
         let oid = channel.resolve_mark(1).unwrap().unwrap();
         assert_eq!(oid, expected.stdout.trim_ascii_end());
         // With 'feature done' fast-import fails on EOF if finish drops the buffer.

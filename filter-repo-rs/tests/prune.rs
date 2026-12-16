@@ -31,28 +31,10 @@ fn prune_empty_non_merge_auto_maps_to_zero() {
         o.prune_empty = filter_repo_rs::opts::PruneMode::Auto;
     });
 
-    // Note: The current implementation may not actually prune empty commits from history
-    // but should map them appropriately in the commit-map. This test documents current behavior.
-    let commit_map = repo.join(".git").join("filter-repo").join("commit-map");
-    let data = fs::read_to_string(&commit_map).expect("commit-map");
-
-    // Verify that the second commit is tracked in the commit map (may not be pruned)
-    let mut found = false;
-    for line in data.lines() {
-        let mut parts = line.split_whitespace();
-        if let (Some(old), Some(new_)) = (parts.next(), parts.next()) {
-            if old == second {
-                // Document current behavior - commit may not be mapped to zeros
-                println!(
-                    "Commit {} maps to {} (expected behavior for current implementation)",
-                    old, new_
-                );
-                found = true;
-                break;
-            }
-        }
-    }
-    assert!(found, "expected to find mapping for second commit");
+    let data = fs::read_to_string(repo.join(".git/filter-repo/commit-map")).unwrap();
+    assert!(data
+        .lines()
+        .any(|l| l == format!("{second} {}", "0".repeat(second.len()))));
 }
 
 #[test]
@@ -537,7 +519,7 @@ fn octopus_merge_with_no_changes_no_ff_kept() {
 }
 
 #[test]
-fn empty_merge_with_no_parents() {
+fn auto_preserves_intentional_empty_parent_and_its_two_parent_merge() {
     let repo = init_repo();
     write_file(&repo, "keep/file.txt", "content\n");
     commit(&repo, "initial commit");
@@ -572,18 +554,21 @@ fn empty_merge_with_no_parents() {
 
     let commit_map = repo.join(".git").join("filter-repo").join("commit-map");
     let data = fs::read_to_string(&commit_map).expect("commit-map");
-    let mut found = false;
-    for line in data.lines() {
-        let mut parts = line.split_whitespace();
-        if let (Some(old), Some(new_)) = (parts.next(), parts.next()) {
-            if old == empty_merge {
-                assert_eq!(new_, "0000000000000000000000000000000000000000");
-                found = true;
-                break;
-            }
-        }
-    }
-    assert!(found, "empty merge should map to zero when pruned");
+    let mapping = data
+        .lines()
+        .find_map(|line| {
+            let (old, new) = line.split_once(' ')?;
+            (old == empty_merge).then_some(new)
+        })
+        .unwrap();
+    assert_ne!(mapping, "0".repeat(empty_merge.len()));
+    assert_eq!(
+        run_git(&repo, &["show", "-s", "--format=%P", mapping])
+            .1
+            .split_whitespace()
+            .count(),
+        2
+    );
 }
 
 #[test]

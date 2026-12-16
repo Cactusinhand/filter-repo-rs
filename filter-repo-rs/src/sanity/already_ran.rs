@@ -61,7 +61,18 @@ impl AlreadyRanChecker {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| io::Error::other("System time before Unix epoch"))?
             .as_secs();
-        write!(artifacts::create_file(&self.ran_file)?, "{current_time}")
+        let parent = self
+            .ran_file
+            .parent()
+            .ok_or_else(|| io::Error::other("missing marker directory"))?;
+        artifacts::validate_directory(parent)?;
+        artifacts::validate_file(&self.ran_file)?;
+        fs::create_dir_all(parent)?;
+        let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+        write!(pending, "{current_time}")?;
+        pending.as_file().sync_all()?;
+        pending.persist(&self.ran_file).map_err(|e| e.error)?;
+        Ok(())
     }
 
     pub fn clear_ran_marker(&self) -> io::Result<()> {

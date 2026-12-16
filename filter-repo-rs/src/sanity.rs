@@ -202,3 +202,17 @@ pub(crate) fn check(
     }
     Ok(())
 }
+
+/// The export can outlive the initial preflight by hours. Check the live
+/// index and tracked worktree once more before moving the branch.
+pub(crate) fn recheck_worktree(target: &Path) -> std::io::Result<()> {
+    use preflight::Repository;
+    let debug = DebugOutputManager::new(false);
+    let repo = repository::GitRepository::new(target, &debug);
+    if !repo.is_bare()? {
+        repo.worktree()?.validate().map_err(|_| {
+            std::io::Error::other("tracked files or the index changed during rewrite")
+        })?;
+    }
+    Ok(())
+}

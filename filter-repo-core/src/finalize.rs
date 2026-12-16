@@ -16,6 +16,11 @@ pub(crate) fn publish(
     mut changes: RefChanges,
     mut result: RewriteResult,
 ) -> Result<RewriteResult, ApplicationError> {
+    if result.summary.blob_tags_removed > 0 {
+        (ports.events)(crate::ports::RewriteEvent::DroppedBlobTags(
+            result.summary.blob_tags_removed,
+        ));
+    }
     if plan.safety_policy.dry_run {
         ports
             .reports
@@ -27,17 +32,36 @@ pub(crate) fn publish(
     let marks = ports.artifacts.read_marks().at(Stage::ReadMarks)?;
     result.commit_map = changes.resolve_commits(&marks)?;
     let mut updates = resolve_resets(ports.refs, &changes, &marks)?;
+    for (mark, old) in std::mem::take(&mut changes.modified_blobs) {
+        if let Some(old) = old {
+            if marks.get(&mark) != Some(old.as_slice()) {
+                changes.excluded_blobs.insert(old);
+            }
+        }
+    }
     drop(marks);
-    ports.artifacts.publish_marks().at(Stage::PublishMarks)?;
-    let before = ports.refs.snapshot().at(Stage::UpdateRefs)?;
+    updates
+        .delete
+        .extend(std::mem::take(&mut changes.dropped_tags));
+    let before = ports.refs.before_updates(&updates).at(Stage::UpdateRefs)?;
     updates.plan_deletes(&before, &changes.ref_renames)?;
     if !updates.set.is_empty() || !updates.delete.is_empty() {
         ports.refs.apply(&updates).at(Stage::UpdateRefs)?;
     }
-    update_head(ports.refs, &changes, &updates.apply_to(before)).at(Stage::UpdateHead)?;
+    let after = updates.apply_to(before);
+    update_head(ports.refs, &changes, &after).at(Stage::UpdateHead)?;
 
     result.ref_map = changes.ref_renames;
     result.statistics.refs_rewritten = result.ref_map.len();
+    ports
+        .artifacts
+        .prepare_publication(plan, &result)
+        .at(Stage::PreparePublication)?;
+    ports
+        .refs
+        .publish(&after, &changes.excluded_blobs, ports.strip_ids)
+        .at(Stage::UpdateRefs)?;
+    ports.artifacts.publish_marks().at(Stage::PublishMarks)?;
     ports
         .artifacts
         .write_maps(&result.commit_map, &result.ref_map)

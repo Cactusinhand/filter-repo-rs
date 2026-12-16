@@ -10,6 +10,40 @@ use filter_repo_core::ports::{EventSink, ReportSink, RewriteEvent};
 
 pub(crate) struct Reports<'a>(pub &'a Path);
 
+const WINDOWS: &str = "windows-path-report.txt";
+const TEXT: &str = "report.txt";
+const JSON: &str = "report.json";
+
+/// The same selection drives preflight and publication. Do not touch
+/// destinations for optional reports that this run will never emit.
+pub(crate) fn files(
+    output: &OutputPolicy,
+    result: &RewriteResult,
+) -> impl Iterator<Item = &'static str> {
+    let paths = &result.summary.path_compat;
+    [
+        (paths.sanitized != 0 || paths.skipped != 0).then_some(WINDOWS),
+        output.write_report.then_some(TEXT),
+        output.write_report_json.then_some(JSON),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+impl Reports<'_> {
+    pub(crate) fn published(&self, result: &RewriteResult, events: EventSink<'_>) {
+        let paths = &result.summary.path_compat;
+        if paths.sanitized != 0 || paths.skipped != 0 {
+            events(RewriteEvent::PathCompatibility {
+                policy: paths.policy.clone(),
+                sanitized: paths.sanitized,
+                skipped: paths.skipped,
+                report: self.0.join(WINDOWS).display().to_string(),
+            });
+        }
+    }
+}
+
 impl ReportSink for Reports<'_> {
     fn write_reports(
         &self,
@@ -18,12 +52,7 @@ impl ReportSink for Reports<'_> {
         result: &RewriteResult,
         events: EventSink<'_>,
     ) -> io::Result<()> {
-        let paths = &result.summary.path_compat;
-        if !output.write_report
-            && !output.write_report_json
-            && paths.sanitized == 0
-            && paths.skipped == 0
-        {
+        if files(output, result).next().is_none() {
             return Ok(());
         }
 
@@ -31,27 +60,22 @@ impl ReportSink for Reports<'_> {
         // Path compatibility hits always get a dedicated report, including
         // quiet runs without either of the general report flags.
         if let Some(windows) = &report.windows_path {
-            let path = self.0.join("windows-path-report.txt");
+            let path = self.0.join(WINDOWS);
             let mut file = create_file(&path)?;
             writeln!(file, "=== Windows Path Compatibility Report ===")?;
             windows.write(&mut file, "Sanitized paths", "Skipped paths")?;
-            events(RewriteEvent::PathCompatibility {
-                policy: windows.summary.policy.clone(),
-                sanitized: windows.summary.sanitized,
-                skipped: windows.summary.skipped,
-                report: path.display().to_string(),
-            });
         }
         if output.write_report {
-            let mut file = create_file(self.0.join("report.txt"))?;
+            let mut file = create_file(self.0.join(TEXT))?;
             report.write_text(&mut file, dry_run)?;
         }
         if output.write_report_json {
-            let mut file = create_file(self.0.join("report.json"))?;
+            let mut file = create_file(self.0.join(JSON))?;
             let json = serde_json::to_string_pretty(&report)
                 .map_err(|e| io::Error::other(format!("JSON serialization failed: {e}")))?;
             file.write_all(json.as_bytes())?;
         }
+        self.published(result, events);
         Ok(())
     }
 }
@@ -63,6 +87,8 @@ struct Summary {
     blobs_stripped_by_size: usize,
     blobs_stripped_by_sha: usize,
     blobs_modified: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob_tags_removed: Option<std::num::NonZeroUsize>,
 }
 
 #[derive(Serialize)]
@@ -134,6 +160,7 @@ fn build_report(result: &RewriteResult) -> ReportData {
             blobs_stripped_by_size: summary.stripped_by_size,
             blobs_stripped_by_sha: summary.stripped_by_sha,
             blobs_modified: summary.modified,
+            blob_tags_removed: std::num::NonZeroUsize::new(summary.blob_tags_removed),
         },
         statistics: Statistics {
             commits_processed: result.statistics.commits_processed,
@@ -197,6 +224,9 @@ impl ReportData {
             "Blobs modified by replace-text: {}",
             self.summary.blobs_modified
         )?;
+        if let Some(count) = self.summary.blob_tags_removed {
+            writeln!(out, "Blob tags removed: {count}")?;
+        }
         writeln!(out, "\n=== Statistics ===")?;
         writeln!(
             out,
@@ -266,6 +296,22 @@ mod tests {
             preview_json: false,
             debug_mode: false,
         }
+    }
+
+    #[test]
+    fn removed_blob_tags_are_reported_only_for_nonzero_counts() {
+        let mut result = RewriteResult::default();
+        result.summary.blob_tags_removed = 2;
+        let report = build_report(&result);
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["summary"]["blob_tags_removed"],
+            2
+        );
+        let mut text = Vec::new();
+        report.write_text(&mut text, false).unwrap();
+        assert!(String::from_utf8(text)
+            .unwrap()
+            .contains("Blob tags removed: 2"));
     }
 
     #[test]

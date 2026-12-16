@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use crate::git_objects::BlobSizeTracker;
 use crate::git_session::GitRewriteSession;
 use crate::gitutil::GitCapabilities;
+use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::plan::{ExportPolicy, OutputPolicy};
 use filter_repo_core::ports::{BlobSizes, EventSink, HistorySource, RewriteSession};
 
@@ -18,6 +19,7 @@ pub(crate) fn validate_refs(source: &Path, refs: &[String]) -> io::Result<()> {
     let status = Command::new("git")
         .arg("-C")
         .arg(source)
+        .env("GIT_NO_LAZY_FETCH", "1")
         .args(["rev-list", "--max-count=0"])
         .args(refs)
         .arg("--")
@@ -44,12 +46,49 @@ pub(crate) struct GitSettings<'a> {
 pub(crate) struct GitHistory<'a> {
     git: GitSettings<'a>,
     marks_path: Option<PathBuf>,
-    policy: &'a ExportPolicy,
+    import_dir: Option<PathBuf>,
+    import_format: Option<ObjectFormat>,
+    policy: ExportPolicy,
     refs: &'a [String],
     quiet: bool,
+    inventory: Option<&'a crate::inventory::Inventory>,
 }
 
 impl HistorySource for GitHistory<'_> {
+    fn defer_tips(&self) -> bool {
+        self.import_dir.is_some() && self.inventory.is_some_and(|i| i.many_refs())
+    }
+    fn tag_binding(
+        &self,
+        name: &[u8],
+        oid: &[u8],
+    ) -> io::Result<filter_repo_core::ports::TagBinding<'_>> {
+        match self.inventory {
+            Some(inventory) => inventory.tag_binding(name, oid),
+            None => Ok(filter_repo_core::ports::TagBinding::Direct),
+        }
+    }
+
+    fn tagged_blobs(&self) -> &[filter_repo_core::ports::TaggedBlob] {
+        self.inventory
+            .map(|v| v.blobs.as_slice())
+            .unwrap_or_default()
+    }
+    fn open_tagged_blob(&self, id: &[u8], size: u64) -> io::Result<Box<dyn io::BufRead>> {
+        crate::inventory::open_blob(self.git.source, id, size)
+    }
+    fn requires_done(&self) -> bool {
+        self.git.stream_override.is_none()
+    }
+
+    fn parent_paths(
+        &self,
+        oid: &[u8],
+        visit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        crate::path_guard::visit_tree(self.git.source, oid, visit)
+    }
+
     fn open(&self, dry_run: bool) -> io::Result<Box<dyn RewriteSession>> {
         let export = self.fast_export();
         let import = if dry_run {
@@ -61,7 +100,14 @@ impl HistorySource for GitHistory<'_> {
                 .ok_or_else(|| io::Error::other("missing import marks path"))?;
             Some(self.fast_import(path))
         };
-        Ok(Box::new(GitRewriteSession::open(export, import)?))
+        let mut session = GitRewriteSession::open(export, import)?;
+        if let Some(format) = self
+            .import_format
+            .filter(|_| !self.policy.no_data && self.git.stream_override.is_none())
+        {
+            session.reuse_packed_objects(format);
+        }
+        Ok(Box::new(session))
     }
 
     fn blob_sizes<'a>(
@@ -118,20 +164,49 @@ impl<'a> GitHistory<'a> {
         Ok(Self {
             git,
             marks_path: None,
-            policy,
+            import_dir: None,
+            import_format: None,
+            policy: policy.clone(),
             refs,
             quiet: output.quiet,
+            inventory: None,
         })
     }
 
     /// Attach the current run's private marks file only when opening the stream.
+    pub fn with_import(
+        mut self,
+        dir: Option<&Path>,
+        format: ObjectFormat,
+        inventory: Option<&'a crate::inventory::Inventory>,
+    ) -> Self {
+        self.import_format = dir.map(|_| format);
+        self.inventory = inventory;
+        self.import_dir = dir.map(Path::to_path_buf);
+        // Before Git 2.24 an annotated tag could not refer to a raw blob
+        // ID. Such exports need the contents and a blob mark.
+        if !self.git.caps.fast_export_mark_tags
+            && self.tagged_blobs().iter().any(|tag| tag.annotated)
+        {
+            self.policy.no_data = false;
+        }
+        self
+    }
+
     pub fn with_marks(mut self, path: Option<PathBuf>) -> Self {
         self.marks_path = path;
         self
     }
 
+    // An isolated fetch may contain objects the target has never seen.
+    pub fn with_source(mut self, source: &'a Path, shared_objects: bool) -> Self {
+        self.git.source = source;
+        self.policy.no_data &= shared_objects;
+        self
+    }
+
     fn fast_export(&self) -> Command {
-        let policy = self.policy;
+        let policy = &self.policy;
         // Test override: if provided, read a prebuilt stream from that file
         if let Some(stream_path) = self.git.stream_override {
             #[cfg(windows)]
@@ -156,10 +231,11 @@ impl<'a> GitHistory<'a> {
         if policy.quotepath {
             cmd.arg("-c").arg("core.quotepath=false");
         }
-        cmd.arg("fast-export");
+        cmd.arg("fast-export")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1");
         cmd.args(self.refs);
         cmd.arg("--show-original-ids")
-            .arg("--signed-tags=strip")
             .arg("--tag-of-filtered-object=rewrite")
             .arg("--fake-missing-tagger")
             .arg("--reference-excluded-parents")
@@ -177,7 +253,7 @@ impl<'a> GitHistory<'a> {
             cmd.arg("--mark-tags");
         }
         cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::null());
+        crate::signatures::configure(&mut cmd);
         cmd
     }
 
@@ -186,6 +262,9 @@ impl<'a> GitHistory<'a> {
         cmd.arg("-C").arg(self.git.target);
         // Config overrides must precede subcommand
         cmd.arg("-c").arg("core.ignorecase=false");
+        if let Some(dir) = &self.import_dir {
+            cmd.env("GIT_DIR", dir).env("GIT_NO_REPLACE_OBJECTS", "1");
+        }
         cmd.arg("fast-import");
         cmd.arg("--force").arg("--quiet");
         if self.git.caps.fast_export_anonymize_map {
@@ -243,6 +322,42 @@ mod tests {
         let cmd = export(&policy, &caps).unwrap();
         assert!(!has_arg(&cmd, "--reencode=yes"));
         assert!(!has_arg(&cmd, "--mark-tags"));
+    }
+
+    #[test]
+    fn legacy_exporters_need_data_for_annotated_blob_targets_only() {
+        let policy = ExportPolicy {
+            no_data: true,
+            ..Default::default()
+        };
+        for (supports_marks, annotated, ids_only) in [
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let caps = GitCapabilities {
+                fast_export_mark_tags: supports_marks,
+                ..Default::default()
+            };
+            let mut inventory = crate::inventory::Inventory::default();
+            inventory.blobs.push(filter_repo_core::ports::TaggedBlob {
+                name: b"refs/tags/release".to_vec(),
+                oid: vec![b'a'; 40],
+                size: 0,
+                annotated,
+                shared: true,
+            });
+            let command = GitHistory::prepare(
+                git(&caps),
+                &policy,
+                &["--all".into()],
+                &OutputPolicy::default(),
+            )
+            .unwrap()
+            .with_import(None, ObjectFormat::Sha1, Some(&inventory))
+            .fast_export();
+            assert_eq!(has_arg(&command, "--no-data"), ids_only);
+        }
     }
 
     #[test]

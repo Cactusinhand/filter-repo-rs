@@ -57,7 +57,7 @@ const TAGS: &[u8] = b"refs/tags/";
 
 impl RefPolicy {
     /// A matched rule is observable in the ref map even if both prefixes are equal.
-    pub(crate) fn rename_ref(&self, full: &[u8]) -> Option<Vec<u8>> {
+    pub fn rename_ref(&self, full: &[u8]) -> Option<Vec<u8>> {
         if let Some(name) = full.strip_prefix(HEADS) {
             rename(HEADS, name, self.branch_rename.as_ref())
         } else {
@@ -126,15 +126,8 @@ impl RefChanges {
         &mut self,
         marks: &TargetMarks,
     ) -> Result<CommitMap, DomainError> {
-        std::mem::take(&mut self.commit_pairs)
-            .into_iter()
-            .map(|(old, mark)| {
-                let target = mark
-                    .map(|n| marks.get(&n).cloned().ok_or(DomainError::MissingCommitMark))
-                    .transpose()?;
-                Ok((old, target))
-            })
-            .collect()
+        CommitMap::from_marks(std::mem::take(&mut self.commit_pairs), marks)
+            .ok_or(DomainError::MissingCommitMark)
     }
 
     /// If the current branch still exists, leave HEAD alone. Otherwise prefer

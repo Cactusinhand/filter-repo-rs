@@ -5,9 +5,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 
+use crate::reports::{self, Reports};
 use filter_repo_core::object_id::ObjectFormat;
-use filter_repo_core::plan::{CommitMap, RefMap, TargetMarks};
-use filter_repo_core::ports::{ArtifactStore, EventSink, RewriteEvent, StreamDumps};
+use filter_repo_core::plan::{
+    CommitMap, OutputPolicy, RefMap, RewritePlan, RewriteResult, TargetMarks,
+};
+use filter_repo_core::ports::{ArtifactStore, EventSink, ReportSink, RewriteEvent, StreamDumps};
 use tempfile::TempDir;
 
 const TARGET_MARKS: &str = "target-marks";
@@ -77,24 +80,30 @@ pub(crate) fn create_file(path: impl AsRef<Path>) -> io::Result<File> {
         .ok_or_else(|| io::Error::other("missing artifact directory"))?;
     validate_directory(parent)?;
     fs::create_dir_all(parent)?;
-    validate_file(path)?;
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.write(true).create(true).truncate(true).open(path)
+    // Truncating an existing file would retain its possibly public mode.
+    // A private inode also avoids writing through a swapped destination.
+    check_writable(path)?;
+    tempfile::NamedTempFile::new_in(parent)?
+        .persist(path)
+        .map_err(|e| e.error)
 }
 
 pub(crate) struct Artifacts<'a> {
     dir: &'a Path,
+    target: &'a Path,
+    same_repo: bool,
     import: Option<TempDir>,
     format: ObjectFormat,
 }
 
 impl<'a> Artifacts<'a> {
-    pub(crate) fn prepare(dir: &'a Path, dry_run: bool, format: ObjectFormat) -> io::Result<Self> {
+    pub(crate) fn prepare(
+        dir: &'a Path,
+        dry_run: bool,
+        format: ObjectFormat,
+        target: &'a Path,
+        same_repo: bool,
+    ) -> io::Result<Self> {
         let import = if dry_run {
             None
         } else {
@@ -112,9 +121,15 @@ impl<'a> Artifacts<'a> {
         };
         Ok(Self {
             dir,
+            target,
+            same_repo,
             import,
             format,
         })
+    }
+
+    pub(crate) fn staging_dir(&self) -> Option<&Path> {
+        self.import.as_ref().map(TempDir::path)
     }
 
     pub(crate) fn marks_path(&self) -> Option<PathBuf> {
@@ -122,9 +137,88 @@ impl<'a> Artifacts<'a> {
             .as_ref()
             .map(|temp| temp.path().join(TARGET_MARKS))
     }
+
+    fn import_dir(&self) -> io::Result<&Path> {
+        self.staging_dir()
+            .ok_or_else(|| io::Error::other("preview has no import directory"))
+    }
+
+    fn publish(&self, name: &str) -> io::Result<()> {
+        let destination = self.dir.join(name);
+        validate_directory(self.dir)?;
+        validate_file(&destination)?;
+        fs::rename(self.import_dir()?.join(name), destination)
+    }
+
+    fn check_locks(&self, plan: &RewritePlan) -> io::Result<()> {
+        let git_dir = self
+            .dir
+            .parent()
+            .ok_or_else(|| io::Error::other("missing Git directory"))?;
+        if plan.safety_policy.reset
+            && occupied(&git_dir.join("index.lock"))?
+            && !crate::gitutil::is_bare_repository(self.target)?
+        {
+            return Err(io::Error::other("git reset --hard blocked by index.lock"));
+        }
+        if self.same_repo && !plan.scope.partial && !plan.scope.sensitive {
+            let common = if git_dir.join("commondir").try_exists()? {
+                crate::migrate::common_directory(self.target)?
+            } else {
+                git_dir.to_path_buf()
+            };
+            if occupied(&common.join("config.lock"))? && crate::migrate::has_origin(self.target)? {
+                return Err(io::Error::other(
+                    "git remote rm origin blocked by config.lock",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn occupied(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+// A report or marker may already exist. Check write access without truncating
+// it before we know the ref transaction can be committed.
+fn check_writable(path: &Path) -> io::Result<()> {
+    validate_file(path)?;
+    if occupied(path)? {
+        OpenOptions::new().write(true).open(path)?;
+    }
+    Ok(())
+}
+
+impl ReportSink for Artifacts<'_> {
+    fn write_reports(
+        &self,
+        output: &OutputPolicy,
+        dry_run: bool,
+        result: &RewriteResult,
+        events: EventSink<'_>,
+    ) -> io::Result<()> {
+        if dry_run {
+            return Reports(self.dir).write_reports(output, true, result, events);
+        }
+        for name in reports::files(output, result) {
+            self.publish(name)?;
+        }
+        Reports(self.dir).published(result, events);
+        Ok(())
+    }
 }
 
 impl ArtifactStore for Artifacts<'_> {
+    fn temporary_blob(&self) -> io::Result<Box<dyn filter_repo_core::ports::BlobSpool>> {
+        Ok(Box::new(tempfile::tempfile()?))
+    }
+
     fn open_dumps(&self, events: EventSink<'_>) -> io::Result<StreamDumps> {
         let dir = self.dir.join("debug");
         events(RewriteEvent::DumpStreams(dir.display().to_string()));
@@ -140,18 +234,43 @@ impl ArtifactStore for Artifacts<'_> {
             .marks_path()
             .ok_or_else(|| io::Error::other("preview has no importer marks"))?;
         validate_file(&path)?;
+        // Git follows the caller's umask. Keep object IDs private after the
+        // file leaves the isolated import directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
         maps::read_marks(&path, self.format)
     }
 
-    fn publish_marks(&self) -> io::Result<()> {
-        let path = self
-            .marks_path()
-            .ok_or_else(|| io::Error::other("preview has no importer marks"))?;
-        fs::rename(path, self.dir.join(TARGET_MARKS))
+    fn prepare_publication(&self, plan: &RewritePlan, result: &RewriteResult) -> io::Result<()> {
+        self.check_locks(plan)?;
+        validate_destination(self.dir, false)?;
+        let refs = (!result.ref_map.is_empty()).then_some("ref-map");
+        let outputs = reports::files(&plan.output_policy, result)
+            .chain(refs)
+            .chain(["commit-map", "already_ran"]);
+        for name in outputs {
+            check_writable(&self.dir.join(name))
+                .map_err(|e| io::Error::new(e.kind(), format!("cannot write {name}: {e}")))?;
+        }
+        // Commit maps may span millions of rows. Detect a full filesystem
+        // while the import is private, preserving the previous run's maps.
+        let dir = self.import_dir()?;
+        maps::write_maps(dir, &result.commit_map, &result.ref_map)?;
+        Reports(dir).write_reports(&plan.output_policy, false, result, &|_| {})
     }
 
-    fn write_maps(&self, commits: &CommitMap, refs: &RefMap) -> io::Result<()> {
-        maps::write_maps(self.dir, commits, refs)
+    fn publish_marks(&self) -> io::Result<()> {
+        self.publish(TARGET_MARKS)
+    }
+
+    fn write_maps(&self, _commits: &CommitMap, refs: &RefMap) -> io::Result<()> {
+        if !refs.is_empty() {
+            self.publish("ref-map")?;
+        }
+        self.publish("commit-map")
     }
 }
 
@@ -164,7 +283,7 @@ mod tests {
     fn import_marks_start_in_an_empty_private_directory() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("filter-repo");
-        let store = Artifacts::prepare(&dir, false, ObjectFormat::Sha1).unwrap();
+        let store = Artifacts::prepare(&dir, false, ObjectFormat::Sha1, temp.path(), true).unwrap();
         let marks = store.marks_path().unwrap();
         assert!(marks.is_absolute());
         assert!(!marks.exists());

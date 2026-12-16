@@ -274,6 +274,7 @@ impl Options {
     pub(crate) fn commit_policy(&self) -> CommitPolicy {
         CommitPolicy {
             keep_empty: self.prune_empty == PruneMode::Never,
+            preserve_original_empty: self.prune_empty == PruneMode::Auto,
             keep_degenerate: self.no_ff || self.prune_degenerate == PruneMode::Never,
         }
     }
@@ -321,12 +322,6 @@ impl Options {
                 "selector preview requires dry-run filter mode",
             ));
         }
-        // References are sufficient when the original object store is available
-        // and filtering doesn't require inspecting the blob contents.
-        let auto_no_data = self.source == self.target
-            && self.replace_text_file.is_none()
-            && (self.max_blob_size.is_some() || self.strip_blobs_with_ids.is_some());
-
         Ok(RewritePlan {
             ref_policy: self.ref_policy(),
             commit_policy: self.commit_policy(),
@@ -336,7 +331,8 @@ impl Options {
             identity_policy: Default::default(),
             export: ExportPolicy {
                 date_order: self.date_order,
-                no_data: self.no_data || auto_no_data,
+                // Automatic reuse depends on the actual repository identity.
+                no_data: self.no_data,
                 quotepath: self.quotepath,
                 reencode: self.reencode,
                 require_reencode: self.reencode_requested == Some(true),
@@ -511,14 +507,14 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_plan_keeps_blob_data_when_content_or_another_repository_needs_it() {
+    fn rewrite_plan_leaves_automatic_reuse_to_the_repository_adapter() {
         let mut opts = Options {
             max_blob_size: Some(1024),
             ..Options::default()
         };
         let plan = opts.to_rewrite_plan().unwrap();
         assert_eq!(plan.blob_policy.max_size, Some(1024));
-        assert!(plan.export.no_data);
+        assert!(!plan.export.no_data);
 
         opts.replace_text_file = Some("rules".into());
         assert!(!opts.to_rewrite_plan().unwrap().export.no_data);

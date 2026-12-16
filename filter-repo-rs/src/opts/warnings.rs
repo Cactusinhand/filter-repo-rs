@@ -18,7 +18,7 @@ fn warn_legacy_cleanup_usage(mode: &str) {
     }
 
     let message = match mode {
-        "none" => "warning: --cleanup=none is deprecated; simply omit --cleanup to keep cleanup disabled.",
+        "none" => "warning: --cleanup=none is deprecated. Omitting it enables cleanup for full in-place rewrites.",
         "standard" => "warning: --cleanup=standard is deprecated; use --cleanup (boolean) to request standard cleanup.",
         "aggressive" => "warning: --cleanup=aggressive is deprecated; use --cleanup-aggressive in debug mode if you need the old aggressive behavior.",
         _ => "warning: --cleanup with an explicit value is deprecated; use --cleanup or --cleanup-aggressive instead.",

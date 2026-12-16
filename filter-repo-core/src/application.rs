@@ -16,6 +16,9 @@ pub fn run(
     repository
         .validate_refs(&plan.scope.refs)
         .at(Stage::ValidateRefs)?;
+    if plan.scope.partial && plan.scope.sensitive {
+        events(RewriteEvent::PartialSensitive);
+    }
     if plan.safety_policy.dry_run {
         return rewrite(plan, events);
     }
@@ -27,7 +30,7 @@ pub fn run(
     // The source can change as soon as fetch or migration starts. Preserve
     // the partial-write warning on all later failures, including marker I/O.
     let write = || {
-        if plan.scope.sensitive && !plan.scope.no_fetch {
+        if plan.scope.sensitive && !plan.scope.partial && !plan.scope.no_fetch {
             if repository.has_origin().at(Stage::Fetch)? {
                 events(RewriteEvent::FetchingOrigin);
                 repository.fetch_origin().at(Stage::Fetch)?;
@@ -75,7 +78,7 @@ pub fn execute(
         plan,
         previous_map,
         session.split(),
-        ports.strip_ids,
+        &ports,
         sizes.as_mut(),
         dumps.as_mut(),
     )

@@ -109,6 +109,7 @@ pub struct RefPolicy {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CommitPolicy {
     pub keep_empty: bool,
+    pub preserve_original_empty: bool,
     pub keep_degenerate: bool,
 }
 
@@ -144,10 +145,109 @@ pub struct RewriteStatistics {
     pub refs_rewritten: usize,
 }
 
-/// Imported object IDs are shared with the marks index during resolution.
-pub type TargetMarks = HashMap<u32, Arc<[u8]>>;
-/// Preserve stream order. A missing destination denotes a pruned commit.
-pub type CommitMap = Vec<(Vec<u8>, Option<Arc<[u8]>>)>;
+/// One contiguous record per validated mark. The numeric mark is never
+/// used to size the index: a sparse file containing u32::MAX is still small.
+#[derive(Debug, Clone)]
+pub struct TargetMarks(Arc<MarkRows>);
+
+#[derive(Debug)]
+enum MarkRows {
+    Sha1(Vec<(u32, [u8; 40])>),
+    Sha256(Vec<(u32, [u8; 64])>),
+}
+
+impl Default for TargetMarks {
+    fn default() -> Self {
+        Self(Arc::new(MarkRows::Sha1(Vec::new())))
+    }
+}
+
+impl TargetMarks {
+    pub fn sha1(mut rows: Vec<(u32, [u8; 40])>) -> Option<Self> {
+        sort_unique(&mut rows)?;
+        Some(Self(Arc::new(MarkRows::Sha1(rows))))
+    }
+
+    pub fn sha256(mut rows: Vec<(u32, [u8; 64])>) -> Option<Self> {
+        sort_unique(&mut rows)?;
+        Some(Self(Arc::new(MarkRows::Sha256(rows))))
+    }
+
+    pub fn get(&self, number: &u32) -> Option<&[u8]> {
+        match &*self.0 {
+            MarkRows::Sha1(rows) => lookup_mark(rows, *number),
+            MarkRows::Sha256(rows) => lookup_mark(rows, *number),
+        }
+    }
+}
+
+fn sort_unique<const N: usize>(rows: &mut [(u32, [u8; N])]) -> Option<()> {
+    // Git normally writes marks in increasing order. Other producers may
+    // emit them out of order, but duplicates always signal a corrupt index.
+    if !rows.is_sorted_by_key(|(number, _)| *number) {
+        rows.sort_unstable_by_key(|(number, _)| *number);
+    }
+    (!rows.windows(2).any(|pair| pair[0].0 == pair[1].0)).then_some(())
+}
+
+fn lookup_mark<const N: usize>(rows: &[(u32, [u8; N])], number: u32) -> Option<&[u8]> {
+    // Fast path for the dense, 1-based mark IDs of an unpruned export.
+    let index = number.checked_sub(1)? as usize;
+    if let Some((n, id)) = rows.get(index) {
+        if *n == number {
+            return Some(id);
+        }
+    }
+    let found = rows.binary_search_by_key(&number, |(n, _)| *n).ok()?;
+    Some(&rows[found].1)
+}
+
+/// Keep stream order and reuse the pending entries and mark table directly.
+/// A missing destination denotes a pruned commit.
+#[derive(Debug, Clone, Default)]
+pub struct CommitMap {
+    entries: Vec<(Vec<u8>, Option<u32>)>,
+    marks: TargetMarks,
+}
+
+impl CommitMap {
+    pub fn from_marks(entries: Vec<(Vec<u8>, Option<u32>)>, marks: &TargetMarks) -> Option<Self> {
+        if entries
+            .iter()
+            .filter_map(|(_, mark)| *mark)
+            .any(|mark| marks.get(&mark).is_none())
+        {
+            return None;
+        }
+        Some(Self {
+            entries,
+            marks: marks.clone(),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], Option<&[u8]>)> {
+        self.entries
+            .iter()
+            .map(|(old, mark)| (old.as_slice(), mark.and_then(|n| self.marks.get(&n))))
+    }
+}
+
+impl PartialEq for CommitMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for CommitMap {}
+
 pub type RefMap = BTreeSet<(Vec<u8>, Vec<u8>)>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -171,6 +271,7 @@ pub struct PathCompatStats {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StreamSummary {
+    pub blob_tags_removed: usize,
     pub stripped_by_size: usize,
     pub stripped_by_sha: usize,
     pub modified: usize,
@@ -191,6 +292,9 @@ pub struct Preview {
 /// and pending ref changes separate from committed repository state.
 #[derive(Default)]
 pub(crate) struct RefChanges {
+    pub dropped_tags: BTreeSet<Vec<u8>>,
+    pub excluded_blobs: std::collections::HashSet<Vec<u8>>,
+    pub modified_blobs: HashMap<u32, Option<Vec<u8>>>,
     pub ref_renames: RefMap,
     pub commit_pairs: Vec<(Vec<u8>, Option<u32>)>,
     pub updated_branch_refs: BTreeSet<Vec<u8>>,

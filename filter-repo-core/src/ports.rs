@@ -2,7 +2,8 @@
 use std::io::{self, BufRead, Write};
 
 use crate::plan::{
-    CommitMap, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewriteResult, TargetMarks,
+    CommitMap, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewritePlan, RewriteResult,
+    TargetMarks,
 };
 
 /// Repository operations around the stream. The caller owns all decisions
@@ -31,6 +32,8 @@ pub enum RewriteEvent {
     },
     FetchingOrigin,
     MissingOrigin,
+    PartialSensitive,
+    DroppedBlobTags(usize),
     RemovingOrigin,
     Completed,
 }
@@ -53,8 +56,55 @@ pub trait RewriteSession {
     fn finish(self: Box<Self>, import_broken: bool) -> io::Result<()>;
 }
 
+/// An object ref whose ultimate target is a blob, including those
+/// Git omits from the export stream entirely.
+pub struct TaggedBlob {
+    pub name: Vec<u8>,
+    pub oid: Vec<u8>,
+    pub size: u64,
+    pub annotated: bool,
+    pub shared: bool,
+}
+
+/// An export header can name a ref other than the annotation's embedded name.
+pub enum TagBinding<'a> {
+    Direct,
+    Nested(&'a [u8]),
+    Alias(&'a [u8]),
+}
+
 pub trait HistorySource {
+    /// An isolated importer can leave ref writes to the final transaction.
+    fn defer_tips(&self) -> bool {
+        false
+    }
+    fn tag_binding(&self, _name: &[u8], _oid: &[u8]) -> io::Result<TagBinding<'_>> {
+        Ok(TagBinding::Direct)
+    }
+    fn tagged_blobs(&self) -> &[TaggedBlob] {
+        &[]
+    }
+    fn open_tagged_blob(&self, _oid: &[u8], _size: u64) -> io::Result<Box<dyn BufRead>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "tagged blob unavailable",
+        ))
+    }
+    fn requires_done(&self) -> bool {
+        false
+    }
     fn open(&self, dry_run: bool) -> io::Result<Box<dyn RewriteSession>>;
+    /// A range export can inherit an untouched tree outside the stream.
+    fn parent_paths(
+        &self,
+        _oid: &[u8],
+        _visit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "external parent paths unavailable",
+        ))
+    }
     fn blob_sizes<'a>(
         &self,
         max_size: Option<usize>,
@@ -84,9 +134,24 @@ pub struct StreamDumps {
     pub filtered: Box<dyn Write>,
 }
 
+/// Private scratch storage used only while framing a large replacement.
+pub trait BlobSpool: io::Read + Write + io::Seek {}
+impl<T: io::Read + Write + io::Seek> BlobSpool for T {}
+
 pub trait ArtifactStore {
+    fn temporary_blob(&self) -> io::Result<Box<dyn BlobSpool>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "temporary blob storage unavailable",
+        ))
+    }
+
     fn open_dumps(&self, events: EventSink<'_>) -> io::Result<StreamDumps>;
     fn read_marks(&self) -> io::Result<TargetMarks>;
+    /// Stage the maps and validate the remaining destinations before changing refs.
+    fn prepare_publication(&self, _plan: &RewritePlan, _result: &RewriteResult) -> io::Result<()> {
+        Ok(())
+    }
     /// Publish this import's marks only after resolving commits and resets.
     fn publish_marks(&self) -> io::Result<()>;
     fn write_maps(&self, commits: &CommitMap, refs: &RefMap) -> io::Result<()>;
@@ -95,10 +160,25 @@ pub trait ArtifactStore {
 pub trait RefStore {
     fn resolve_revision(&self, name: &[u8]) -> io::Result<Vec<u8>>;
     fn snapshot(&self) -> io::Result<RefSnapshot>;
+    /// Ref updates computed from marks can supplement the importer's
+    /// snapshot. Validate both before merging with any untouched targets.
+    fn before_updates(&self, _updates: &RefUpdates) -> io::Result<RefSnapshot> {
+        self.snapshot()
+    }
     fn apply(&self, updates: &RefUpdates) -> io::Result<()>;
     /// None means detached HEAD, not a failure to read the repository.
     fn symbolic_head(&self) -> io::Result<Option<String>>;
     fn set_head(&self, name: &str) -> io::Result<()>;
+    /// Validate the complete staged result and publish the selected refs.
+    /// In-memory stores can apply their updates directly.
+    fn publish(
+        &self,
+        _after: &RefSnapshot,
+        _excluded: &std::collections::HashSet<Vec<u8>>,
+        _requested: &dyn StripIds,
+    ) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub trait ReportSink {

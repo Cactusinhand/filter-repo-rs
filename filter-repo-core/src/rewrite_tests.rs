@@ -28,6 +28,7 @@ enum Fault {
     Publication(&'static str),
     MissingMark,
     FailedSizeBatch,
+    MissingLiveMark,
 }
 
 #[derive(Default, Clone)]
@@ -49,9 +50,11 @@ struct Memory {
     input: &'static [u8],
     fault: Fault,
     missing_origin: bool,
+    defer_tips: bool,
     original: Buffer,
     filtered: Buffer,
     imported: Buffer,
+    live_queries: Rc<RefCell<Vec<u32>>>,
     stages: Rc<RefCell<Vec<&'static str>>>,
     maps: RefCell<Option<(CommitMap, RefMap)>>,
     updates: RefCell<Option<RefUpdates>>,
@@ -91,6 +94,8 @@ struct Session {
 struct Importer {
     buffer: Buffer,
     broken: bool,
+    live_queries: Rc<RefCell<Vec<u32>>>,
+    missing_live_mark: bool,
 }
 
 impl Write for Importer {
@@ -106,8 +111,13 @@ impl Write for Importer {
 }
 
 impl ImportChannel for Importer {
-    fn resolve_mark(&mut self, _: u32) -> io::Result<Option<Vec<u8>>> {
-        panic!("no previous commit map: mark lookup is not needed")
+    fn resolve_mark(&mut self, mark: u32) -> io::Result<Option<Vec<u8>>> {
+        self.live_queries.borrow_mut().push(mark);
+        assert!(
+            self.buffer.0.borrow().ends_with(b"\n\n"),
+            "a mark query cannot interrupt an incomplete commit or tag command"
+        );
+        Ok((!self.missing_live_mark).then(|| vec![b'f'; 40]))
     }
 }
 
@@ -171,6 +181,9 @@ impl RewriteRepository for Memory {
 }
 
 impl HistorySource for Memory {
+    fn defer_tips(&self) -> bool {
+        self.defer_tips
+    }
     fn open(&self, dry_run: bool) -> io::Result<Box<dyn RewriteSession>> {
         self.stages.borrow_mut().push("open");
         Ok(Box::new(Session {
@@ -178,6 +191,8 @@ impl HistorySource for Memory {
             import: (!dry_run).then(|| Importer {
                 buffer: self.imported.clone(),
                 broken: self.fault == Fault::BrokenPipe,
+                live_queries: self.live_queries.clone(),
+                missing_live_mark: self.fault == Fault::MissingLiveMark,
             }),
             stages: self.stages.clone(),
             fault: self.fault,
@@ -227,9 +242,9 @@ impl ArtifactStore for Memory {
     fn read_marks(&self) -> io::Result<TargetMarks> {
         self.record("marks")?;
         if self.fault == Fault::MissingMark {
-            return Ok(TargetMarks::new());
+            return Ok(TargetMarks::default());
         }
-        Ok([(2, vec![b'f'; 40].into())].into())
+        Ok(TargetMarks::sha1(vec![(2, [b'f'; 40]), (3, [b'f'; 40])]).unwrap())
     }
 
     fn publish_marks(&self) -> io::Result<()> {
@@ -314,6 +329,64 @@ fn plan() -> RewritePlan {
 }
 
 #[test]
+fn unreferenced_commits_do_not_query_the_live_importer() {
+    let memory = Memory {
+        input: HISTORY,
+        ..Default::default()
+    };
+    let previous = crate::message::ShortHashMapper::from_reader(
+        &b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"[..],
+    )
+    .unwrap();
+    execute(&plan(), memory.ports(), previous).unwrap();
+    assert!(memory.live_queries.borrow().is_empty());
+}
+
+const LIVE_HISTORY: &[u8] = b"commit refs/heads/main\nmark :2\noriginal-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndata 0\n\n\
+commit refs/heads/main\nmark :3\noriginal-oid bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ndata 6\nissue\nfrom :2\nM 100644 :1 src/a\n\n\
+tag v1\nfrom :3\ndata 24\naaaaaaa bbbbbbb BBBBBBB\ndone\n";
+
+#[test]
+fn live_hashes_are_queried_once_on_use_after_message_replacement() {
+    let memory = Memory {
+        input: LIVE_HISTORY,
+        ..Default::default()
+    };
+    let mut plan = plan();
+    plan.message_policy = crate::message::MessagePolicy::from_bytes(b"issue==>AAAAAAA\n").unwrap();
+    let previous = crate::message::ShortHashMapper::from_reader(
+        &b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cccccccccccccccccccccccccccccccccccccccc\n"[..],
+    )
+    .unwrap();
+    execute(&plan, memory.ports(), previous).unwrap();
+    assert_eq!(memory.live_queries.borrow().as_slice(), &[2, 3]);
+    let stream = memory.imported.0.borrow();
+    let text = std::str::from_utf8(&stream).unwrap();
+    assert!(text.contains("data 8\nfffffff\nfrom :2"), "{text}");
+    assert!(
+        text.ends_with("data 24\nfffffff fffffff fffffff\ndone\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn missing_live_hash_cannot_reuse_a_stale_prior_mapping() {
+    let memory = Memory {
+        input: LIVE_HISTORY,
+        fault: Fault::MissingLiveMark,
+        ..Default::default()
+    };
+    let previous = crate::message::ShortHashMapper::from_reader(
+        &b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cccccccccccccccccccccccccccccccccccccccc\n"[..],
+    )
+    .unwrap();
+    let err = execute(&plan(), memory.ports(), previous).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(memory.live_queries.borrow().as_slice(), &[2]);
+    assert_eq!(*memory.stages.borrow(), ["open", "abort"]);
+}
+
+#[test]
 fn rewrites_binary_history_and_flushes_tags_before_done() {
     let memory = Memory {
         input: HISTORY,
@@ -322,6 +395,7 @@ fn rewrites_binary_history_and_flushes_tags_before_done() {
     let mut plan = plan();
     plan.output_policy.dump_streams = true;
     let result = execute(&plan, memory.ports(), None).unwrap();
+    assert!(memory.live_queries.borrow().is_empty());
     assert_eq!(result.statistics.commits_processed, 1);
     assert_eq!(result.statistics.blobs_processed, 1);
     assert_eq!(memory.original.0.borrow().as_slice(), HISTORY);
@@ -331,8 +405,8 @@ M 100644 :1 app/a\n\nreset refs/tags/v1\nfrom :2\ndone\n";
     assert_eq!(memory.imported.0.borrow().as_slice(), expected);
     assert_eq!(memory.filtered.0.borrow().as_slice(), expected);
     assert_eq!(
-        result.commit_map,
-        [(vec![b'a'; 40], Some(vec![b'f'; 40].into()))]
+        result.commit_map.iter().collect::<Vec<_>>(),
+        [([b'a'; 40].as_slice(), Some([b'f'; 40].as_slice()))]
     );
     assert_eq!(
         *memory.stages.borrow(),
@@ -341,9 +415,9 @@ M 100644 :1 app/a\n\nreset refs/tags/v1\nfrom :2\ndone\n";
             "open",
             "finish",
             "marks",
-            "publish_marks",
             "snapshot",
             "head",
+            "publish_marks",
             "maps",
             "reset",
             "report",
@@ -485,11 +559,11 @@ fn publication_stops_at_the_first_failed_stage() {
         "open",
         "finish",
         "marks",
-        "publish_marks",
         "snapshot",
         "refs",
         "head",
         "set_head",
+        "publish_marks",
         "maps",
         "reset",
         "report",
@@ -573,9 +647,9 @@ fn partial_and_sensitive_preserve_origin_even_with_explicit_cleanup() {
                 "open",
                 "finish",
                 "marks",
-                "publish_marks",
                 "snapshot",
                 "head",
+                "publish_marks",
                 "maps",
                 "report",
                 "aggressive"
@@ -593,10 +667,10 @@ commit refs/heads/main\nmark :3\noriginal-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     };
     let result = execute(&plan(), memory.ports(), None).unwrap();
     assert_eq!(
-        result.commit_map,
+        result.commit_map.iter().collect::<Vec<_>>(),
         [
-            (vec![b'b'; 40], Some(vec![b'f'; 40].into())),
-            (vec![b'a'; 40], None)
+            ([b'b'; 40].as_slice(), Some([b'f'; 40].as_slice())),
+            ([b'a'; 40].as_slice(), None)
         ]
     );
     assert_eq!(memory.maps.take().unwrap().0, result.commit_map);
@@ -770,7 +844,9 @@ fn run_with_repository(
                 assert_eq!(path, "before.bundle");
                 "backup_notice"
             }
-            RewriteEvent::DumpStreams(_)
+            RewriteEvent::PartialSensitive => "partial_notice",
+            RewriteEvent::DroppedBlobTags(_)
+            | RewriteEvent::DumpStreams(_)
             | RewriteEvent::InvalidBlobSize(_)
             | RewriteEvent::BlobSizeFallback(_)
             | RewriteEvent::PathCompatibility { .. } => panic!("unexpected adapter warning"),
@@ -809,7 +885,7 @@ fn preview_validates_refs_but_skips_backup_origin_changes_and_marker() {
 }
 
 #[test]
-fn sensitive_fetch_depends_on_origin_and_no_fetch_independently_of_partial_mode() {
+fn sensitive_fetch_requires_full_scope_origin_and_fetch_enabled() {
     for (partial, no_fetch, missing_origin, expected) in [
         (
             false,
@@ -817,12 +893,7 @@ fn sensitive_fetch_depends_on_origin_and_no_fetch_independently_of_partial_mode(
             false,
             &["has_origin", "fetch_notice", "fetch", "migrate"][..],
         ),
-        (
-            true,
-            false,
-            false,
-            &["has_origin", "fetch_notice", "fetch"][..],
-        ),
+        (true, false, false, &[][..]),
         (
             false,
             false,
@@ -844,7 +915,10 @@ fn sensitive_fetch_depends_on_origin_and_no_fetch_independently_of_partial_mode(
         plan.output_policy.quiet = true;
         plan.safety_policy.backup = true;
         run_with_repository(&memory, plan).unwrap();
-        let calls = memory.stages.take();
+        let mut calls = memory.stages.take();
+        if partial {
+            assert_eq!(calls.remove(1), "partial_notice");
+        }
         assert_eq!(&calls[..3], ["validate", "backup", "backup_notice"]);
         let prepare = calls.iter().position(|s| *s == "prepare").unwrap();
         assert_eq!(&calls[3..prepare], expected);
@@ -886,11 +960,11 @@ fn failures_stop_at_the_first_error_and_only_writes_warn_about_partial_results()
         "open",
         "finish",
         "marks",
-        "publish_marks",
         "snapshot",
         "refs",
         "head",
         "set_head",
+        "publish_marks",
         "maps",
         "reset",
         "report",
@@ -950,4 +1024,53 @@ fn failures_stop_at_the_first_error_and_only_writes_warn_about_partial_results()
         memory.stages.take(),
         ["validate", "prepare", "open", "finish"]
     );
+}
+
+#[test]
+fn a_private_import_can_defer_many_tips_without_losing_marks_or_the_witness() {
+    let memory=Memory {
+        input:b"commit refs/heads/main\nmark :2\noriginal-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndata 0\n\ncommit refs/heads/topic\nmark :3\noriginal-oid bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ndata 0\nfrom :2\nM 100644 :1 src/a\n\ndone\n",
+        defer_tips:true,
+        ..Default::default()
+    };
+    execute(&plan(), memory.ports(), None).unwrap();
+    let bytes = memory.imported.0.borrow();
+    assert!(
+        bytes.ends_with(b"reset refs/heads/topic\n\ndone\n"),
+        "{:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let updates = memory.updates.take().unwrap();
+    assert_eq!(updates.set.len(), 1);
+    assert_eq!(updates.set[b"refs/heads/topic".as_slice()], vec![b'f'; 40]);
+}
+
+#[test]
+fn missing_deferred_tip_marks_are_fatal_even_for_pruned_commits() {
+    let memory=Memory {
+        input:b"commit refs/heads/main\nmark :2\noriginal-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndata 0\n\ncommit refs/heads/topic\nmark :4\noriginal-oid bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ndata 0\nfrom :2\nM 100644 :1 excluded\n\ndone\n",
+        defer_tips:true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        execute(&plan(), memory.ports(), None),
+        Err(ApplicationError::Domain(DomainError::MissingResetMark))
+    ));
+    assert!(memory.maps.borrow().is_none());
+}
+
+#[test]
+fn an_annotated_tip_only_needs_one_staged_ref_write() {
+    let input=b"commit refs/heads/main\nmark :2\noriginal-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndata 0\n\ncommit refs/tags/v2\nmark :3\noriginal-oid bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ndata 0\nfrom :2\nM 100644 :1 src/a\n\ntag v2\nmark :4\nfrom :3\ndata 4\ntag\n\ndone\n";
+    let memory = Memory {
+        input,
+        defer_tips: true,
+        ..Default::default()
+    };
+    execute(&plan(), memory.ports(), None).unwrap();
+    let bytes = memory.imported.0.borrow();
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("reset refs/tags/v2\n\ntag v2\nmark :4\nfrom :3")
+    );
+    assert!(memory.updates.borrow().is_none());
 }

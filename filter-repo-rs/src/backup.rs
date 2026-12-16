@@ -1,23 +1,115 @@
 //! Create a Git bundle without consulting command-line or execution flags.
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use time::macros::format_description;
 
-use crate::gitutil::git_dir;
+use crate::{gitutil, path_guard, ref_guard};
+use filter_repo_core::plan::RefSnapshot;
+
+/// A revision range passed straight to bundle create produces an incremental
+/// bundle. Save the complete history of every selected positive ref instead,
+/// including the named branch when the caller selects HEAD.
+fn backup_scope(source: &Path, refs: &[String]) -> io::Result<(Vec<String>, RefSnapshot)> {
+    if refs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no refs specified for backup",
+        ));
+    }
+    let mut expected = gitutil::get_all_refs(source)?;
+    let Some(selected) = ref_guard::selected_refs(source, refs)? else {
+        return Ok((refs.to_owned(), expected));
+    };
+    expected.retain(|key, _| selected.contains(key));
+    if expected.is_empty() || expected.len() != selected.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "backup requires named source refs",
+        ));
+    }
+    let mut names: Vec<_> = selected.into_iter().collect();
+    names.sort_unstable();
+    Ok((names, expected))
+}
+
+fn verify_bundle(source: &Path, path: &Path, mut expected: RefSnapshot) -> io::Result<()> {
+    let path = std::path::absolute(path)?;
+    gitutil::run_required(
+        Command::new("git")
+            .arg("-C")
+            .arg(source)
+            .args(["bundle", "verify"])
+            .arg(&path),
+        "git bundle verify",
+    )?;
+    let heads = Command::new("git")
+        .arg("-C")
+        .arg(source)
+        .args(["bundle", "list-heads"])
+        .arg(&path)
+        .output()?;
+    let mismatch = || io::Error::other("backup bundle refs do not match the original selection");
+    if !heads.status.success() {
+        return Err(io::Error::other("git bundle list-heads failed"));
+    }
+    for line in std::str::from_utf8(&heads.stdout)
+        .map_err(|_| mismatch())?
+        .lines()
+    {
+        let (id, name) = line.split_once(' ').ok_or_else(mismatch)?;
+        if name != "HEAD" && expected.remove(name).as_deref() != Some(id) {
+            return Err(mismatch());
+        }
+    }
+    if !expected.is_empty() {
+        return Err(mismatch());
+    }
+    // bundle verify inspects only the header and prerequisites. Check the
+    // compressed pack and trailer too, without importing the old history.
+    let mut reader = BufReader::new(fs::File::open(&path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 || line.starts_with(b"-") {
+            return Err(io::Error::other("expected a complete backup bundle"));
+        }
+        if line == b"\n" {
+            break;
+        }
+    }
+    // Reconcile BufReader's lookahead with the inherited file descriptor.
+    let offset = reader.stream_position()?;
+    let mut pack = reader.into_inner();
+    pack.seek(io::SeekFrom::Start(offset))?;
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(source)
+        .args(["unpack-objects", "-n", "-q"])
+        .stdin(pack)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("invalid or truncated backup pack"));
+    }
+    Ok(())
+}
 
 /// Bundle the selected source refs. The caller decides when a backup is needed.
 pub(crate) fn create_backup(
     source: &Path,
+    target: &Path,
     refs: &[String],
     destination: Option<&Path>,
 ) -> io::Result<PathBuf> {
-    let git_dir = git_dir(source).map_err(|e| {
+    let git_dir = gitutil::git_dir(source).map_err(|e| {
         io::Error::other(format!("failed to resolve git dir for {:?}: {e}", source))
     })?;
+    let (refs, expected) = backup_scope(source, refs)?;
 
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -35,56 +127,63 @@ pub(crate) fn create_backup(
 
     let bundle_path = match destination {
         Some(path) => {
-            let resolved = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                source.join(path)
-            };
+            let resolved = source.join(path);
             if resolved.is_dir() || resolved.extension().is_none() {
-                fs::create_dir_all(&resolved)?;
                 resolved.join(&bundle_name)
             } else {
-                if let Some(parent) = resolved.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent)?;
-                    }
-                }
                 resolved
             }
         }
         None => {
             let dest = git_dir.join("filter-repo");
             crate::artifacts::validate_directory(&dest)?;
-            fs::create_dir_all(&dest)?;
             dest.join(&bundle_name)
         }
     };
 
-    if refs.is_empty() {
+    // Stream the bundle into a private sibling. Git itself can replace a
+    // file supplied as an argument. Never let it open the final destination.
+    let resolved = if destination.is_some() {
+        let path = path_guard::backup_destination(&bundle_path)?;
+        path_guard::protect_backup(source, &path)?;
+        if target != source {
+            path_guard::protect_backup(target, &path)?;
+        }
+        path
+    } else {
+        bundle_path.clone()
+    };
+    if resolved.symlink_metadata().is_ok() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no refs specified for backup",
+            io::ErrorKind::AlreadyExists,
+            "backup destination already exists",
         ));
     }
-
+    let parent = resolved
+        .parent()
+        .ok_or_else(|| io::Error::other("missing backup directory"))?;
+    fs::create_dir_all(parent)?;
+    let pending = tempfile::Builder::new()
+        .prefix(".backup-")
+        .tempfile_in(parent)?;
     let status = Command::new("git")
         .arg("-C")
         .arg(source)
-        .arg("bundle")
-        .arg("create")
-        // Git changes cwd to the source. Preserve the user-facing path but
-        // pass Git the same absolute location used by our filesystem calls.
-        .arg(std::path::absolute(&bundle_path)?)
+        .args(["bundle", "create", "-"])
         .args(refs)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .stdout(Stdio::from(pending.reopen()?))
+        .stderr(Stdio::null())
         .status()
         .map_err(|e| io::Error::other(format!("failed to run git bundle create: {e}")))?;
-
     if !status.success() {
         return Err(io::Error::other(format!(
             "git bundle create failed with status {status}"
         )));
     }
-
+    pending.as_file().sync_all()?;
+    verify_bundle(source, pending.path(), expected)?;
+    pending.persist_noclobber(&resolved).map_err(|e| e.error)?;
     Ok(bundle_path)
 }
 
@@ -117,7 +216,8 @@ mod tests {
     #[test]
     fn create_backup_errors_when_refs_are_empty() {
         let repo = init_repo_with_commit();
-        let err = create_backup(repo.path(), &[], None).expect_err("empty refs should fail");
+        let err =
+            create_backup(repo.path(), repo.path(), &[], None).expect_err("empty refs should fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("no refs specified"));
     }
@@ -125,7 +225,7 @@ mod tests {
     #[test]
     fn create_backup_errors_for_non_git_source() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let err = create_backup(dir.path(), &["--all".into()], None)
+        let err = create_backup(dir.path(), dir.path(), &["--all".into()], None)
             .expect_err("non-git source should fail");
         assert!(
             err.to_string().contains("failed to resolve git dir"),
@@ -134,12 +234,17 @@ mod tests {
     }
 
     #[test]
-    fn create_backup_errors_when_git_bundle_fails() {
+    fn create_backup_rejects_unknown_refs() {
         let repo = init_repo_with_commit();
-        let err = create_backup(repo.path(), &["refs/heads/does-not-exist".into()], None)
-            .expect_err("invalid refs should fail backup");
+        let err = create_backup(
+            repo.path(),
+            repo.path(),
+            &["refs/heads/does-not-exist".into()],
+            None,
+        )
+        .expect_err("invalid refs should fail backup");
         assert!(
-            err.to_string().contains("git bundle create failed"),
+            err.to_string().contains("ref validation failed"),
             "unexpected error: {err}"
         );
     }
@@ -147,8 +252,8 @@ mod tests {
     #[test]
     fn create_backup_bundle_name_uses_numeric_timestamp() {
         let repo = init_repo_with_commit();
-        let bundle =
-            create_backup(repo.path(), &["--all".into()], None).expect("backup should succeed");
+        let bundle = create_backup(repo.path(), repo.path(), &["--all".into()], None)
+            .expect("backup should succeed");
         let name = bundle
             .file_name()
             .and_then(|n| n.to_str())
@@ -198,8 +303,13 @@ mod tests {
         let repo = init_repo_with_commit();
         let out_dir = tempfile::tempdir().expect("create output dir");
         let target_dir = out_dir.path().join("bundles");
-        let bundle = create_backup(repo.path(), &["--all".into()], Some(&target_dir))
-            .expect("backup should succeed");
+        let bundle = create_backup(
+            repo.path(),
+            repo.path(),
+            &["--all".into()],
+            Some(&target_dir),
+        )
+        .expect("backup should succeed");
         assert!(
             bundle.starts_with(&target_dir),
             "bundle path should be under override directory"

@@ -1,10 +1,12 @@
 //! Byte-oriented replacement policies for messages and blob content.
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::io::{self, BufRead};
 #[cfg(test)]
 use std::io::{Read, Write};
+use std::ops::Bound::{Included, Unbounded};
 
 use aho_corasick::AhoCorasick;
 use regex::bytes::{Captures, NoExpand, Regex, RegexBuilder};
@@ -56,6 +58,17 @@ pub fn rewrite_message(
 
 pub fn expand_bytes_template(tpl: &[u8], caps: &Captures) -> Vec<u8> {
     let mut out = Vec::with_capacity(tpl.len() + 16);
+    expand_bytes_template_into(tpl, caps, &mut out).expect("writing to a Vec cannot fail");
+    out
+}
+
+/// Share capture semantics with byte-limited blob output. A captured range
+/// can be repeated many times, so callers must be able to stop mid-template.
+pub(crate) fn expand_bytes_template_into(
+    tpl: &[u8],
+    caps: &Captures,
+    out: &mut impl std::io::Write,
+) -> io::Result<()> {
     let mut i = 0;
     while i < tpl.len() {
         let b = tpl[i];
@@ -64,7 +77,7 @@ pub fn expand_bytes_template(tpl: &[u8], caps: &Captures) -> Vec<u8> {
             if i < tpl.len() {
                 let nb = tpl[i];
                 if nb == b'$' {
-                    out.push(b'$');
+                    out.write_all(b"$")?;
                     i += 1;
                     continue;
                 }
@@ -74,7 +87,7 @@ pub fn expand_bytes_template(tpl: &[u8], caps: &Captures) -> Vec<u8> {
                     let c = tpl[i];
                     if c.is_ascii_digit() {
                         seen = true;
-                        num = num * 10 + (c - b'0') as usize;
+                        num = num.saturating_mul(10).saturating_add((c - b'0') as usize);
                         i += 1;
                     } else {
                         break;
@@ -82,24 +95,24 @@ pub fn expand_bytes_template(tpl: &[u8], caps: &Captures) -> Vec<u8> {
                 }
                 if seen && num > 0 {
                     if let Some(m) = caps.get(num) {
-                        out.extend_from_slice(m.as_bytes());
+                        out.write_all(m.as_bytes())?;
                     }
                     continue;
                 }
-                out.push(b'$');
-                out.push(nb);
+                out.write_all(b"$")?;
+                out.write_all(&[nb])?;
                 i += 1;
                 continue;
             } else {
-                out.push(b'$');
+                out.write_all(b"$")?;
                 break;
             }
         } else {
-            out.push(b);
+            out.write_all(&[b])?;
             i += 1;
         }
     }
-    out
+    Ok(())
 }
 
 const AHO_CORASICK_THRESHOLD: usize = 3;
@@ -146,6 +159,10 @@ impl LiteralMatcher {
         (Self { ac }, pairs)
     }
 
+    pub(crate) fn automaton(&self) -> Option<&AhoCorasick> {
+        self.ac.as_ref()
+    }
+
     pub fn would_change(&self, pairs: &[LiteralRule], data: &[u8]) -> bool {
         if let Some(ac) = &self.ac {
             return ac.find(data).is_some();
@@ -172,6 +189,7 @@ impl MessageReplacer {
         Self { pairs, matcher }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_with_change(&self, data: Vec<u8>) -> (Vec<u8>, bool) {
         self.matcher.apply_with_change(&self.pairs, data)
     }
@@ -223,42 +241,50 @@ fn valid_mapping(old: &[u8], new: &[u8]) -> bool {
     ObjectFormat::from_hex(old).is_some() && ObjectFormat::from_hex(new).is_some()
 }
 
-fn mapped_oid(new: &[u8]) -> Option<Vec<u8>> {
-    (!new.iter().all(|&byte| byte == b'0')).then(|| new.to_ascii_lowercase())
+enum Target {
+    Pruned,
+    Known(Box<[u8]>),
+    Pending(u32),
 }
 
+impl Target {
+    fn known(new: &[u8]) -> Self {
+        if new.iter().all(|&byte| byte == b'0') {
+            Self::Pruned
+        } else {
+            Self::Known(new.to_ascii_lowercase().into_boxed_slice())
+        }
+    }
+}
+
+/// An ordered index handles both exact IDs and abbreviations. A prefix lookup
+/// needs at most two adjacent entries, with no second copy of every key.
 pub struct ShortHashMapper {
-    lookup: HashMap<Vec<u8>, Option<Vec<u8>>>,
-    prefix_index: HashMap<Vec<u8>, Vec<Vec<u8>>>,
-    cache: RefCell<HashMap<Vec<u8>, Option<Vec<u8>>>>,
-    regex: regex::bytes::Regex,
+    lookup: BTreeMap<Box<[u8]>, RefCell<Target>>,
+    regex: Regex,
 }
 
 impl ShortHashMapper {
     pub fn from_reader(mut rdr: impl BufRead) -> io::Result<Option<Self>> {
-        let mut lookup: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
-        let mut prefix_index: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
+        let mut lookup = BTreeMap::new();
         let mut line = Vec::with_capacity(2 * ObjectFormat::Sha256.hex_len() + 3);
         while rdr.read_until(b'\n', &mut line)? > 0 {
-            while line.last().copied() == Some(b'\n') || line.last().copied() == Some(b'\r') {
+            while matches!(line.last(), Some(b'\n' | b'\r')) {
                 line.pop();
             }
             let mut parts = line.splitn(2, |&b| b == b' ');
             if let (Some(old), Some(new)) = (parts.next(), parts.next()) {
                 if valid_mapping(old, new) {
-                    lookup.insert(old.to_ascii_lowercase(), mapped_oid(new));
+                    lookup.insert(
+                        old.to_ascii_lowercase().into_boxed_slice(),
+                        RefCell::new(Target::known(new)),
+                    );
                 }
             }
             line.clear();
         }
         if lookup.is_empty() {
             return Ok(None);
-        }
-        for old in lookup.keys() {
-            prefix_index
-                .entry(old[..MIN_SHORT_HASH_LEN].to_vec())
-                .or_default()
-                .push(old.clone());
         }
         let max_len = ObjectFormat::Sha256.hex_len();
         let pattern = format!(r"(?i)\b[0-9a-f]{{{MIN_SHORT_HASH_LEN},{max_len}}}\b");
@@ -267,68 +293,106 @@ impl ShortHashMapper {
             .dfa_size_limit(10 << 20)
             .build()
             .map_err(|e| io::Error::other(format!("invalid short-hash regex: {e}")))?;
-        Ok(Some(Self {
-            lookup,
-            prefix_index,
-            cache: RefCell::new(HashMap::new()),
-            regex,
-        }))
-    }
-
-    pub fn rewrite(&self, data: Vec<u8>) -> Vec<u8> {
-        self.regex
-            .replace_all(&data, |caps: &regex::bytes::Captures| {
-                let m = caps.get(0).expect("short hash match");
-                self.translate(m.as_bytes())
-                    .unwrap_or_else(|| m.as_bytes().to_vec())
-            })
-            .into_owned()
-    }
-
-    fn translate(&self, candidate: &[u8]) -> Option<Vec<u8>> {
-        if candidate.len() < MIN_SHORT_HASH_LEN {
-            return None;
-        }
-        let key = candidate.to_ascii_lowercase();
-        let mut cache = self.cache.borrow_mut();
-        if let Some(entry) = cache.get(&key) {
-            return entry.clone();
-        }
-        // A 40-digit token can name a SHA-1 object or abbreviate SHA-256.
-        // A full record (including a pruned commit) always takes precedence.
-        let resolved = if let Some(exact) = self.lookup.get(&key) {
-            exact.clone()
-        } else {
-            self.lookup_prefix(&key)
-        };
-        cache.insert(key, resolved.clone());
-        resolved
+        Ok(Some(Self { lookup, regex }))
     }
 
     pub fn update_mapping(&mut self, old_full: &[u8], new_full: &[u8]) {
-        if !valid_mapping(old_full, new_full) {
-            return;
+        if valid_mapping(old_full, new_full) {
+            self.insert(old_full, Target::known(new_full));
         }
-        let old_norm = old_full.to_ascii_lowercase();
-        if !self.lookup.contains_key(&old_norm) {
-            self.prefix_index
-                .entry(old_norm[..MIN_SHORT_HASH_LEN].to_vec())
-                .or_default()
-                .push(old_norm.clone());
-        }
-        self.lookup.insert(old_norm, mapped_oid(new_full));
-        self.cache.get_mut().clear();
     }
 
-    fn lookup_prefix(&self, short: &[u8]) -> Option<Vec<u8>> {
-        let entries = self.prefix_index.get(short.get(..MIN_SHORT_HASH_LEN)?)?;
-        let mut matches_iter = entries.iter().filter(|full| full.starts_with(short));
-        let full_old = matches_iter.next()?;
-        if matches_iter.next().is_some() {
-            return None;
+    pub(crate) fn register_mark(&mut self, old: &[u8], mark: u32) {
+        if ObjectFormat::from_hex(old).is_some() {
+            // Supersede even a previously cached or pruned destination. Never
+            // ask for the new object ID until it is actually referenced.
+            self.insert(old, Target::Pending(mark));
         }
-        let new_full = self.lookup.get(full_old)?.as_ref()?;
-        Some(new_full.get(..short.len())?.to_vec())
+    }
+
+    fn insert(&mut self, old: &[u8], target: Target) {
+        self.lookup.insert(
+            old.to_ascii_lowercase().into_boxed_slice(),
+            RefCell::new(target),
+        );
+    }
+
+    pub fn rewrite(&self, data: Vec<u8>) -> Vec<u8> {
+        let Ok(out) = self.replace(data, |_, _| Ok::<_, Infallible>(None));
+        out
+    }
+
+    pub(crate) fn rewrite_live(
+        &self,
+        data: Vec<u8>,
+        mut query: impl FnMut(u32) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<Vec<u8>> {
+        self.replace(data, |mark, width| {
+            let id = query(mark)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "missing live commit mark")
+            })?;
+            if id.len() != width
+                || ObjectFormat::from_hex(&id).is_none()
+                || id.iter().all(|&b| b == b'0')
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid live commit ID",
+                ));
+            }
+            Ok(Some(id))
+        })
+    }
+
+    fn replace<E>(
+        &self,
+        data: Vec<u8>,
+        mut resolve: impl FnMut(u32, usize) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<Vec<u8>, E> {
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        for hit in self.regex.find_iter(&data) {
+            let key = hit.as_bytes().to_ascii_lowercase();
+            let mut matches = self
+                .lookup
+                .range::<[u8], _>((Included(key.as_slice()), Unbounded));
+            let Some((old, target)) = matches.next() else {
+                continue;
+            };
+            if !old.starts_with(&key) {
+                continue;
+            }
+            // A complete SHA-1 ID wins over a matching SHA-256 abbreviation.
+            let exact = old.len() == key.len();
+            if !exact
+                && matches
+                    .next()
+                    .is_some_and(|(next, _)| next.starts_with(&key))
+            {
+                continue;
+            }
+            let mut target = target.borrow_mut();
+            if let Target::Pending(mark) = *target {
+                let Some(id) = resolve(mark, old.len())? else {
+                    continue;
+                };
+                *target = Target::known(&id);
+            }
+            let Target::Known(new) = &*target else {
+                continue;
+            };
+            let Some(replacement) = new.get(..if exact { new.len() } else { key.len() }) else {
+                continue;
+            };
+            out.extend_from_slice(&data[cursor..hit.start()]);
+            out.extend_from_slice(replacement);
+            cursor = hit.end();
+        }
+        if cursor == 0 {
+            return Ok(data);
+        }
+        out.extend_from_slice(&data[cursor..]);
+        Ok(out)
     }
 }
 
@@ -533,6 +597,50 @@ mod tests {
 
         let out = replacer.apply(b"a".to_vec());
         assert_eq!(out, b"c".to_vec());
+    }
+
+    #[test]
+    fn live_lookups_require_a_unique_candidate_and_an_id_from_the_same_format() {
+        let old = format!("1234567{}", "a".repeat(33));
+        let live = format!("1234567{}", "b".repeat(33));
+        let map = format!("{old} {}\n", "0".repeat(40));
+        let mut mapper = ShortHashMapper::from_reader(map.as_bytes())
+            .unwrap()
+            .unwrap();
+        mapper.register_mark(live.as_bytes(), 17);
+        let msg = b"1234567 ffffffff 1234567a";
+        assert_eq!(
+            mapper
+                .rewrite_live(msg.to_vec(), |_| panic!("ambiguous, absent, or pruned"))
+                .unwrap(),
+            msg
+        );
+        for invalid in [vec![b'f'; 64], vec![b'0'; 40], vec![b'!'; 40]] {
+            let err = mapper
+                .rewrite_live(b"1234567b".to_vec(), |_| Ok(Some(invalid.clone())))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        let mut calls = 0;
+        let output = mapper
+            .rewrite_live(format!("1234567B {live}").into_bytes(), |mark| {
+                assert_eq!(mark, 17);
+                calls += 1;
+                Ok(Some(vec![b'C'; 40]))
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(output, format!("cccccccc {}", "c".repeat(40)).as_bytes());
+        mapper.register_mark(live.as_bytes(), 21);
+        assert_eq!(
+            mapper
+                .rewrite_live(b"1234567b".to_vec(), |mark| {
+                    assert_eq!(mark, 21);
+                    Ok(Some(vec![b'd'; 40]))
+                })
+                .unwrap(),
+            b"dddddddd"
+        );
     }
 
     #[test]

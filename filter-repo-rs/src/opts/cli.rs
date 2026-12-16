@@ -47,6 +47,7 @@ fn resolve(
         options: mut opts,
         config: explicit,
         overrides,
+        cleanup,
     } = args;
     let config = explicit.or(env_config);
     opts.analyze = load_config(&opts.source, config.as_deref(), opts.debug_mode)?;
@@ -65,11 +66,23 @@ fn resolve(
     })?;
     opts.apply_git_capabilities(caps)?;
 
-    // Preserve legacy --cleanup=none's existing default for full rewrites.
-    if opts.cleanup == CleanupMode::None && !opts.is_partial_rewrite() && !opts.dry_run {
-        opts.cleanup = CleanupMode::Standard;
-    }
+    opts.cleanup = cleanup.unwrap_or_else(|| {
+        if !opts.is_partial_rewrite() && !opts.dry_run && same_directory(&opts.source, &opts.target)
+        {
+            CleanupMode::Standard
+        } else {
+            CleanupMode::None
+        }
+    });
     Ok(opts)
+}
+
+fn same_directory(source: &Path, target: &Path) -> bool {
+    source == target
+        || matches!(
+            (source.canonicalize(), target.canonicalize()),
+            (Ok(source), Ok(target)) if source == target
+        )
 }
 
 /// Missing defaults are optional; a path selected by the caller is required.

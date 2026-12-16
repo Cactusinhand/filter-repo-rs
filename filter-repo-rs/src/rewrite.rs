@@ -1,4 +1,5 @@
 //! Composition root for the real repository and external rewrite rules.
+use std::cell::OnceCell;
 use std::io;
 use std::path::Path;
 
@@ -6,8 +7,9 @@ use crate::artifacts::{self, Artifacts};
 use crate::git_cleanup::GitCleanup;
 use crate::git_refs::GitRefs;
 use crate::gitutil::{git_dir, object_format};
+use crate::import::Import;
+use crate::inventory::{Inventory, Target};
 use crate::pipes::{self, GitHistory, GitSettings};
-use crate::reports::Reports;
 use crate::rules::RuleFiles;
 use crate::{backup, migrate, rewrite_output, sanity, FilterRepoResult};
 use filter_repo_core::application;
@@ -22,6 +24,7 @@ pub(crate) struct RewriteInputs<'a> {
 }
 
 pub(crate) fn run(mut plan: RewritePlan, inputs: RewriteInputs<'_>) -> FilterRepoResult<()> {
+    crate::gitutil::require_repository_environment()?;
     let git = inputs.git;
     sanity::check(
         &plan.safety_policy,
@@ -44,26 +47,90 @@ pub(crate) fn run(mut plan: RewritePlan, inputs: RewriteInputs<'_>) -> FilterRep
         .into());
     }
 
+    let same_repo = git.source == git.target
+        || git_dir(git.source)?.canonicalize()? == target_git_dir.canonicalize()?;
+    // Reports count exported payloads and raw dumps may be replayed. Preserve
+    // their historical behavior, including ID-only size and strip filters.
+    let output = &plan.output_policy;
+    let wants_payloads = output.write_report || output.write_report_json || output.dump_streams;
+    let filters_by_id = plan.blob_policy.max_size.is_some() || inputs.rules.strip_ids.is_some();
+    plan.export.no_data |=
+        same_repo && inputs.rules.text.is_none() && (!wants_payloads || filters_by_id);
+
     // A failed input or capability check must not create a backup, fetch
     // into the current branch or migrate the source's remote-tracking refs.
     let (previous_map, strip_ids) = inputs.rules.load(&mut plan, &debug_dir, format)?;
     let history = GitHistory::prepare(git, &plan.export, &plan.scope.refs, &plan.output_policy)?;
+    let original = if plan.safety_policy.dry_run {
+        None
+    } else {
+        Some(Target::read(git.target)?)
+    };
     let repo = Repository {
+        plan: &plan,
+        staged: OnceCell::new(),
+        same_repo,
         source: git.source,
         target: git.target,
         backup_path: inputs.backup_path,
     };
     let result = application::run(&plan, &repo, &rewrite_output::event, |plan, events| {
-        let artifacts = Artifacts::prepare(&debug_dir, plan.safety_policy.dry_run, format)
+        let artifacts = Artifacts::prepare(
+            &debug_dir,
+            plan.safety_policy.dry_run,
+            format,
+            git.target,
+            same_repo,
+        )
+        .at(Stage::Prepare)?;
+        let staged = repo.staged.get();
+        let source = staged.map_or(git.source, |s| s.path());
+        let shared = same_repo && !staged.is_some_and(migrate::FetchedRefs::fetched);
+        let inventory = git
+            .stream_override
+            .is_none()
+            .then(|| Inventory::read(source, plan, shared))
+            .transpose()
             .at(Stage::Prepare)?;
-        let history = history.with_marks(artifacts.marks_path());
+        let import = artifacts
+            .staging_dir()
+            .zip(original.as_ref())
+            .map(|(dir, original)| {
+                Import::new(
+                    dir,
+                    git.target,
+                    format,
+                    original,
+                    staged.filter(|_| same_repo),
+                    inventory.as_ref(),
+                    plan,
+                )
+            })
+            .transpose()
+            .at(Stage::Prepare)?;
+        let history = history
+            .with_source(source, shared)
+            .with_marks(artifacts.marks_path())
+            .with_import(
+                import.as_ref().map(Import::path),
+                format,
+                inventory.as_ref(),
+            );
+        let live = GitRefs(git.target);
+        let refs: &dyn filter_repo_core::ports::RefStore = match &import {
+            Some(staged) => staged,
+            None => &live,
+        };
         let ports = RewritePorts {
             events,
             history: &history,
             artifacts: &artifacts,
-            refs: &GitRefs(git.target),
-            reports: &Reports(&debug_dir),
-            cleanup: &GitCleanup(git.target),
+            refs,
+            reports: &artifacts,
+            cleanup: &GitCleanup {
+                target: git.target,
+                same_repo,
+            },
             strip_ids: &strip_ids,
         };
         application::execute(plan, ports, previous_map)
@@ -75,18 +142,46 @@ pub(crate) fn run(mut plan: RewritePlan, inputs: RewriteInputs<'_>) -> FilterRep
 }
 
 struct Repository<'a> {
+    plan: &'a RewritePlan,
+    same_repo: bool,
+    staged: OnceCell<migrate::FetchedRefs>,
     source: &'a Path,
     target: &'a Path,
     backup_path: Option<&'a Path>,
 }
 
+impl Repository<'_> {
+    fn stage(&self, staged: migrate::FetchedRefs) -> io::Result<()> {
+        crate::ref_guard::validate_staged(staged.path(), self.source, self.target, self.plan)?;
+        self.staged
+            .set(staged)
+            .map_err(|_| io::Error::other("export source already prepared"))
+    }
+}
+
 impl RewriteRepository for Repository<'_> {
     fn validate_refs(&self, refs: &[String]) -> io::Result<()> {
-        pipes::validate_refs(self.source, refs)
+        pipes::validate_refs(self.source, refs)?;
+        if !self.plan.safety_policy.dry_run {
+            migrate::require_complete_history(self.source)?;
+            if !self.same_repo {
+                migrate::require_complete_history(self.target)?;
+                if migrate::common_directory(self.source)?
+                    == migrate::common_directory(self.target)?
+                {
+                    return Err(io::Error::other(
+                        "source and target worktrees share refs. Use independent clones",
+                    ));
+                }
+            } else if !self.plan.scope.sensitive && !self.plan.scope.partial {
+                migrate::validate_origin_removal(self.target)?;
+            }
+        }
+        crate::ref_guard::validate(self.source, self.target, self.plan)
     }
 
     fn backup(&self, refs: &[String]) -> io::Result<String> {
-        let path = backup::create_backup(self.source, refs, self.backup_path)?;
+        let path = backup::create_backup(self.source, self.target, refs, self.backup_path)?;
         Ok(path.display().to_string())
     }
 
@@ -95,11 +190,17 @@ impl RewriteRepository for Repository<'_> {
     }
 
     fn fetch_origin(&self) -> io::Result<()> {
-        migrate::fetch_all_refs(self.source)
+        let staged = migrate::FetchedRefs::from_origin(self.source)?;
+        self.stage(staged)
     }
 
     fn migrate_origin(&self) -> io::Result<()> {
-        migrate::migrate_origin_to_heads(self.source)
+        if self.staged.get().is_none()
+            && (!self.same_repo || migrate::has_tracking_refs(self.source)?)
+        {
+            self.stage(migrate::FetchedRefs::local(self.source)?)?;
+        }
+        Ok(())
     }
 
     fn mark_success(&self) -> io::Result<()> {

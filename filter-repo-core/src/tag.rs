@@ -3,11 +3,15 @@ use std::collections::{BTreeSet, HashSet};
 use std::io::{self, Write};
 
 use crate::message::{MessagePolicy, ShortHashMapper};
+use crate::object_id::ObjectFormat;
 use crate::plan::RefPolicy;
-use crate::stream_io::{write_data, StreamInput};
+use crate::ports::{HistorySource, TagBinding};
+use crate::stream_io::{write_data, StreamInput, StreamOutput};
 
-pub(crate) struct TagProcessContext<'a> {
-    pub output: &'a mut dyn Write,
+pub(crate) struct TagProcessContext<'a, 'io, 'dump> {
+    pub output: &'a mut StreamOutput<'io, 'dump>,
+    pub history: &'a dyn HistorySource,
+    pub resets: &'a mut Vec<(Vec<u8>, Vec<u8>)>,
     pub messages: &'a MessagePolicy,
     pub short_mapper: Option<&'a ShortHashMapper>,
     pub policy: &'a RefPolicy,
@@ -36,7 +40,7 @@ pub(crate) fn precheck_duplicate_tag(
 pub(crate) fn process_tag_block(
     first_line: &[u8],
     input: &mut StreamInput<'_, '_>,
-    ctx: TagProcessContext<'_>,
+    ctx: TagProcessContext<'_, '_, '_>,
 ) -> io::Result<()> {
     let Some(name) = short_name(first_line) else {
         return Ok(());
@@ -45,7 +49,10 @@ pub(crate) fn process_tag_block(
     let payload = loop {
         let mut line = Vec::with_capacity(256);
         if input.read_line(&mut line)? == 0 {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete tag payload",
+            ));
         }
         if line.starts_with(b"data ") {
             break input.read_data(&line)?;
@@ -53,27 +60,73 @@ pub(crate) fn process_tag_block(
         headers.push(line);
     };
 
+    let original_id = headers
+        .iter()
+        .find_map(|line| line.strip_prefix(b"original-oid ")?.strip_suffix(b"\n"));
+    // fast-export repeats an outer tag's name on each intermediate
+    // annotation. fast-import embeds that name in the object itself.
+    let binding = match original_id {
+        Some(oid) => ctx.history.tag_binding(name, oid)?,
+        None => TagBinding::Direct,
+    };
     let renamed = ctx.policy.tag_name(name);
-    let target = [b"refs/tags/".as_slice(), renamed.as_ref()].concat();
-    if !ctx.annotated_tag_refs.insert(target.clone()) {
-        return Ok(());
+    let tag_name = match binding {
+        TagBinding::Direct => renamed.as_ref(),
+        TagBinding::Alias(destination) | TagBinding::Nested(destination) => destination,
+    };
+    let mark = headers
+        .iter()
+        .find_map(|header| crate::commit_policy::parse_mark_number(header));
+    let temporary = !matches!(binding, TagBinding::Direct);
+    if temporary && mark.is_none() {
+        return Err(io::Error::other(
+            "nested or aliased annotations need git fast-export --mark-tags (Git 2.24 or newer)",
+        ));
     }
-    if renamed.as_ref() != name {
-        let original = [b"refs/tags/".as_slice(), name].concat();
-        ctx.ref_renames.insert((original, target));
-    }
-
-    ctx.output.write_all(b"tag ")?;
-    ctx.output.write_all(&renamed)?;
-    ctx.output.write_all(b"\n")?;
-    for header in headers {
-        ctx.output.write_all(&header)?;
-        if let Some(mark) = crate::commit_policy::parse_mark_number(&header) {
-            ctx.emitted_marks.insert(mark);
+    if !matches!(binding, TagBinding::Nested(_)) {
+        let target = [b"refs/tags/".as_slice(), renamed.as_ref()].concat();
+        if !ctx.annotated_tag_refs.insert(target.clone()) {
+            return Ok(());
+        }
+        if let (TagBinding::Alias(_), Some(mark)) = (&binding, mark) {
+            // Git reset only accepts commit marks. Resolve an alias to the
+            // rewritten tag mark during normal ref publication instead.
+            ctx.resets
+                .push((target.clone(), format!(":{mark}").into_bytes()));
+        }
+        if renamed.as_ref() != name {
+            let original = [b"refs/tags/".as_slice(), name].concat();
+            ctx.ref_renames.insert((original, target));
         }
     }
-    let payload = ctx.messages.rewrite(payload, ctx.short_mapper);
-    write_data(ctx.output, &payload)
+
+    // get-mark is a top-level command. Resolve message references before
+    // writing even the first header of this tag.
+    let payload = ctx
+        .output
+        .rewrite_message(ctx.messages, payload, ctx.short_mapper)?;
+    ctx.output.write_all(b"tag ")?;
+    ctx.output.write_all(tag_name)?;
+    ctx.output.write_all(b"\n")?;
+    for header in &headers {
+        ctx.output.write_all(header)?;
+    }
+    if let Some(mark) = mark {
+        ctx.emitted_marks.insert(mark);
+    }
+    write_data(ctx.output, &payload)?;
+    if temporary {
+        // Keep the mark for the following layer, but do not publish an
+        // additional ref. A selected inner tag has its own export record.
+        let width = original_id
+            .and_then(ObjectFormat::from_hex)
+            .ok_or_else(|| io::Error::other("invalid nested tag object ID"))?
+            .hex_len();
+        ctx.output.write_all(b"\nreset refs/tags/")?;
+        ctx.output.write_all(tag_name)?;
+        writeln!(ctx.output, "\nfrom {:0width$}", 0)?;
+    }
+    Ok(())
 }
 
 /// Emit at most one lightweight reset per ref, never overriding an annotated tag.

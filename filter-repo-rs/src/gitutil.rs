@@ -253,6 +253,7 @@ fn capture_git_help(args: &[&str]) -> io::Result<String> {
 
 pub fn probe_git_capabilities() -> io::Result<GitCapabilities> {
     let fast_export_help = capture_git_help(&["fast-export", "-h"])?;
+    crate::signatures::remember(&fast_export_help);
     let diff_tree_help = capture_git_help(&["diff-tree", "-h"])?;
     let cat_file_help = capture_git_help(&["cat-file", "-h"])?;
 
@@ -261,6 +262,29 @@ pub fn probe_git_capabilities() -> io::Result<GitCapabilities> {
         &diff_tree_help,
         &cat_file_help,
     ))
+}
+
+pub(crate) fn require_repository_environment() -> io::Result<()> {
+    // A caller's environment can redirect both -C and the private Git repository.
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_NAMESPACE",
+        "GIT_QUARANTINE_PATH",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+    ] {
+        if std::env::var_os(name).is_some() {
+            return Err(io::Error::other(format!(
+                "unset {name} before accessing a repository"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve Git's answer against the repository, keeping paths relative to
@@ -362,40 +386,68 @@ pub(crate) fn object_format(repo: &Path) -> io::Result<ObjectFormat> {
 /// }
 /// ```
 pub fn get_all_refs(repo_path: &Path) -> io::Result<HashMap<String, String>> {
+    let mut refs = HashMap::new();
+    for_each_ref(repo_path, |name, oid, _, _| {
+        if refs.insert(name.to_owned(), oid.to_owned()).is_some() {
+            return Err(io::Error::other(
+                "duplicate ref in git for-each-ref response",
+            ));
+        }
+        Ok(())
+    })?;
+    Ok(refs)
+}
+
+/// Require one complete record per ref. Git can skip a broken ref while
+/// still returning success. Ref names cannot contain spaces.
+pub(crate) fn for_each_ref(
+    repo: &Path,
+    mut visit: impl FnMut(&str, &str, &str, &str) -> io::Result<()>,
+) -> io::Result<()> {
     let output = Command::new("git")
         .arg("-C")
-        .arg(repo_path)
-        .arg("for-each-ref")
-        .arg("--format=%(refname) %(objectname)")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .arg(repo)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args([
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(objecttype) %(symref)",
+        ])
         .output()?;
-
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "{} -C {:?} for-each-ref failed",
-            "git".cyan().bold(),
-            repo_path
-        )));
+    if !output.status.success()
+        || !output.stderr.is_empty()
+        || !(output.stdout.is_empty() || output.stdout.ends_with(b"\n"))
+    {
+        return Err(io::Error::other(
+            "git for-each-ref failed or returned incomplete refs",
+        ));
     }
-
-    let mut refs = HashMap::new();
-    let output_str = String::from_utf8_lossy(&output.stdout);
-
-    for line in output_str.lines() {
-        let (name, oid) = line
-            .split_once(' ')
-            .filter(|(name, oid)| name.starts_with("refs/") && valid_object_id(oid))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Invalid git for-each-ref response",
-                )
-            })?;
-        refs.insert(name.to_owned(), oid.to_owned());
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cannot safely process a non-UTF-8 ref name",
+        )
+    })?;
+    for line in text.lines() {
+        let mut fields = line.split(' ');
+        let (Some(name), Some(oid), Some(kind), Some(sym), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(io::Error::other("invalid git for-each-ref response"));
+        };
+        if !name.starts_with("refs/")
+            || !valid_object_id(oid)
+            || !matches!(kind, "commit" | "tag" | "tree" | "blob")
+        {
+            return Err(io::Error::other("invalid git for-each-ref response"));
+        }
+        visit(name, oid, kind, sym)?;
     }
-
-    Ok(refs)
+    Ok(())
 }
 
 /// Check if the repository is bare

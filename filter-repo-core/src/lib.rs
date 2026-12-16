@@ -17,6 +17,7 @@ pub mod inspection;
 mod limits;
 pub mod message;
 pub mod object_id;
+mod path_guard;
 pub mod pathutil;
 pub mod plan;
 pub mod ports;
@@ -28,6 +29,7 @@ pub mod scanner;
 mod stream;
 mod stream_io;
 mod tag;
+mod tagged_blobs;
 
 /// Low-level helpers for the original library and benchmark entry points.
 #[doc(hidden)]

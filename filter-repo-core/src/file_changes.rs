@@ -4,7 +4,7 @@ use crate::pathutil::{
 use crate::plan::PathPolicy;
 
 #[derive(Debug)]
-enum FileChange {
+pub(crate) enum FileChange {
     DeleteAll,
     Modify {
         mode: Vec<u8>,
@@ -62,7 +62,7 @@ fn final_path(input: &[u8]) -> Option<Vec<u8>> {
 
 // Parse a fast-export filechange line we care about. Returns None if the line
 // is not recognized as a supported filechange directive.
-fn parse_file_change_line(line: &[u8]) -> Option<FileChange> {
+pub(crate) fn parse_file_change_line(line: &[u8]) -> Option<FileChange> {
     if line == b"deleteall\n" || line == b"deleteall\r\n" || line == b"deleteall" {
         return Some(FileChange::DeleteAll);
     }

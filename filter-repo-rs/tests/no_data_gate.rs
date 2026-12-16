@@ -6,6 +6,58 @@ fn has_arg(cmd: &[String], needle: &str) -> bool {
 }
 
 #[test]
+fn in_place_rewrites_and_previews_reuse_blob_ids_without_exporting_contents() {
+    for flags in [
+        &["--force"][..],
+        &["--force", "--date-shift", "+1 hour"],
+        &["--force", "--path-rename", "README.md:moved"],
+        &["--preview-json", "--path", "README.md"],
+        &["--dry-run"],
+    ] {
+        let repo = init_repo();
+        let before = run_git(&repo, &["rev-parse", "HEAD:README.md"]).1;
+        let (out, log) = run_cli_with_git_spy(&repo, flags);
+        assert!(out.status.success(), "{flags:?}: {out:?}");
+        let cmds = git_commands_for_repo(&repo, &log);
+        let export = find_git_command(&cmds, "fast-export").unwrap();
+        assert!(has_arg(export, "--no-data"), "{flags:?}: {export:?}");
+        let path = if flags.contains(&"--path-rename") {
+            "HEAD:moved"
+        } else {
+            "HEAD:README.md"
+        };
+        assert_eq!(run_git(&repo, &["rev-parse", path]).1, before);
+    }
+}
+
+#[test]
+fn different_paths_to_the_same_repository_still_reuse_ids() {
+    let repo = init_repo();
+    let absolute = repo.canonicalize().unwrap();
+    let (out, log) = run_cli_in_repo_with_git_spy(
+        &repo,
+        &["--target", absolute.to_str().unwrap(), "--dry-run"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let cmds = git_commands_for_repo(&repo, &log);
+    // The capabilities probe also runs inside the repository here.
+    let export = find_git_command(&cmds, "--show-original-ids").unwrap();
+    assert!(has_arg(export, "--no-data"), "{export:?}");
+}
+
+#[test]
+fn stream_dumps_and_blob_count_reports_keep_their_original_payloads() {
+    for flag in ["--write-report", "--write-report-json", "--dump-streams"] {
+        let repo = init_repo();
+        let (out, log) = run_cli_with_git_spy(&repo, &["--dry-run", flag]);
+        assert!(out.status.success(), "{flag}: {out:?}");
+        let cmds = git_commands_for_repo(&repo, &log);
+        let export = find_git_command(&cmds, "fast-export").unwrap();
+        assert!(!has_arg(export, "--no-data"), "{flag}: {export:?}");
+    }
+}
+
+#[test]
 fn auto_no_data_enabled_when_safe_and_useful() {
     let repo = init_repo();
     // Add a moderately large file so that --max-blob-size matters

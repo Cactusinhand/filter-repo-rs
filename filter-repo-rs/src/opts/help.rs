@@ -227,7 +227,8 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                 HelpOption {
                     name: "--no-data".to_string(),
                     description: vec![
-                        "Do not include blob data in fast-export".to_string(),
+                        "Reuse local blob IDs when the target has the objects.".to_string(),
+                        "Automatic for in-place path and metadata rewrites without reports or stream dumps.".to_string(),
                         "Incompatible with --replace-text.".to_string(),
                     ],
                 },
@@ -409,7 +410,7 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                     name: "--cleanup".to_string(),
                     description: vec![
                         "Run post-import cleanup (reflog expire + git gc)".to_string(),
-                        "Defaults to on for full rewrites; disabled with --partial or --dry-run."
+                        "Defaults to on only for full in-place rewrites. Dry runs always skip cleanup."
                             .to_string(),
                     ],
                 },
@@ -420,7 +421,7 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                 HelpOption {
                     name: "-f, --force".to_string(),
                     description: vec![
-                        "Bypass safety prompts and checks where applicable".to_string()
+                        "Skip freshness checks. A forced reset can discard tracked edits.".to_string()
                     ],
                 },
                 HelpOption {
@@ -468,13 +469,13 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                 },
                 HelpOption {
                     name: "--partial".to_string(),
-                    description: vec!["Only rewrite current repo; skip remote cleanup".to_string()],
+                    description: vec!["Use local refs only and keep origin. Other history may still contain old data.".to_string()],
                 },
                 HelpOption {
                     name: "--sensitive".to_string(),
                     description: vec![
-                        "Enable sensitive-history mode (fetch all refs,".to_string(),
-                        "avoid remote cleanup; see --no-fetch)".to_string(),
+                        "Full rewrites fetch origin in isolation unless --no-fetch is set.".to_string(),
+                        "Partial rewrites stay local. Both modes keep origin.".to_string(),
                     ],
                 },
                 HelpOption {

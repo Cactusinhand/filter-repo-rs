@@ -181,6 +181,11 @@ fn main() {
         line.push(b'\n');
         let _ = file.write_all(&line);
     }
+    if let Some(file)=env::var_os("FRRS_SPY_EDIT_ON_EXPORT") {
+        if args.iter().any(|arg|arg=="fast-export") && !args.iter().any(|arg|arg=="-h") {
+            std::fs::write(file,b"concurrent edit").unwrap();
+        }
+    }
     if let Ok(pattern) = env::var("FRRS_SPY_MATCH") {
         let mut command = &fields[1..];
         while command.len() >= 2 && matches!(command[0].as_str(), "-C" | "-c") {
@@ -302,7 +307,7 @@ pub fn find_git_command<'a>(commands: &'a [Vec<String>], name: &str) -> Option<&
 
 #[allow(dead_code)]
 pub fn run_cli_with_git_spy(repo: &Path, extra_args: &[&str]) -> (Output, Vec<GitInvocation>) {
-    run_spy(repo, extra_args, None, true)
+    run_spy(repo, extra_args, None, true, None)
 }
 
 #[allow(dead_code)]
@@ -310,7 +315,7 @@ pub fn run_cli_in_repo_with_git_spy(
     repo: &Path,
     extra_args: &[&str],
 ) -> (Output, Vec<GitInvocation>) {
-    run_spy(repo, extra_args, None, false)
+    run_spy(repo, extra_args, None, false, None)
 }
 
 /// Intercept a specific Git operation only in this CLI child.
@@ -322,7 +327,22 @@ pub fn run_cli_with_git_fault(
     code: i32,
     stdout: &str,
 ) -> (Output, Vec<GitInvocation>) {
-    run_spy(repo, extra_args, Some((match_args, code, stdout)), true)
+    run_spy(
+        repo,
+        extra_args,
+        Some((match_args, code, stdout)),
+        true,
+        None,
+    )
+}
+
+#[allow(dead_code)]
+pub fn run_cli_with_concurrent_edit(
+    repo: &Path,
+    args: &[&str],
+    file: &Path,
+) -> (Output, Vec<GitInvocation>) {
+    run_spy(repo, args, None, true, Some(file))
 }
 
 fn run_spy(
@@ -330,6 +350,7 @@ fn run_spy(
     extra_args: &[&str],
     fault: Option<(&str, i32, &str)>,
     explicit_paths: bool,
+    edit_on_export: Option<&Path>,
 ) -> (Output, Vec<GitInvocation>) {
     let spy = ensure_git_spy();
     let log_path = next_log_path(&spy.bin_dir);
@@ -356,6 +377,10 @@ fn run_spy(
     cmd.env("FRRS_REAL_GIT", &spy.real_git);
     cmd.env("FRRS_GIT_LOG", &log_path);
     cmd.env_remove("FRRS_SPY_MATCH");
+    cmd.env_remove("FRRS_SPY_EDIT_ON_EXPORT");
+    if let Some(file) = edit_on_export {
+        cmd.env("FRRS_SPY_EDIT_ON_EXPORT", file);
+    }
     if let Some((pattern, status, output)) = fault {
         cmd.env("FRRS_SPY_MATCH", pattern)
             .env("FRRS_SPY_STATUS", status.to_string())

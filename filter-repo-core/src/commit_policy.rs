@@ -58,6 +58,7 @@ pub(crate) struct Commit {
     pub mark: Option<u32>,
     pub header: Vec<u8>,
     pub has_changes: bool,
+    pub had_file_changes: bool,
     pub name: Vec<u8>,
     oid: Option<Vec<u8>>,
     parents: Vec<ParentLine>,
@@ -71,6 +72,7 @@ impl Commit {
             header,
             mark: None,
             has_changes: false,
+            had_file_changes: false,
             oid: None,
             parents: Vec::new(),
         }
@@ -116,8 +118,11 @@ impl Commit {
     ) -> Vec<u8> {
         let was_merge = self.parents.len() >= 2;
         let parents = resolve_parents(&mut self.header, &self.parents, emitted, aliases);
+        // A single-parent empty commit may carry a release or other
+        // intentional marker. Auto prunes only changes made empty by us.
+        let preserve = policy.preserve_original_empty && !self.had_file_changes && !was_merge;
         let keep = policy.should_keep(
-            self.has_changes,
+            self.has_changes || preserve,
             self.mark,
             parents,
             was_merge && parents.count < 2,
@@ -234,6 +239,20 @@ fn resolve_parents(
     if lines.is_empty() {
         return parents;
     }
+    // Most commits have a single, already canonical parent. Retain the
+    // existing framed bytes and avoid rebuilding the entire file-change list.
+    if let [line] = lines {
+        if line.kind == ParentKind::From
+            && line
+                .mark
+                .is_none_or(|m| emitted.contains(&m) && !aliases.contains_key(&m))
+        {
+            return Parents {
+                first_mark: line.mark,
+                count: 1,
+            };
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(header.len());
     let mut cursor = 0;
@@ -330,6 +349,7 @@ mod tests {
         let mut pairs = Vec::new();
         let kept = commit.clone().finish(
             CommitPolicy {
+                preserve_original_empty: true,
                 keep_degenerate: true,
                 keep_empty: false,
             },
@@ -341,6 +361,7 @@ mod tests {
         assert_eq!(pairs.pop(), Some((b"abc".to_vec(), Some(4))));
         let alias = commit.finish(
             CommitPolicy {
+                preserve_original_empty: true,
                 keep_degenerate: false,
                 keep_empty: true,
             },

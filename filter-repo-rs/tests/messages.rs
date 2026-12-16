@@ -104,3 +104,32 @@ fn second_run_rewrites_short_hashes_in_messages() {
     assert!(tag_obj.contains(&new_short));
     assert!(!tag_obj.contains(&old_short));
 }
+
+#[test]
+fn tag_only_live_reference_uses_current_mark_before_the_tag_header() {
+    let repo = init_repo();
+    let old = run_git(&repo, &["rev-parse", "HEAD"]).1;
+    let old = old.trim();
+    let subject = format!("release {old} and {}", &old[..9]);
+    assert_eq!(run_git(&repo, &["tag", "-a", "-m", &subject, "v1"]).0, 0);
+    let dir = repo.join(".git/filter-repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("commit-map"), format!("{old} {old}\n")).unwrap();
+    run_tool_expect_success(&repo, |o| {
+        o.path_renames
+            .push((b"README.md".to_vec(), b"readme.txt".to_vec()));
+        o.dump_streams = true;
+    });
+    let new = run_git(&repo, &["rev-parse", "HEAD"]).1;
+    let new = new.trim();
+    assert_ne!(new, old);
+    let after = run_git(&repo, &["cat-file", "-p", "refs/tags/v1"]).1;
+    assert!(
+        after
+            .trim_end()
+            .ends_with(&format!("release {new} and {}", &new[..9])),
+        "{after}"
+    );
+    let export = std::fs::read_to_string(dir.join("debug/fast-export.filtered")).unwrap();
+    assert!(!export.contains("get-mark"));
+}

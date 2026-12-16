@@ -1,9 +1,10 @@
 //! Git transport for source ref migration and atomic ref batches.
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::gitutil;
+mod staging;
+pub(crate) use staging::{common_directory, initialize_alternate, FetchedRefs};
 
 pub(crate) fn has_origin(repo: &Path) -> io::Result<bool> {
     let remotes = Command::new("git")
@@ -23,82 +24,134 @@ pub(crate) fn has_origin(repo: &Path) -> io::Result<bool> {
         .any(|name| name.trim() == "origin"))
 }
 
-pub(crate) fn fetch_all_refs(source: &Path) -> io::Result<()> {
-    let mut fetch = Command::new("git");
-    fetch.arg("-C").arg(source).args([
-        "fetch",
-        "-q",
-        "--prune",
-        "--update-head-ok",
-        "--refmap",
-        "",
-        "origin",
-        "+refs/*:refs/*",
-    ]);
-    if !io::stdin().is_terminal() {
-        fetch
-            .stdin(Stdio::null())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "never")
-            .env("SSH_ASKPASS_REQUIRE", "never");
+/// git remote rm follows the configured fetch destinations. A custom
+/// refspec must not silently remove refs outside the staged transaction.
+pub(crate) fn validate_origin_removal(repo: &Path) -> io::Result<()> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["config", "--null", "--get-all", "remote.origin.fetch"])
+        .output()?;
+    if out.status.code() == Some(1) && out.stderr.is_empty() && out.stdout.is_empty() {
+        return Ok(());
     }
-    // Git's own errors may include credentials embedded in the remote URL.
-    let status = fetch
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| io::Error::other(format!("failed to run git fetch: {e}")))?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "git fetch from origin failed with non-zero exit status ({status}). Check connectivity and credentials"
-        )));
+    if !out.status.success() {
+        return Err(io::Error::other("cannot read origin fetch mappings"));
+    }
+    let mut refs = None;
+    for mapping in out.stdout.split(|b| *b == 0) {
+        let Some(split) = mapping.iter().position(|b| *b == b':') else {
+            continue;
+        };
+        let dest = &mapping[split + 1..];
+        if dest.is_empty() || dest.starts_with(TRACKING.as_bytes()) {
+            continue;
+        }
+        // A mirror has a broad mapping even when there is no unrelated
+        // tracking namespace. Refuse only destinations actually at risk.
+        let foreign = match &refs {
+            Some(existing) => existing,
+            None => refs.insert(crate::gitutil::get_all_refs(repo)?),
+        };
+        let overlaps = |name: &[u8]| {
+            if let Some(star) = dest.iter().position(|b| *b == b'*') {
+                name.starts_with(&dest[..star]) && name.ends_with(&dest[star + 1..])
+            } else {
+                name == dest
+            }
+        };
+        if foreign.keys().any(|name| {
+            name.starts_with("refs/remotes/")
+                && !name.starts_with(TRACKING)
+                && overlaps(name.as_bytes())
+        }) {
+            return Err(io::Error::other("ref conflict: origin fetch mapping could remove refs outside refs/remotes/origin/. Use --partial to preserve the remote"));
+        }
     }
     Ok(())
 }
 
-/// Apply one batch. Always reap the process, including on a broken input pipe.
+pub(crate) fn require_complete_history(repo: &Path) -> io::Result<()> {
+    check_graph(&common_directory(repo)?)
+}
+
+fn check_graph(common: &Path) -> io::Result<()> {
+    let pack = common.join("objects/pack");
+    if pack.try_exists()? {
+        for entry in std::fs::read_dir(pack)? {
+            if entry?
+                .path()
+                .extension()
+                .is_some_and(|suffix| suffix == "promisor")
+            {
+                return Err(io::Error::other(
+                    "cannot rewrite a partial clone. Use a complete clone",
+                ));
+            }
+        }
+    }
+    if common.join("shallow").try_exists()? {
+        return Err(io::Error::other(
+            "cannot rewrite a shallow repository, use a complete clone",
+        ));
+    }
+    if common.join("info/grafts").try_exists()? {
+        return Err(io::Error::other(
+            "cannot safely rewrite history with grafts",
+        ));
+    }
+    Ok(())
+}
+
+/// Apply one batch without committing a prefix of the input.
 pub(crate) fn update_refs(repo: &Path, payload: &[u8]) -> io::Result<()> {
     if payload.is_empty() {
         return Ok(());
     }
-    let mut child = Command::new("git")
+    // Git treats EOF as a request to commit the complete batch. Hand it
+    // a finished file, so a failed write cannot commit a valid prefix.
+    use std::io::Seek;
+    let mut input = tempfile::tempfile()?;
+    input.write_all(payload)?;
+    input.rewind()?;
+    let status = Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(["update-ref", "--no-deref", "--stdin"])
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(input))
         .stderr(Stdio::null())
-        .spawn()
+        .status()
         .map_err(|e| io::Error::other(format!("failed to run git update-ref: {e}")))?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("missing input pipe"))
-        .and_then(|mut stdin| stdin.write_all(payload));
-    let status = child
-        .wait()
-        .map_err(|e| io::Error::other(format!("failed to wait for git update-ref: {e}")))?;
     if !status.success() {
         return Err(io::Error::other(format!(
             "git update-ref failed ({status}). Inspect ref locks and the current refs"
         )));
     }
-    written.map_err(|e| io::Error::other(format!("failed to write to git update-ref: {e}")))
+    Ok(())
 }
 
-pub(crate) fn migrate_origin_to_heads(source: &Path) -> io::Result<()> {
-    let refs = gitutil::get_all_refs(source)?;
-    let mut payload = Vec::new();
-    for (refname, hash) in &refs {
-        let Some(suffix) = refname.strip_prefix("refs/remotes/origin/") else {
-            continue;
-        };
-        let newref = format!("refs/heads/{suffix}");
-        if suffix != "HEAD" && !refs.contains_key(&newref) {
-            writeln!(payload, "create {newref} {hash}")?;
-        }
-        writeln!(payload, "delete {refname} {hash}")?;
+pub(crate) const TRACKING: &str = "refs/remotes/origin/";
+
+/// A cheap, bounded probe keeps bare and local-only rewrites on the direct
+/// stream path. Never infer absence from a failed Git invocation.
+pub(crate) fn has_tracking_refs(source: &Path) -> io::Result<bool> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(source)
+        .args(["for-each-ref", "--count=1", "--format=%(refname)", TRACKING])
+        .output()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(io::Error::other(
+            "git for-each-ref failed while checking origin tracking refs",
+        ));
     }
-    update_refs(source, &payload)
-        .map_err(|e| io::Error::other(format!("origin ref migration failed: {e}")))
+    if output.stdout.is_empty() {
+        return Ok(false);
+    }
+    if !output.stdout.starts_with(TRACKING.as_bytes()) {
+        return Err(io::Error::other("invalid origin tracking ref response"));
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -141,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_all_refs_returns_error_when_fetch_fails() {
+    fn staged_fetch_returns_error_when_fetch_fails() {
         let repo = init_repo_with_commit();
         assert!(git_status(
             repo.path(),
@@ -149,7 +202,7 @@ mod tests {
         )
         .success());
 
-        let err = fetch_all_refs(repo.path()).expect_err("fetch should fail");
+        let err = FetchedRefs::from_origin(repo.path()).expect_err("fetch should fail");
         assert!(
             err.to_string().contains("non-zero exit status"),
             "unexpected error: {err}"
@@ -157,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_origin_to_heads_moves_remote_tracking_refs() {
+    fn stage_origin_heads_then_retire_tracking_refs() {
         let repo = init_repo_with_commit();
         let (_code, head, _err) = git_output(repo.path(), &["rev-parse", "HEAD"]);
         let head = head.trim();
@@ -168,25 +221,29 @@ mod tests {
         .success());
         assert!(git_status(
             repo.path(),
-            &["update-ref", "refs/remotes/origin/HEAD", head]
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/feature"
+            ]
         )
         .success());
 
-        migrate_origin_to_heads(repo.path()).expect("migration should succeed");
+        assert!(has_tracking_refs(repo.path()).unwrap());
+        let staged = FetchedRefs::local(repo.path()).unwrap();
+        let mut proposed = crate::gitutil::get_all_refs(repo.path()).unwrap();
+        staged.retire_tracking(&mut proposed).unwrap();
+        assert!(has_tracking_refs(repo.path()).unwrap());
 
-        let (feature_code, _, _) = git_output(repo.path(), &["show-ref", "refs/heads/feature"]);
+        let (feature_code, _, _) = git_output(staged.path(), &["show-ref", "refs/heads/feature"]);
         assert_eq!(feature_code, 0, "expected refs/heads/feature to be created");
 
-        let (remote_code, _, _) =
-            git_output(repo.path(), &["show-ref", "refs/remotes/origin/feature"]);
-        assert_ne!(remote_code, 0, "remote-tracking ref should be removed");
-        let (head_code, _, _) = git_output(repo.path(), &["show-ref", "refs/remotes/origin/HEAD"]);
-        assert_ne!(head_code, 0, "origin/HEAD should be removed");
+        assert!(!proposed.keys().any(|name| name.starts_with(TRACKING)));
     }
 
     #[test]
-    fn migrate_origin_to_heads_fails_if_ref_inventory_is_unavailable() {
+    fn tracking_check_fails_if_ref_inventory_is_unavailable() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        assert!(migrate_origin_to_heads(dir.path()).is_err());
+        assert!(has_tracking_refs(dir.path()).is_err());
     }
 }
