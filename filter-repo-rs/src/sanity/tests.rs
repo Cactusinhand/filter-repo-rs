@@ -554,7 +554,7 @@ fn test_check_reference_conflicts_case_insensitive_enabled() -> io::Result<()> {
     refs.insert("refs/heads/Feature".to_string(), "abc123".to_string());
     refs.insert("refs/heads/feature".to_string(), "def456".to_string());
 
-    let result = check_case_insensitive_conflicts(&refs);
+    let result = check_case_insensitive_conflicts(&refs, false);
 
     // Should fail due to case conflict
     assert!(result.is_err());
@@ -613,6 +613,27 @@ fn test_check_reference_conflicts_unicode_normalization_enabled() -> io::Result<
 }
 
 #[test]
+fn preflight_keeps_case_folding_and_unicode_normalization_independent() {
+    let check = |a: &str, b: &str, ignore_case, precompose_unicode| {
+        checks::reference_conflicts(&RepositorySnapshot {
+            ignore_case,
+            precompose_unicode,
+            refs: HashMap::from([
+                (format!("refs/heads/{a}"), "abc123".to_owned()),
+                (format!("refs/heads/{b}"), "def456".to_owned()),
+            ]),
+            ..Default::default()
+        })
+    };
+    assert!(check("café", "cafe\u{301}", true, false).is_ok());
+    assert!(check("café", "cafe\u{301}", false, true).is_err());
+    assert!(check("CAFÉ", "cafe\u{301}", true, true).is_err());
+    assert!(check("CAFÉ", "cafe\u{301}", false, true).is_ok());
+    assert!(check("Straße", "STRASSE", true, false).is_err());
+    assert!(check("topic", "Topic", false, false).is_ok());
+}
+
+#[test]
 fn test_check_reference_conflicts_unicode_normalization_disabled() -> io::Result<()> {
     let temp_repo = create_test_repo()?;
     create_commit(temp_repo.path())?;
@@ -645,7 +666,7 @@ fn test_case_insensitive_conflicts_helper() -> io::Result<()> {
     refs.insert("refs/heads/MASTER".to_string(), "ghi789".to_string());
     refs.insert("refs/heads/feature".to_string(), "jkl012".to_string());
 
-    let result = check_case_insensitive_conflicts(&refs);
+    let result = check_case_insensitive_conflicts(&refs, false);
 
     assert!(result.is_err());
     let error_msg = result.unwrap_err().to_string();

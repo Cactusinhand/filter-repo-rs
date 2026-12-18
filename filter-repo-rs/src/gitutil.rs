@@ -11,6 +11,46 @@ pub(crate) fn stage_error(stage: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{stage} failed: {err}"))
 }
 
+/// Windows canonicalization produces verbatim paths. Git parses these
+/// differently from the OS, especially in config includes and bundle names.
+/// Only translate paths at the Git boundary, after filesystem checks.
+pub(crate) fn git_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let path = path.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid Windows path for Git")
+        })?;
+        windows_git_path(path).map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    Ok(path.to_owned())
+}
+
+#[cfg(any(windows, test))]
+fn windows_git_path(path: &str) -> io::Result<String> {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return Ok(format!("//{}", share.replace('\\', "/")));
+    }
+    let path = match path.strip_prefix(r"\\?\") {
+        Some(drive)
+            if matches!(
+                drive.as_bytes(),
+                [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]
+            ) =>
+        {
+            drive
+        }
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported Windows device path for Git",
+            ))
+        }
+        None => path,
+    };
+    Ok(path.replace('\\', "/"))
+}
+
 /// `Child` doesn't reap on drop. Attach this guard before any fallible pipe
 /// setup so even an error starting the next command can't leave a child behind.
 pub(crate) struct ChildGuard {
@@ -762,6 +802,26 @@ mod tests {
     use std::fs;
     use std::process::Command;
     use tempfile::TempDir;
+
+    #[test]
+    fn canonical_windows_paths_reach_git_as_drive_or_network_paths() {
+        for (input, expected) in [
+            (r"\\?\C:\my repo\.git\config", "C:/my repo/.git/config"),
+            (
+                r"\\?\UNC\server\share\备份\pack.bundle",
+                "//server/share/备份/pack.bundle",
+            ),
+            (
+                r"\\server\share\.git\objects",
+                "//server/share/.git/objects",
+            ),
+            (r"D:\source\file", "D:/source/file"),
+            ("C:/repo", "C:/repo"),
+        ] {
+            assert_eq!(windows_git_path(input).unwrap(), expected);
+        }
+        assert!(windows_git_path(r"\\?\Volume{abc}\objects").is_err());
+    }
 
     fn create_test_repo() -> io::Result<TempDir> {
         let temp_dir = TempDir::new()?;

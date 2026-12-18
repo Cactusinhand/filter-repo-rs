@@ -38,19 +38,20 @@ fn backup_scope(source: &Path, refs: &[String]) -> io::Result<(Vec<String>, RefS
 
 fn verify_bundle(source: &Path, path: &Path, mut expected: RefSnapshot) -> io::Result<()> {
     let path = std::path::absolute(path)?;
+    let bundle_arg = gitutil::git_path(&path)?;
     gitutil::run_required(
         Command::new("git")
             .arg("-C")
             .arg(source)
             .args(["bundle", "verify"])
-            .arg(&path),
+            .arg(&bundle_arg),
         "git bundle verify",
     )?;
     let heads = Command::new("git")
         .arg("-C")
         .arg(source)
         .args(["bundle", "list-heads"])
-        .arg(&path)
+        .arg(&bundle_arg)
         .output()?;
     let mismatch = || io::Error::other("backup bundle refs do not match the original selection");
     if !heads.status.success() {

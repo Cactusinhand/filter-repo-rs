@@ -123,7 +123,7 @@ pub(super) fn structure(is_bare: bool, mismatch: Option<String>) -> Result<(), S
 
 pub(super) fn reference_conflicts(ctx: &RepositorySnapshot) -> Result<(), SanityCheckError> {
     if ctx.ignore_case {
-        check_case_insensitive_conflicts(&ctx.refs)?;
+        check_case_insensitive_conflicts(&ctx.refs, ctx.precompose_unicode)?;
     }
     if ctx.precompose_unicode {
         check_unicode_normalization_conflicts(&ctx.refs)?;
@@ -133,9 +133,16 @@ pub(super) fn reference_conflicts(ctx: &RepositorySnapshot) -> Result<(), Sanity
 
 pub(super) fn check_case_insensitive_conflicts(
     refs: &HashMap<String, String>,
+    precompose: bool,
 ) -> Result<(), SanityCheckError> {
     conflicts(refs, ConflictType::CaseInsensitive, |name| {
-        name.nfd().default_case_fold().nfd().collect()
+        // Git for Windows usually enables ignorecase without precomposition.
+        // Keep the same equivalence rules as the destination ref check.
+        if precompose {
+            name.nfd().default_case_fold().nfd().collect()
+        } else {
+            name.chars().default_case_fold().collect()
+        }
     })
 }
 

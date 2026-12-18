@@ -160,21 +160,8 @@ pub(crate) fn initialize_alternate(
     }
     gitutil::run_required(&mut init, "initializing isolated Git repository")?;
     let objects = common.join("objects").canonicalize()?;
-    #[cfg(windows)]
-    let absolute = {
-        let path = objects
-            .to_str()
-            .ok_or_else(|| io::Error::other("invalid alternate directory"))?;
-        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-            format!("//{}", unc.replace('\\', "/"))
-        } else {
-            path.trim_start_matches(r"\\?\").replace('\\', "/")
-        }
-    };
-    #[cfg(windows)]
-    let raw = absolute.as_bytes();
-    #[cfg(not(windows))]
-    let raw = objects.as_os_str().as_encoded_bytes();
+    let alternate = gitutil::git_path(&objects)?;
+    let raw = alternate.as_os_str().as_encoded_bytes();
     if raw.contains(&b'\n') || raw.contains(&b'\r') {
         return Err(io::Error::other("invalid alternate object directory"));
     }
@@ -203,7 +190,7 @@ fn fetch(source: &Path, scratch: &Path, common: &Path) -> io::Result<()> {
     // identically. Include the local transport settings without copying them
     // (or a potentially credential-bearing URL) into the scratch repo.
     let mut local_config = OsString::from("include.path=");
-    local_config.push(common.join("config"));
+    local_config.push(gitutil::git_path(&common.join("config"))?);
     let mut fetch = Command::new("git");
     fetch
         .arg("-C")
