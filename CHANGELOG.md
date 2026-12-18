@@ -7,15 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-18
+
+This release protects inherited files, merge parents and tag targets during history rewrites. It also checks the published repository before reporting success and stops incomplete secret scans.
+
 ### Added
 
 - Range previews include `inherited_path_changes` when the selected tree inherits files that move or disappear without an exported change. Existing status and count definitions are unchanged.
-
 - Set `FRRS_DETECT_MAX_OBJECT_SIZE` to adjust the default 128 MiB limit per scanned object. A scan that exceeds the limit stops without writing a new draft.
 - Record original and proposed refs and HEAD in `filter-repo/recovery.json` during publication. A pending record blocks further rewrites, including with `--force`.
 
+### Changed
+
+- The CLI and Rust library now use `filter-repo-core` 0.1.0 for rewrite policies, analysis and detection. The `filter_repo_rs::run(&Options)` entry point is unchanged.
+
 ### Fixed
 
+- Pass canonical Windows paths to Git in a form it accepts for backup verification and isolated fetches. Respect the separate case-folding and Unicode normalization settings for refs.
 - Preflight stops when required Git checks fail or their responses are malformed. It preserves whitespace-only filenames and skips worktree file checks in bare repositories.
 - Relative source and target paths now resolve consistently for backups and importer marks. Rewrites use a private marks file and validate it before replacing the previous one.
 - Size filtering verifies uncached objects with Git and aborts on unresolved sizes, even in quiet mode. Gitlinks are excluded from blob lookups.
@@ -45,6 +53,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reuse blob IDs for eligible in-place rewrites. Stream large blob data and literal replacements. Batch ref and size checks, resolve short hashes on demand and share compact mark storage.
 - Add a reproducible benchmark that checks the full commit graph, each tree and all refs, with an optional million-commit run.
 - Skip unnecessary passes over large blobs while preserving ordered literal replacements. Scan large objects in chunks when the built-in patterns can split safely. Reduce Git memory use with temporary pack settings that respect explicit user configuration.
+
+### Upgrade notes
+
+- Install with `cargo install filter-repo-rs --version '=1.2.0' --locked` or check the downloaded archive against `SHA256SUMS`. Git is required on PATH.
+- Run detection separately from filtering. Review any existing scripts that combine `--detect-secrets` with selectors or `--sensitive`. An incomplete scan exits with an error and leaves no new draft.
+- Use an independent clone and retain a verified backup. If a rewrite leaves `filter-repo/recovery.json`, inspect the recorded state before retrying. The record contains metadata only.
+
+[English guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.2.0/README.md) · [中文指南](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.2.0/README.zh-CN.md) · [Compare changes](https://github.com/Cactusinhand/filter-repo-rs/compare/v1.1.0...v1.2.0)
 
 ## [1.1.0] - 2026-12-13
 

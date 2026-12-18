@@ -36,14 +36,14 @@ filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 
 - `scope.refs` lists export arguments. `scope.effective_refs` includes refs observed in the local export and selected direct blob tags before renaming. Preview skips fetching and remote-tracking ref migration. Repeat `--refs REF` or `--ref REF` once per revision. Explicit refs replace the default `--all` and imply partial mode. If your script requires refs, reject an empty list **before** building the command. Omitting every ref flag selects all refs.
 - `counts.total` counts file changes in the export, including deletions and repeated changes across commits. A copy or rename record counts once if either path matches. `counts.matched` is measured before inversion, `counts.selected` after inversion, both before renaming and blob filtering. With no path selectors all changes count as matches. These counts do not predict changed commit IDs. `--analyze-json` still reports repository health.
-- In a range rewrite, also check the optional top-level `inherited_path_changes` field in the current source build. It counts inherited entries moved or removed without an exported change for that path. A missing field means zero in this build. Even `no_match` can change the selected tree. Preview skips import and final verification.
+- Since 1.2.0, range previews can include the optional top-level `inherited_path_changes` field. It counts inherited entries moved or removed without an exported change for that path. In 1.2.0, a missing field means zero. Even `no_match` can change the selected tree. Preview skips import and final verification.
 - `--path docs/secret.md` uses a byte prefix and also matches `docs/secret.md.bak`. Use the anchored regex above for a single file. Use a trailing slash for a directory.
 
 For example, if 6 of 7 file changes are under `data/`, the command above reports `matched` with `counts.matched = 6` and `counts.selected = 1`. If the directory is absent, inversion selects all 7 changes. Check `status` before starting a rewrite.
 
 ### Keep only the latest data snapshot on main
 
-Build the pinned 1.1.0 executable from this checkout, then run the [POSIX shell example](filter-repo-rs/examples/keep-latest-data.sh) with Git 2.23+ and a trusted repository containing a tracked `data/` tree.
+Build the 1.2.0 executable from this checkout, then run the [POSIX shell example](filter-repo-rs/examples/keep-latest-data.sh) with Git 2.23+ and a trusted repository containing a tracked `data/` tree.
 
 ```sh
 cargo build --release --locked
@@ -73,7 +73,7 @@ filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 
 ### Detect Potential Secrets Automatically
 
-Detection scans file contents, commit messages and annotated tag messages across **all reachable local history**. It never fetches remote refs. In the [current source build](#build-from-source), detection rejects ref, path and blob filters, a separate target, backup options and `--sensitive`.
+Detection scans file contents, commit messages and annotated tag messages across **all reachable local history**. It never fetches remote refs. Starting with 1.2.0, detection rejects ref, path and blob filters, a separate target, backup options and `--sensitive`.
 
 Choose **one** scan. Even with `--dry-run`, a successful scan creates a private `detected-secrets.txt` file in the source repository. The tool refuses to overwrite a draft or write to a tracked path.
 
@@ -93,7 +93,7 @@ filter-repo-rs --detect-secrets \
 
 For a custom regex, the scanner takes capture group 1 if defined, otherwise the entire match. A missing or empty capture, an empty match or a value longer than 4,096 bytes stops the scan without a new draft. Built-in assignment rules check the complete value. If several rules find the same value in one object, the first rule in detection order wins across read boundaries.
 
-**If the scan stops at the size limit**, no new draft is written. The default is 128 MiB per blob, commit or annotated tag. Commit and tag headers count toward that limit. In the current source build, set `FRRS_DETECT_MAX_OBJECT_SIZE` to a positive byte count or use a `K`, `M` or `G` suffix. Custom patterns or data without safe split points may require buffering the entire object. If memory permits, retry with the same patterns and a larger limit.
+**If the scan stops at the size limit**, no new draft is written. The default is 128 MiB per blob, commit or annotated tag. Commit and tag headers count toward that limit. In 1.2.0 or later, set `FRRS_DETECT_MAX_OBJECT_SIZE` to a positive byte count or use a `K`, `M` or `G` suffix. Custom patterns or data without safe split points may require buffering the entire object. If memory permits, retry with the same patterns and a larger limit.
 
 ```sh
 # Retry the built-in scan with a 256 MiB limit for this command only
@@ -164,9 +164,9 @@ Note: `--mailmap` takes precedence. If `--mailmap` is provided, `--author-rewrit
 | `--path-compat-policy` | Windows path compatibility mode (`sanitize`, `skip`, `error`) |
 | `--detect-secrets` | Detect potential secrets in reachable history |
 
-### Reliability changes in the current checkout
+### Reliability changes in 1.2.0
 
-These changes are unreleased. [Build from this checkout](#build-from-source) to use them. The published 1.1.0 binaries predate these changes.
+When upgrading from 1.1.0, check the scope of each command and review these safeguards before running your existing scripts.
 
 - The CLI and `filter_repo_rs::run(&Options)` reject `--no-data` with `--replace-text`, including during preview. Leave out `--no-data` when replacing file contents.
 - A failed safety check or unreadable rule file stops the run before backup, fetch or ref migration. A relative `--backup-path` is resolved from the source repository.
@@ -184,25 +184,25 @@ In-place path and metadata rewrites reuse existing blob IDs when the contents ar
 
 When repeating a rewrite, allow temporary disk space for a private copy of the previous `commit-map` if it is at least 1 MiB. The tool reads the file before making changes and builds the in-memory index only if a message contains a possible commit reference.
 
-To reduce peak memory, the source build passes temporary defaults to Git. Export, import and garbage collection use `core.packedGitWindowSize=32m` and `core.packedGitLimit=192m` when neither setting is configured. During GC, the defaults are at most four packing threads and `pack.windowMemory=32m` per thread. Explicit Git settings take precedence. These defaults do not change your Git configuration or cap total process memory.
+To reduce peak memory, filter-repo-rs passes temporary defaults to Git. Export, import and garbage collection use `core.packedGitWindowSize=32m` and `core.packedGitLimit=192m` when neither setting is configured. During GC, the defaults are at most four packing threads and `pack.windowMemory=32m` per thread. Explicit Git settings take precedence. These defaults do not change your Git configuration or cap total process memory.
 
 See [the architecture and failure boundaries](docs/rewrite-architecture.md) and [the history verifier](scripts/README_PERF.md) for the checks used on large repositories.
 
 ## Installation
 
-The CLI requires Git on PATH. Download the archive for Linux x64 GNU, macOS Apple Silicon or Windows x64 MSVC and `SHA256SUMS` from the [v1.1.0 release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0). [Verify the checksum](docs/CROSS-COMPILE-GUIDE.md#verify-downloads) before extracting.
+The CLI requires Git on PATH. Download the archive for Linux x64 GNU, macOS Apple Silicon or Windows x64 MSVC and `SHA256SUMS` from the [v1.2.0 release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.2.0). [Verify the checksum](docs/CROSS-COMPILE-GUIDE.md#verify-downloads) before extracting.
 
 Alternatively, install from crates.io with stable Rust.
 
 ```sh
-cargo install filter-repo-rs --version '=1.1.0' --locked
+cargo install filter-repo-rs --version '=1.2.0' --locked
 git --version
 filter-repo-rs --version
 ```
 
 ### Build from source
 
-Run these commands at the workspace root. To try the unreleased changes in a disposable clone, use the absolute path to the resulting binary in place of `filter-repo-rs` in the examples.
+Run these commands at the workspace root. To test your build in a disposable clone, use the absolute path to the resulting binary in place of `filter-repo-rs` in the examples.
 
 ```sh
 cargo build -p filter-repo-rs --release --locked
@@ -297,7 +297,7 @@ filter-repo-rs --max-blob-size 5M --write-report
 filter-repo-rs --strip-blobs-with-ids big-oids.txt --write-report
 ```
 
-The current checkout accepts one full blob ID per line. Use 40 hexadecimal digits for SHA-1 or 64 for SHA-256, matching the source repository. The target must use the same object format. A failed size lookup stops the run if Git cannot supply the required size.
+Specify one full blob ID per line. Use 40 hexadecimal digits for SHA-1 or 64 for SHA-256, matching the source repository. The target must use the same object format. A failed size lookup stops the run if Git cannot supply the required size.
 
 Path selection applies before a filtered update can remove a file. For example, with `--path-rename src/:app/`, an oversized update to `src/data` removes the earlier `app/data` in that commit. An excluded path has no effect on the destination.
 
@@ -389,7 +389,7 @@ The tool rechecks refs and HEAD after checkout, before cleanup and before report
 
 Real runs use `.git/filter-repo/`. Filter previews write optional reports under `.git/filter-repo/preview/` and leave existing rewrite files untouched.
 
-- `commit-map` — old → new commit mapping. A pruned commit maps to an all-zero ID of the same width in the current checkout.
+- `commit-map` — old → new commit mapping. A pruned commit maps to an all-zero ID of the same width.
 - `ref-map` — old → new reference mapping
 - `already_ran` — marker written after a successful rewrite
 - `recovery.json` — private record of the original and proposed refs and HEAD. The tool creates it before updating refs, records the failed stage when possible and removes it on success. It contains no object bodies and cannot replace a backup.

@@ -7,7 +7,7 @@ Rewrite Git history to remove files, replace sensitive text, or move a directory
 Use stable Rust and have Git on PATH.
 
 ```sh
-cargo install filter-repo-rs --version '=1.1.0' --locked
+cargo install filter-repo-rs --version '=1.2.0' --locked
 git --version
 filter-repo-rs --version
 ```
@@ -26,10 +26,10 @@ Repeat `--refs` for each revision. Omitting the flag selects all refs. Path matc
 
 ## Rewrite safely
 
-The safeguards below describe the current source build. The published 1.1.0 binaries predate the new detection limit setting and recovery record. To try these changes, run `cargo build -p filter-repo-rs --release --locked` at the workspace root and use the resulting executable in a disposable clone.
+Version 1.2.0 adds a configurable detection limit and a recovery record. Check `filter-repo-rs --version` before running an existing script in a disposable clone.
 
 - Start each job in a new clone. A normal full in-place rewrite removes `origin` and performs cleanup. Partial rewrites stay local and may leave other refs pointing to old history.
-- In this checkout, size and ID filters also remove selected tags that point at a discarded blob. Review the tag count and signature warnings before publishing. Verify an independent backup before using `--force`.
+- Size and ID filters also remove selected tags that point at a discarded blob. Review the tag count and signature warnings before publishing. Verify an independent backup before using `--force`.
 - Secret detection scans all reachable local history. It rejects ref and path filters. Even with `--dry-run`, it creates a private `detected-secrets.txt` and refuses to overwrite an existing draft. Keep the generated header when reviewing the draft outside the clone so overlapping matches are removed together.
 - Custom patterns use capture group 1 when defined, otherwise the full match. Absent or empty captures, empty matches and values over 4,096 bytes stop the scan without a new draft. Assignment rules check the full value. Rule priority stays consistent across chunks.
 - The scan limit is 128 MiB per object. Exceeding it stops the scan without writing a new draft. If memory permits, retry with a larger limit such as `FRRS_DETECT_MAX_OBJECT_SIZE=256M`. Regex and glob replacements have a separate 500 MiB limit.
@@ -46,7 +46,7 @@ The safeguards below describe the current source build. The published 1.1.0 bina
 
 ## 中文使用说明
 
-以上说明适用于当前源码版。已发布的 1.1.0 安装包不包含新的检测上限配置和恢复记录。请在项目根目录运行 `cargo build -p filter-repo-rs --release --locked`，然后在独立完整克隆中使用构建出的可执行文件。
+1.2.0 新增了可配置的检测上限和恢复记录。请先运行 `filter-repo-rs --version` 核对版本，再在独立完整克隆中运行已有脚本。
 
 - `--detect-secrets` 扫描本地所有可达历史，拒绝按引用或路径筛选。即使带上 `--dry-run`，也会创建私有草稿 `detected-secrets.txt`，不会覆盖已有草稿。请移到克隆外私下审核，并保留头部注释，以完整清除重叠匹配的内容。
 - 自定义正则优先取第一捕获组，未定义捕获组时取整个匹配。捕获组未参与匹配、捕获值或整个匹配为空、匹配值超过 4,096 字节时，扫描停止且不生成新草稿。赋值规则检查完整值，分块读取不改变规则优先级。
@@ -61,9 +61,9 @@ The safeguards below describe the current source build. The published 1.1.0 bina
 
 [Source guide](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.md) · [源码版中文指南](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.zh-CN.md)
 
-## Version 1.1.0
+## Version 1.2.0
 
-[Full guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/README.md) · [中文文档](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/README.zh-CN.md) · [Keep the latest data snapshot](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/filter-repo-rs/examples/keep-latest-data.sh) · [Release notes](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0)
+[Full guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.2.0/README.md) · [中文文档](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.2.0/README.zh-CN.md) · [Keep the latest data snapshot](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.2.0/filter-repo-rs/examples/keep-latest-data.sh) · [Release notes](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.2.0)
 
 ## License
 

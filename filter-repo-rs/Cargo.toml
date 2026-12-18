@@ -1,6 +1,6 @@
 [package]
 name = "filter-repo-rs"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Fast, safe Git history rewriting in Rust — remove secrets, slim repos, restructure paths"
 license = "MIT"

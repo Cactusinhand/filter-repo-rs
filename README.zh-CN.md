@@ -36,14 +36,14 @@ filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 
 - `scope.refs` 是导出参数，`scope.effective_refs` 是本地导出流中的引用以及选中的直接指向文件对象的标签，均使用重命名前的名称。预演不会拉取远端或迁移远端跟踪引用。`--refs REF` 和 `--ref REF` 每次接收一个值，可重复。显式指定引用会替换默认的 `--all` 并启用部分改写。如果脚本要求指定引用，**组装命令前先拒绝空列表**。完全省略引用参数会选择全部引用。
 - `counts.total` 按导出流中的文件变更计数，包含删除和跨提交的重复修改。复制或重命名记录任一路径命中就算一次。`counts.matched` 是反选前命中数，`counts.selected` 是反选后选中数，均在改名和 blob 过滤前统计。没有路径选择器时默认全部命中。这些数字不能预测多少提交 ID 会改变。`--analyze-json` 仍用于仓库分析。
-- 当前源码版按范围预演时，还要检查可选的顶层字段 `inherited_path_changes`。它统计导出流中没有对应变更、但会被移动或删除的继承条目。在这个版本中，字段缺失表示零。即使状态是 `no_match`，选中提交的文件树也可能改变。预演跳过导入和最终校验。
+- 从 1.2.0 起，按范围预演时还要检查可选的顶层字段 `inherited_path_changes`。它统计导出流中没有对应变更、但会被移动或删除的继承条目。在 1.2.0 中，字段缺失表示零。即使状态是 `no_match`，选中提交的文件树也可能改变。预演跳过导入和最终校验。
 - `--path docs/secret.md` 按字节前缀匹配，也会选中 `docs/secret.md.bak`。精确选择单文件请用上表中的首尾锚定正则，选择目录请带上结尾的斜杠。
 
 例如，某仓库有 7 条文件变更，其中 6 条位于 `data/`。上面的命令返回 `matched`，`counts.matched` 为 6，反选后的 `counts.selected` 为 1。若目标路径不存在，反选仍会选中全部 7 条，脚本应先检查 `status` 再决定是否执行。
 
 ### 在 main 上只保留最新的数据快照
 
-在当前源码目录构建脚本指定的 1.1.0 版本，再运行 [POSIX shell 示例](filter-repo-rs/examples/keep-latest-data.sh)。需要 Git 2.23 或更高版本，源仓库应可信，且 main 包含已跟踪的 `data/` 目录。
+在项目根目录构建脚本指定的 1.2.0 版本，再运行 [POSIX shell 示例](filter-repo-rs/examples/keep-latest-data.sh)。需要 Git 2.23 或更高版本，源仓库应可信，且 main 包含已跟踪的 `data/` 目录。
 
 ```sh
 cargo build --release --locked
@@ -73,7 +73,7 @@ filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 
 ### 自动检测潜在敏感信息
 
-检测会扫描**本地所有可达历史**中的文件内容、提交消息和附注标签消息，不会拉取远端引用。[当前源码版](#从源码构建)不允许同时指定引用、路径或文件对象筛选条件、独立目标、备份选项或 `--sensitive`。
+检测会扫描**本地所有可达历史**中的文件内容、提交消息和附注标签消息，不会拉取远端引用。从 1.2.0 起，检测时不允许同时指定引用、路径或文件对象筛选条件、独立目标、备份选项或 `--sensitive`。
 
 以下两种扫描方式**任选一种**。即使带上 `--dry-run`，扫描成功后也会在源仓库创建私有草稿 `detected-secrets.txt`。工具会拒绝覆盖已有草稿或写入 Git 已跟踪的路径。
 
@@ -93,7 +93,7 @@ filter-repo-rs --detect-secrets \
 
 自定义正则包含捕获组时，扫描器取第一组，否则取整个匹配。第一组未参与匹配、捕获值为空、整次匹配为空或匹配值超过 4,096 字节时，扫描会停止，且不会生成新草稿。内置赋值规则会检查完整值。同一对象中的同一个值被多条规则命中时，按检测规则的先后顺序归属，分块读取不改变结果。
 
-**如果扫描因对象超限而停止**，工具不会生成新草稿。每个文件对象、提交或附注标签的默认上限为 128 MiB，提交和标签的头部也计入大小。当前源码版可通过 `FRRS_DETECT_MAX_OBJECT_SIZE` 设置正整数字节数，也可使用 `K`、`M` 或 `G` 后缀。使用自定义正则或内容无法安全分块时，可能需要将整个对象读入内存。内存充足时，可保留原扫描规则并调高上限后重试。
+**如果扫描因对象超限而停止**，工具不会生成新草稿。每个文件对象、提交或附注标签的默认上限为 128 MiB，提交和标签的头部也计入大小。从 1.2.0 起，可通过 `FRRS_DETECT_MAX_OBJECT_SIZE` 设置正整数字节数，也可使用 `K`、`M` 或 `G` 后缀。使用自定义正则或内容无法安全分块时，可能需要将整个对象读入内存。内存充足时，可保留原扫描规则并调高上限后重试。
 
 ```sh
 # 使用内置规则重试，仅将本次扫描的单对象上限调至 256 MiB
@@ -164,9 +164,9 @@ filter-repo-rs --author-rewrite author.txt \
 | `--path-compat-policy` | Windows 路径兼容策略（`sanitize`、`skip`、`error`） |
 | `--detect-secrets` | 检测可达历史中的潜在敏感信息 |
 
-### 当前源码中的可靠性修复
+### 1.2.0 的可靠性改进
 
-以下修复尚未发布。已发布的 1.1.0 安装包不包含这些改动，请[从当前源码构建](#从源码构建)后使用。
+从 1.1.0 升级后，请先核对每条命令的作用范围，了解以下安全检查，再运行已有脚本。
 
 - CLI 和 `filter_repo_rs::run(&Options)` 都拒绝同时使用 `--no-data` 和 `--replace-text`，预演也一样。需要替换文件内容时，请去掉 `--no-data`。
 - 安全检查失败或规则文件无法读取时，工具会在备份、拉取或迁移引用之前停止。相对的 `--backup-path` 从源仓库目录解析。
@@ -184,25 +184,25 @@ filter-repo-rs --author-rewrite author.txt \
 
 连续改写时，如果上次的 `commit-map` 达到 1 MiB，请预留足够的临时磁盘空间存放它的私有副本。工具会在改写前读完整个文件，只有在消息中发现可能的提交引用时才建立内存索引。
 
-为降低峰值内存，源码版会给 Git 子进程传入临时默认值。如果未设置 `core.packedGitWindowSize` 和 `core.packedGitLimit`，导出、导入和垃圾回收时会使用 `core.packedGitWindowSize=32m` 和 `core.packedGitLimit=192m`。GC 打包默认最多使用 4 个线程，每个线程的 `pack.windowMemory=32m`。已有 Git 配置优先。这些临时设置不会写入 Git 配置文件，也不限制所有进程的内存总量。
+为降低峰值内存，工具会给 Git 子进程传入临时默认值。如果未设置 `core.packedGitWindowSize` 和 `core.packedGitLimit`，导出、导入和垃圾回收时会使用 `core.packedGitWindowSize=32m` 和 `core.packedGitLimit=192m`。GC 打包默认最多使用 4 个线程，每个线程的 `pack.windowMemory=32m`。已有 Git 配置优先。这些临时设置不会写入 Git 配置文件，也不限制所有进程的内存总量。
 
 有关大仓库的校验方法，见[架构与失败边界](docs/rewrite-architecture.md)和[历史校验脚本](scripts/README_PERF.md)。
 
 ## 安装
 
-运行 CLI 需要 Git。预编译包支持 Linux x64 GNU、macOS Apple Silicon 和 Windows x64 MSVC。请在 [v1.1.0 发布页](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0) 下载对应的压缩包及 `SHA256SUMS`，解压前先[核对校验和](docs/CROSS-COMPILE-GUIDE.md#verify-downloads)。
+运行 CLI 需要 Git。预编译包支持 Linux x64 GNU、macOS Apple Silicon 和 Windows x64 MSVC。请在 [v1.2.0 发布页](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.2.0) 下载对应的压缩包及 `SHA256SUMS`，解压前先[核对校验和](docs/CROSS-COMPILE-GUIDE.md#verify-downloads)。
 
 也可以使用稳定版 Rust 从 crates.io 安装。
 
 ```sh
-cargo install filter-repo-rs --version '=1.1.0' --locked
+cargo install filter-repo-rs --version '=1.2.0' --locked
 git --version
 filter-repo-rs --version
 ```
 
 ### 从源码构建
 
-在项目根目录执行以下命令。在一次性克隆中试用未发布的改动时，请把示例中的 `filter-repo-rs` 换成刚构建的可执行文件的绝对路径。
+在项目根目录执行以下命令。在一次性克隆中测试构建结果时，请把示例中的 `filter-repo-rs` 换成刚构建的可执行文件的绝对路径。
 
 ```sh
 cargo build -p filter-repo-rs --release --locked
@@ -297,7 +297,7 @@ filter-repo-rs --max-blob-size 5M --write-report
 filter-repo-rs --strip-blobs-with-ids big-oids.txt --write-report
 ```
 
-当前源码支持每行一个完整的 blob ID。SHA-1 仓库使用 40 位十六进制，SHA-256 仓库使用 64 位。源仓库和目标仓库的对象格式必须一致。若 Git 无法提供过滤所需的对象大小，工具会停止执行。
+每行填写一个完整的 blob ID。SHA-1 仓库使用 40 位十六进制，SHA-256 仓库使用 64 位。源仓库和目标仓库的对象格式必须一致。若 Git 无法提供过滤所需的对象大小，工具会停止执行。
 
 工具先筛选路径，再处理被过滤的文件更新。例如传入 `--path-rename src/:app/` 时，如果 `src/data` 的新版本超限，工具会在该提交中删除之前的 `app/data`。被排除的路径不会影响目标文件。
 
@@ -389,7 +389,7 @@ git -C restored-repo.git fsck --full
 
 正式改写使用 `.git/filter-repo/`。过滤预演的可选报告位于 `.git/filter-repo/preview/`，已有正式文件保持不变。
 
-- `commit-map` — 旧提交 → 新提交映射。当前源码用与原 ID 等长的全零值表示被裁剪的提交。
+- `commit-map` — 旧提交 → 新提交映射。被裁剪的提交用与原 ID 等长的全零值表示。
 - `ref-map` — 旧引用 → 新引用映射
 - `already_ran` — 正式改写成功后写入的标记
 - `recovery.json` — 更新引用前创建的私有记录，保存原始和预期的引用及 HEAD，失败时尽可能记录失败阶段，成功后删除。该文件只含元数据，恢复原始内容仍需备份。

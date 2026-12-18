@@ -98,7 +98,7 @@ cross build --target aarch64-pc-windows-msvc --release -p filter-repo-rs
 
 ## 验证预编译包 · Verify downloads
 
-Download `SHA256SUMS` and your archive from the [same release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0). Compare the entire SHA-256 value for that filename before unpacking. Stop if it differs.
+Download `SHA256SUMS` and your archive from the [same release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.2.0). Compare the entire SHA-256 value for that filename before unpacking. Stop if it differs.
 
 从同一发布页下载校验清单和对应压缩包，保存到同一目录。核对文件名和完整的 SHA-256 值，若不一致请停止安装。
 
