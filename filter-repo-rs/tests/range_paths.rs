@@ -45,6 +45,9 @@ fn rewrite(repo: &Path, args: &[&str]) {
 
 fn reject(repo: &Path, args: &[&str], expected: &str) {
     let before = git(repo, &["show-ref", "--head"]);
+    let metadata = repo
+        .join(git(repo, &["rev-parse", "--git-dir"]))
+        .join("filter-repo");
     for mode in ["--preview-json", "--force"] {
         let out = cli_command()
             .current_dir(repo)
@@ -58,7 +61,7 @@ fn reject(repo: &Path, args: &[&str], expected: &str) {
             "{args:?} {out:?}"
         );
         assert_eq!(before, git(repo, &["show-ref", "--head"]));
-        assert!(!repo.join(".git/filter-repo/already_ran").exists());
+        assert!(!metadata.join("already_ran").exists());
     }
 }
 
@@ -362,8 +365,8 @@ fn unrelated_range_rules_preserve_raw_path_bytes_in_every_snapshot() {
     }
 }
 
-/// Never create the Windows-incompatible name on disk. The compatibility
-/// checks operate on the contents of a real bare Git repository.
+/// Model history created on Unix. Git for Windows rejects the path in
+/// fast-import, so build the two trees directly without a checkout.
 fn compatibility_fixture() -> TempDir {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -372,42 +375,49 @@ fn compatibility_fixture() -> TempDir {
     let repo = dir.path();
     git(repo, &["init", "--bare", "-q"]);
     git(repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-    let mut import = Command::new("git")
-        .args(["fast-import", "--quiet", "--done"])
-        .current_dir(repo)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    import
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            b"\
-commit refs/heads/main
-mark :1
-committer Test <test@example.invalid> 1600000000 +0000
-data 4
-base
-M 100644 inline bad?name
-data 5
-value
-
-commit refs/heads/main
-committer Test <test@example.invalid> 1600000001 +0000
-data 5
-child
-from :1
-M 100644 inline keep
-data 5
-other
-
-done\n",
-        )
-        .unwrap();
-    assert!(import.wait().unwrap().success());
-    let oid = git(repo, &["rev-parse", "HEAD:bad?name"]);
-    git(repo, &["tag", "pinned", &oid]);
+    git(repo, &["config", "user.name", "Test"]);
+    git(repo, &["config", "user.email", "test@example.invalid"]);
+    let write = |args: &[&str], input: &str| {
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let blob = write(&["hash-object", "-w", "--stdin"], "value");
+    let keep = write(&["hash-object", "-w", "--stdin"], "other");
+    let inherited = format!("100644 blob {blob}\tbad?name\n");
+    let first = write(&["mktree"], &inherited);
+    let next = write(
+        &["mktree"],
+        &format!("{inherited}100644 blob {keep}\tkeep\n"),
+    );
+    let base = git(repo, &["commit-tree", &first, "-m", "base"]);
+    let tip = git(repo, &["commit-tree", &next, "-p", &base, "-m", "child"]);
+    git(repo, &["update-ref", "refs/heads/main", &tip]);
+    git(repo, &["tag", "pinned", &blob]);
+    assert_eq!(
+        git(repo, &["ls-tree", "--name-only", "HEAD"]),
+        "bad?name\nkeep"
+    );
+    assert_eq!(
+        git(
+            repo,
+            &["diff-tree", "--no-commit-id", "--name-only", "HEAD"]
+        ),
+        "keep"
+    );
     dir
 }
 
