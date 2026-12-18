@@ -295,7 +295,10 @@ fn get_base_help_sections() -> Vec<HelpSection> {
             options: vec![
                 HelpOption {
                     name: "--replace-message FILE".to_string(),
-                    description: vec!["Literal replacements in commit/tag messages".to_string()],
+                    description: vec![
+                        "Apply literal and regex rules to commit and annotated tag messages.".to_string(),
+                        "Rewrites also update unambiguous references to earlier commits.".to_string(),
+                    ],
                 },
                 HelpOption {
                     name: "--mailmap FILE".to_string(),
@@ -444,6 +447,7 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                             .to_string(),
                         "Counts file changes before path renaming, not rewritten commits."
                             .to_string(),
+                        "Check inherited_path_changes for range edits even when status is no_match.".to_string(),
                     ],
                 },
                 HelpOption {

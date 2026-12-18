@@ -1,5 +1,6 @@
 use crate::pathutil::{
-    dequote_c_style_bytes, encode_path_for_fi_with_policy, needs_c_style_quote, PathCompatEvent,
+    dequote_c_style_bytes, encode_path_for_fi_with_policy, needs_c_style_quote,
+    quote_fast_import_path, PathCompatEvent,
 };
 use crate::plan::PathPolicy;
 
@@ -50,7 +51,7 @@ pub(crate) fn modify_fields(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     Some((fields.next()?, fields.next()?, fields.next()?))
 }
 
-fn final_path(input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn final_path(input: &[u8]) -> Option<Vec<u8>> {
     if input.starts_with(b"\"") {
         let (path, tail) = parse_path(input)?;
         return is_line_end(tail).then_some(path);
@@ -58,6 +59,24 @@ fn final_path(input: &[u8]) -> Option<Vec<u8>> {
     let path = input.strip_suffix(b"\n").unwrap_or(input);
     let path = path.strip_suffix(b"\r").unwrap_or(path);
     (!path.is_empty()).then(|| path.to_vec())
+}
+
+pub(crate) fn submodule_error() -> std::io::Error {
+    std::io::Error::other(concat!(
+        "path conflict: rewriting a submodule without its matching .gitmodules entry is unsafe. ",
+        "Keep the submodule and .gitmodules at their original paths or exclude both."
+    ))
+}
+
+/// Git stores the submodule path inside the configuration blob. Moving a
+/// gitlink alone leaves a broken checkout, even though Git's fsck succeeds.
+pub(crate) fn compatible_gitlink(path: &[u8], target: Option<&[u8]>, policy: &PathPolicy) -> bool {
+    let modules = b".gitmodules";
+    let keep_modules = policy.should_keep(&[modules]);
+    match target {
+        Some(new) => path == new && keep_modules && policy.rewrite(modules.to_vec()) == modules,
+        None => !keep_modules,
+    }
 }
 
 // Parse a fast-export filechange line we care about. Returns None if the line
@@ -156,12 +175,25 @@ pub struct HandleFileChangeOutcome {
     pub path_compat_events: Vec<PathCompatEvent>,
 }
 
+/// Quoting is sufficient for existing Git names on Unix. Only an explicit
+/// rename or the Windows compatibility policy may change their raw bytes.
+pub(crate) fn project_path(
+    path: &[u8],
+    policy: &PathPolicy,
+) -> Result<(Option<Vec<u8>>, Option<PathCompatEvent>), String> {
+    let rewritten = policy.rewrite(path.to_vec());
+    if !cfg!(windows) && rewritten == path && !path.contains(&0) {
+        return Ok((Some(quote_fast_import_path(rewritten)), None));
+    }
+    encode_path_for_fi_with_policy(&rewritten, policy.path_compat_policy)
+}
+
 fn encode_path_with_policy(
     path: &[u8],
     policy: &PathPolicy,
     path_compat_events: &mut Vec<PathCompatEvent>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let (encoded, event) = encode_path_for_fi_with_policy(path, policy.path_compat_policy)?;
+    let (encoded, event) = project_path(path, policy)?;
     if let Some(e) = event {
         path_compat_events.push(e);
     }
@@ -261,8 +293,7 @@ pub fn handle_file_change_with_policy(
             path_compat_events,
         }),
         FileChange::Modify { mode, id, path } => {
-            let new_path = policy.rewrite(path);
-            let enc = match encode_path_with_policy(&new_path, policy, &mut path_compat_events)? {
+            let enc = match encode_path_with_policy(&path, policy, &mut path_compat_events)? {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -271,7 +302,7 @@ pub fn handle_file_change_with_policy(
                     });
                 }
             };
-            let mut rebuilt = Vec::with_capacity(line.len() + new_path.len());
+            let mut rebuilt = Vec::with_capacity(line.len() + enc.len());
             rebuilt.extend_from_slice(b"M ");
             rebuilt.extend_from_slice(&mode);
             rebuilt.push(b' ');
@@ -285,8 +316,7 @@ pub fn handle_file_change_with_policy(
             })
         }
         FileChange::Delete { path } => {
-            let new_path = policy.rewrite(path);
-            let enc = match encode_path_with_policy(&new_path, policy, &mut path_compat_events)? {
+            let enc = match encode_path_with_policy(&path, policy, &mut path_compat_events)? {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -295,7 +325,7 @@ pub fn handle_file_change_with_policy(
                     });
                 }
             };
-            let mut rebuilt = Vec::with_capacity(2 + new_path.len() + 2);
+            let mut rebuilt = Vec::with_capacity(2 + enc.len() + 2);
             rebuilt.extend_from_slice(b"D ");
             rebuilt.extend_from_slice(&enc);
             rebuilt.push(b'\n');
@@ -305,10 +335,7 @@ pub fn handle_file_change_with_policy(
             })
         }
         FileChange::Copy { src, dst } => {
-            let new_src = policy.rewrite(src);
-            let new_dst = policy.rewrite(dst);
-            let enc_src = match encode_path_with_policy(&new_src, policy, &mut path_compat_events)?
-            {
+            let enc_src = match encode_path_with_policy(&src, policy, &mut path_compat_events)? {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -317,8 +344,7 @@ pub fn handle_file_change_with_policy(
                     });
                 }
             };
-            let enc_dst = match encode_path_with_policy(&new_dst, policy, &mut path_compat_events)?
-            {
+            let enc_dst = match encode_path_with_policy(&dst, policy, &mut path_compat_events)? {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -327,7 +353,7 @@ pub fn handle_file_change_with_policy(
                     });
                 }
             };
-            let mut rebuilt = Vec::with_capacity(line.len() + new_src.len() + new_dst.len());
+            let mut rebuilt = Vec::with_capacity(line.len() + enc_src.len() + enc_dst.len());
             rebuilt.extend_from_slice(b"C ");
             rebuilt.extend_from_slice(&enc_src);
             rebuilt.push(b' ');
@@ -339,10 +365,7 @@ pub fn handle_file_change_with_policy(
             })
         }
         FileChange::Rename { src, dst } => {
-            let new_src = policy.rewrite(src);
-            let new_dst = policy.rewrite(dst);
-            let enc_src = match encode_path_with_policy(&new_src, policy, &mut path_compat_events)?
-            {
+            let enc_src = match encode_path_with_policy(&src, policy, &mut path_compat_events)? {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -351,8 +374,7 @@ pub fn handle_file_change_with_policy(
                     });
                 }
             };
-            let enc_dst = match encode_path_with_policy(&new_dst, policy, &mut path_compat_events)?
-            {
+            let enc_dst = match encode_path_with_policy(&dst, policy, &mut path_compat_events)? {
                 Some(enc) => enc,
                 None => {
                     return Ok(HandleFileChangeOutcome {
@@ -361,7 +383,7 @@ pub fn handle_file_change_with_policy(
                     });
                 }
             };
-            let mut rebuilt = Vec::with_capacity(line.len() + new_src.len() + new_dst.len());
+            let mut rebuilt = Vec::with_capacity(line.len() + enc_src.len() + enc_dst.len());
             rebuilt.extend_from_slice(b"R ");
             rebuilt.extend_from_slice(&enc_src);
             rebuilt.push(b' ');

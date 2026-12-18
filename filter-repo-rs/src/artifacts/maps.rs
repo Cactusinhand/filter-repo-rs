@@ -7,7 +7,7 @@ use super::create_file;
 use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::plan::{CommitMap, RefMap, TargetMarks};
 
-pub(super) fn read_marks(path: &Path, format: ObjectFormat) -> io::Result<TargetMarks> {
+pub(crate) fn read_marks(path: &Path, format: ObjectFormat) -> io::Result<TargetMarks> {
     let input = File::open(path)?;
     let marks = match format {
         ObjectFormat::Sha1 => TargetMarks::sha1(read_rows(input)?),

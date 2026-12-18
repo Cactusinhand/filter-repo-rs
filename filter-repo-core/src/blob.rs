@@ -1,11 +1,9 @@
 //! Pure decisions for materialized blobs and their references. Object and
 //! exclusion-list lookups belong to the caller, never to the policy.
-use std::io::{self, Write};
+use std::io;
 
-use crate::limits::MAX_DATA_BLOCK_SIZE;
 use crate::message::{
-    expand_bytes_template_into, find_subslice, parse_regex_rules, LiteralMatcher, LiteralRule,
-    RegexRule,
+    buffered_replacements, parse_regex_rules, LiteralMatcher, LiteralRule, RegexRule,
 };
 
 #[derive(Default)]
@@ -28,35 +26,6 @@ pub(crate) enum BlobRewrite<T = Vec<u8>> {
     Keep { data: T, modified: bool },
 }
 
-/// A small input may expand far beyond the input limit. Enforce the same
-/// ceiling on each buffered pass, including individual capture expansions.
-struct BoundedBytes(Vec<u8>);
-
-impl Write for BoundedBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_DATA_BLOCK_SIZE - self.0.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "blob replacement exceeds the 500 MiB buffer limit",
-            ));
-        }
-        let required = self.0.len() + bytes.len();
-        if required > self.0.capacity() {
-            let capacity = required
-                .max(self.0.capacity().saturating_mul(2))
-                .min(MAX_DATA_BLOCK_SIZE);
-            self.0
-                .try_reserve_exact(capacity - self.0.len())
-                .map_err(io::Error::other)?;
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 impl BlobPolicy {
     pub fn new(max_size: Option<usize>) -> Self {
         Self {
@@ -66,7 +35,7 @@ impl BlobPolicy {
     }
 
     pub fn from_bytes(max_size: Option<usize>, rules: &[u8]) -> io::Result<Self> {
-        let (literal, pairs) = LiteralMatcher::compile(rules);
+        let (literal, pairs) = LiteralMatcher::try_compile_policy(rules)?;
         Ok(Self {
             max_size,
             literal,
@@ -79,6 +48,13 @@ impl BlobPolicy {
         !self.pairs.is_empty() || !self.patterns.is_empty()
     }
 
+    /// An inherited file can only be reused if no rule applies. The first
+    /// matching rule necessarily matches the original bytes, even in a cascade.
+    pub(crate) fn has_match(&self, data: &[u8]) -> bool {
+        self.literal.would_change(&self.pairs, data)
+            || self.patterns.iter().any(|(regex, ..)| regex.is_match(data))
+    }
+
     /// Ordered literal passes can operate on a bounded window. Glob and
     /// regex rules may inspect the entire value and must remain buffered.
     pub(crate) fn streaming_literals(&self) -> Option<&[LiteralRule]> {
@@ -89,6 +65,10 @@ impl BlobPolicy {
         self.literal.automaton()
     }
 
+    pub(crate) fn redactor(&self) -> Option<&aho_corasick::AhoCorasick> {
+        self.literal.redactor()
+    }
+
     pub(crate) fn exceeds_limit(&self, size: u64) -> bool {
         self.max_size.is_some_and(|limit| size > limit as u64)
     }
@@ -96,50 +76,7 @@ impl BlobPolicy {
     /// Apply the same ordered literal, regex and glob passes as messages.
     /// On a miss the input is borrowed and no replacement is allocated.
     fn replacements(&self, input: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        if input.len() > MAX_DATA_BLOCK_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "blob exceeds the 500 MiB buffer limit",
-            ));
-        }
-        let mut result: Option<Vec<u8>> = None;
-        if self.literal.would_change(&self.pairs, input) {
-            for (from, to) in &self.pairs {
-                let mut rest = result.as_deref().unwrap_or(input);
-                let mut out = BoundedBytes(Vec::new());
-                let mut matched = false;
-                while let Some(offset) = find_subslice(rest, from) {
-                    matched = true;
-                    out.write_all(&rest[..offset])?;
-                    out.write_all(to)?;
-                    rest = &rest[offset + from.len()..];
-                }
-                if matched {
-                    out.write_all(rest)?;
-                    result = Some(out.0);
-                }
-            }
-        }
-        for (regex, replacement, expand) in &self.patterns {
-            let bytes = result.as_deref().unwrap_or(input);
-            let mut out = BoundedBytes(Vec::new());
-            let mut end = None;
-            for caps in regex.captures_iter(bytes) {
-                let hit = caps.get(0).expect("whole match");
-                out.write_all(&bytes[end.unwrap_or(0)..hit.start()])?;
-                if *expand {
-                    expand_bytes_template_into(replacement, &caps, &mut out)?;
-                } else {
-                    out.write_all(replacement)?;
-                }
-                end = Some(hit.end());
-            }
-            if let Some(end) = end {
-                out.write_all(&bytes[end..])?;
-                result = Some(out.0);
-            }
-        }
-        Ok(result)
+        buffered_replacements(input, &self.literal, &self.pairs, &self.patterns)
     }
 
     /// Match against the original size and ID before doing replacements.

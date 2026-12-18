@@ -19,7 +19,7 @@ fn report(preview: &Preview, plan: &RewritePlan, commits: usize) -> Value {
         preview.selected
     };
     let text = |path: &Vec<u8>| String::from_utf8_lossy(path).into_owned();
-    json!({
+    let mut value = json!({
         "schema_version": 1,
         "status": if matched == 0 { "no_match" } else { "matched" },
         "scope": {
@@ -39,5 +39,9 @@ fn report(preview: &Preview, plan: &RewritePlan, commits: usize) -> Value {
         "count_unit": "file_change",
         "counts": { "total": preview.total, "matched": matched, "selected": preview.selected },
         "commits_processed": commits,
-    })
+    });
+    if preview.inherited_path_changes != 0 {
+        value["inherited_path_changes"] = json!(preview.inherited_path_changes);
+    }
+    value
 }

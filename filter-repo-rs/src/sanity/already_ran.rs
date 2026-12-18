@@ -57,6 +57,25 @@ impl AlreadyRanChecker {
     }
 
     pub fn mark_as_ran(&self) -> io::Result<()> {
+        self.pending_marker()?
+            .persist(&self.ran_file)
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_if_unchanged(
+        &self,
+        verify: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let pending = self.pending_marker()?;
+        verify()?;
+        pending
+            .persist_noclobber(&self.ran_file)
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    fn pending_marker(&self) -> io::Result<tempfile::NamedTempFile> {
         let current_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| io::Error::other("System time before Unix epoch"))?
@@ -71,8 +90,7 @@ impl AlreadyRanChecker {
         let mut pending = tempfile::NamedTempFile::new_in(parent)?;
         write!(pending, "{current_time}")?;
         pending.as_file().sync_all()?;
-        pending.persist(&self.ran_file).map_err(|e| e.error)?;
-        Ok(())
+        Ok(pending)
     }
 
     pub fn clear_ran_marker(&self) -> io::Result<()> {

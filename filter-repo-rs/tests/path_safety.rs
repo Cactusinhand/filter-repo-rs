@@ -296,6 +296,54 @@ fn empty_file_destinations_are_rejected_during_preview() {
 }
 
 #[test]
+fn unicode_aliases_cannot_destroy_ignored_files_or_the_new_backup() {
+    for (local, dest) in [
+        ("ignored-Straße.txt", "ignored-strasse.txt"),
+        ("ignored-Σ.txt", "ignored-ς.txt"),
+        ("ignored-µ.txt", "ignored-μ.txt"),
+        ("ignored-ſ.txt", "ignored-s.txt"),
+    ] {
+        let dir = setup();
+        let repo = dir.path();
+        git(repo, &["config", "core.ignorecase", "true"]);
+        write_file(repo, local, "local only");
+        reject(
+            repo,
+            &["--force", "--path-rename", &format!("src/a:{dest}")],
+        );
+        assert_eq!(fs::read(repo.join(local)).unwrap(), b"local only");
+    }
+    let dir = setup();
+    let repo = dir.path();
+    git(repo, &["config", "core.ignorecase", "true"]);
+    reject(
+        repo,
+        &[
+            "--force",
+            "--backup",
+            "--backup-path",
+            "Straße.bundle",
+            "--path-rename",
+            "src/a:strasse.bundle",
+        ],
+    );
+    git(repo, &["bundle", "verify", "Straße.bundle"]);
+}
+
+#[test]
+fn moving_to_a_case_insensitive_volume_cannot_disable_local_checks() {
+    let dir = setup();
+    let repo = dir.path();
+    if !repo.join(".git/head").exists() {
+        return;
+    }
+    git(repo, &["config", "core.ignorecase", "false"]);
+    write_file(repo, "ignored-LOCAL", "local only");
+    reject(repo, &["--force", "--path-rename", "src/a:ignored-local"]);
+    assert_eq!(fs::read(repo.join("ignored-LOCAL")).unwrap(), b"local only");
+}
+
+#[test]
 fn a_case_insensitive_checkout_cannot_publish_filenames_that_alias() {
     let dir = setup();
     let repo = dir.path();

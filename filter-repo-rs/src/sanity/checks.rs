@@ -1,5 +1,6 @@
 //! Pure preflight rules. The caller supplies a snapshot and the observations
 //! that are only needed after cheap checks have passed.
+use caseless::Caseless;
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
@@ -134,7 +135,7 @@ pub(super) fn check_case_insensitive_conflicts(
     refs: &HashMap<String, String>,
 ) -> Result<(), SanityCheckError> {
     conflicts(refs, ConflictType::CaseInsensitive, |name| {
-        name.to_lowercase()
+        name.nfd().default_case_fold().nfd().collect()
     })
 }
 

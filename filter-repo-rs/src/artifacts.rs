@@ -1,5 +1,8 @@
 //! File operations for rewrite maps and stream dumps. Plain previews need no output directory.
 mod maps;
+pub(crate) use maps::read_marks;
+mod publication;
+pub(crate) use publication::Publication;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter};
@@ -69,6 +72,7 @@ pub(crate) fn validate_destination(dir: &Path, dry_run: bool) -> io::Result<()> 
     if !dry_run {
         validate_file(&dir.join(TARGET_MARKS))?;
         validate_file(&dir.join("already_ran"))?;
+        publication::require_idle(dir)?;
     }
     Ok(())
 }
@@ -150,6 +154,56 @@ impl<'a> Artifacts<'a> {
         fs::rename(self.import_dir()?.join(name), destination)
     }
 
+    // Check before publishing refs and again before archiving. An unrelated
+    // directory or symlink is not a report. Never move a hard-linked file.
+    fn obsolete_outputs(
+        &self,
+        output: &OutputPolicy,
+        result: &RewriteResult,
+    ) -> io::Result<Vec<&'static str>> {
+        validate_directory(self.dir)?;
+        let names = reports::ALL
+            .into_iter()
+            .filter(|name| !reports::files(output, result).any(|current| current == *name))
+            .chain(result.ref_map.is_empty().then_some("ref-map"));
+        let mut obsolete = Vec::new();
+        for name in names {
+            let path = self.dir.join(name);
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+            validate_file(&path)
+                .map_err(|e| io::Error::new(e.kind(), format!("cannot archive {name}: {e}")))?;
+            obsolete.push(name);
+        }
+        Ok(obsolete)
+    }
+
+    // Keep manually edited maps and reports, including on a partial failure.
+    fn retire_unused(&self, output: &OutputPolicy, result: &RewriteResult) -> io::Result<()> {
+        let names = self.obsolete_outputs(output, result)?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut temp = tempfile::Builder::new();
+        temp.prefix("previous-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let archive = temp.tempdir_in(self.dir)?.keep();
+        for name in names {
+            let path = self.dir.join(name);
+            validate_file(&path)?;
+            fs::rename(path, archive.join(name))?;
+        }
+        Ok(())
+    }
+
     fn check_locks(&self, plan: &RewritePlan) -> io::Result<()> {
         let git_dir = self
             .dir
@@ -209,6 +263,7 @@ impl ReportSink for Artifacts<'_> {
         for name in reports::files(output, result) {
             self.publish(name)?;
         }
+        self.retire_unused(output, result)?;
         Reports(self.dir).published(result, events);
         Ok(())
     }
@@ -247,6 +302,7 @@ impl ArtifactStore for Artifacts<'_> {
     fn prepare_publication(&self, plan: &RewritePlan, result: &RewriteResult) -> io::Result<()> {
         self.check_locks(plan)?;
         validate_destination(self.dir, false)?;
+        self.obsolete_outputs(&plan.output_policy, result)?;
         let refs = (!result.ref_map.is_empty()).then_some("ref-map");
         let outputs = reports::files(&plan.output_policy, result)
             .chain(refs)

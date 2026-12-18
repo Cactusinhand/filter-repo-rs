@@ -80,6 +80,6 @@ jobs:
           CARGO_TERM_COLOR: always
 
       - name: Run CLI integration smoke tests
-        run: cargo test --locked -p filter-repo-rs --test cli --test stream --test sensitive --test library_compat
+        run: cargo test --locked -p filter-repo-rs --test cli --test stream --test sensitive --test library_compat --test range_paths --test metadata_integrity -- --test-threads=1
         env:
           CARGO_TERM_COLOR: always

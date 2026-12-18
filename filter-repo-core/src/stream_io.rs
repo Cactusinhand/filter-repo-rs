@@ -3,7 +3,6 @@ use std::io::{self, BufRead, BufWriter, Read, Seek, Write};
 
 use crate::blob::{BlobPolicy, BlobRewrite, Suppression};
 use crate::limits::{parse_data_size_header, MAX_DATA_BLOCK_SIZE};
-use crate::message::LiteralRule;
 use crate::ports::{BlobSpool, ImportChannel};
 use aho_corasick::AhoCorasick;
 
@@ -93,11 +92,10 @@ impl StreamInput<'_, '_> {
                 io::copy(&mut source, output)?;
                 false
             }
-            Some(rules) if size > LITERAL_MEMORY_WINDOW => stream_literals(
+            Some(_) if size > LITERAL_MEMORY_WINDOW => stream_literals(
                 &mut source,
                 output,
-                rules,
-                policy.literal_prefilter(),
+                policy,
                 temporary,
                 size.saturating_mul(4).max(MAX_DATA_BLOCK_SIZE as u64),
             )?,
@@ -131,6 +129,7 @@ impl StreamInput<'_, '_> {
 struct SpoolWriter<'a> {
     target: &'a mut dyn BlobSpool,
     remaining: u64,
+    probe: Option<NextRule<'a>>,
 }
 
 impl Write for SpoolWriter<'_> {
@@ -140,6 +139,9 @@ impl Write for SpoolWriter<'_> {
                 "blob replacement exceeds the scratch limit (500 MiB or 4x the original size, whichever is greater)"));
         }
         let n = self.target.write(bytes)?;
+        if let Some(probe) = &mut self.probe {
+            probe.observe(&bytes[..n]);
+        }
         self.remaining -= n as u64;
         Ok(n)
     }
@@ -149,36 +151,123 @@ impl Write for SpoolWriter<'_> {
     }
 }
 
-/// A single multi-pattern replace would miss matches created by an earlier
-/// replacement. Apply rules in file order, retaining at most two private
-/// spools and only a pattern-sized window in memory.
+/// Find the first applicable rule in *file order* on the bytes of this
+/// pass, including matches created by a replacement or joined by a deletion.
+/// Overlapping hits matter. A higher-priority rule may start inside a match.
+/// A probe may conservatively choose an earlier rule, never a later one.
+struct NextRule<'a> {
+    matcher: &'a AhoCorasick,
+    start: usize,
+    next: usize,
+    tail: Vec<u8>,
+}
+
+impl NextRule<'_> {
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.next == self.start || bytes.is_empty() {
+            return;
+        }
+        let overlap = self.matcher.max_pattern_len() - 1;
+        let scan = |data: &[u8], next: &mut usize| {
+            // Nested prefixes can generate one hit per pattern at every
+            // byte. If discovery gets expensive, try the first remaining
+            // rule in order and probe its output again, including on a miss.
+            const HIT_BUDGET: usize = 1024;
+            for (seen, hit) in self.matcher.find_overlapping_iter(data).enumerate() {
+                if seen == HIT_BUDGET {
+                    *next = self.start;
+                    break;
+                }
+                let i = hit.pattern().as_usize();
+                if i >= self.start && i < *next {
+                    *next = i;
+                    if i == self.start {
+                        break;
+                    }
+                }
+            }
+        };
+        if !self.tail.is_empty() {
+            self.tail
+                .extend_from_slice(&bytes[..overlap.min(bytes.len())]);
+            scan(&self.tail, &mut self.next);
+        }
+        if bytes.len() < overlap {
+            if self.tail.is_empty() {
+                self.tail.extend_from_slice(bytes);
+            } else if self.tail.len() > overlap {
+                self.tail.drain(..self.tail.len() - overlap);
+            }
+        } else {
+            self.tail.clear();
+            self.tail.extend_from_slice(&bytes[bytes.len() - overlap..]);
+        }
+        if self.next != self.start {
+            scan(bytes, &mut self.next);
+        }
+    }
+}
+
+/// For a generated draft, merge all matching intervals in one pass. For
+/// ordered rules, select the next matching rule while writing the current
+/// spool. At most two spools are open, regardless of the number of rules.
 fn stream_literals(
     input: &mut dyn Read,
     output: &mut dyn Write,
-    rules: &[LiteralRule],
-    prefilter: Option<&AhoCorasick>,
+    policy: &BlobPolicy,
     mut temporary: impl FnMut() -> io::Result<Box<dyn BlobSpool>>,
     limit: u64,
 ) -> io::Result<bool> {
+    let rules = policy.streaming_literals().expect("literal-only policy");
+    let redactor = policy.redactor();
+    let prefilter = policy.literal_prefilter().filter(|_| redactor.is_none());
     let mut previous: Option<(Box<dyn BlobSpool>, u64)> = None;
-    let mut pass = |matcher: &AhoCorasick, replace: Option<&[u8]>| -> io::Result<bool> {
+    let mut changed = false;
+    // A prefilter pass both preserves input and discovers the lowest rule
+    // index anywhere in the stream. Small rule sets start with rule zero.
+    let mut rule = (prefilter.is_none() && redactor.is_none()).then_some(0);
+    loop {
         let mut next = temporary()?;
-        let mut matched = false;
-        let len = {
-            let mut writer = BufWriter::new(SpoolWriter {
-                target: next.as_mut(),
-                remaining: limit,
+        let start = rule.map_or(0, |index| index + 1);
+        let probe = prefilter
+            .filter(|_| start < rules.len())
+            .map(|matcher| NextRule {
+                matcher,
+                start,
+                next: rules.len(),
+                tail: Vec::new(),
             });
+        let len = {
+            let mut writer = BufWriter::with_capacity(
+                64 * 1024,
+                SpoolWriter {
+                    target: next.as_mut(),
+                    remaining: limit,
+                    probe,
+                },
+            );
             let reader: &mut dyn Read = match &mut previous {
                 Some((prior, _)) => prior,
                 None => input,
             };
-            matcher.try_stream_replace_all_with(reader, &mut writer, |_, bytes, out| {
-                matched = true;
-                out.write_all(replace.unwrap_or(bytes))
-            })?;
+            if let Some(ac) = redactor {
+                changed = crate::redaction::redact(ac, reader, &mut writer)?;
+            } else if let Some(index) = rule {
+                let (from, to) = &rules[index];
+                let matcher = crate::message::literal_automaton([from])
+                    .map_err(|_| io::Error::other("cannot prepare streamed literal rule"))?;
+                matcher.try_stream_replace_all_with(reader, &mut writer, |_, _, out| {
+                    changed = true;
+                    out.write_all(to)
+                })?;
+            } else {
+                io::copy(reader, &mut writer)?;
+            }
             writer.flush()?;
-            limit - writer.get_ref().remaining
+            let published = writer.get_ref();
+            let index = published.probe.as_ref().map_or(start, |probe| probe.next);
+            rule = (redactor.is_none() && index < rules.len()).then_some(index);
+            limit - published.remaining
         };
         if let Some((prior, expected)) = &mut previous {
             if prior.stream_position()? != *expected {
@@ -189,33 +278,18 @@ fn stream_literals(
             }
         }
         next.rewind()?;
-        previous = Some((next, len));
-        Ok(matched)
-    };
-
-    // With many rules, first test for *any* literal while spooling the
-    // input unchanged. A miss takes one pass regardless of the rule count.
-    let mut changed = false;
-    if prefilter
-        .map(|matcher| pass(matcher, None))
-        .transpose()?
-        .unwrap_or(true)
-    {
-        for (from, to) in rules {
-            let matcher = AhoCorasick::new([from])
-                .map_err(|_| io::Error::other("cannot prepare streamed literal rule"))?;
-            changed |= pass(&matcher, Some(to))?;
+        if rule.is_none() {
+            writeln!(output, "data {len}")?;
+            if io::copy(&mut next, output)? != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete rewritten blob",
+                ));
+            }
+            return Ok(changed);
         }
+        previous = Some((next, len));
     }
-    let (mut data, size) = previous.expect("nonempty literal replacement rules");
-    writeln!(output, "data {size}")?;
-    if io::copy(&mut data, output)? != size {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "incomplete rewritten blob",
-        ));
-    }
-    Ok(changed)
 }
 
 /// All transformed payloads need a new byte count (including binary data).
@@ -245,6 +319,11 @@ pub(crate) struct StreamOutput<'a, 'dump> {
     pub import: Option<&'a mut dyn ImportChannel>,
     pub filtered: Option<&'dump mut dyn Write>,
     pub broken: bool,
+    pub links: crate::plan::ImportLinks,
+    pub commits: crate::message::CommitIndex,
+    pub mapper: Option<crate::message::ShortHashMapper>,
+    pub previous: Option<Box<dyn BufRead>>,
+    pub abbreviations: Option<Box<dyn crate::ports::AbbreviationLookup>>,
 }
 
 impl Write for StreamOutput<'_, '_> {
@@ -378,15 +457,8 @@ mod tests {
             b"",
         ] {
             let mut writer = Vec::new();
-            let changed = stream_literals(
-                &mut &input[..],
-                &mut writer,
-                policy.streaming_literals().unwrap(),
-                policy.literal_prefilter(),
-                spool,
-                128,
-            )
-            .unwrap();
+            let changed =
+                stream_literals(&mut &input[..], &mut writer, &policy, spool, 128).unwrap();
             let BlobRewrite::Keep { data, modified } =
                 policy.rewrite(input.to_vec(), false).unwrap()
             else {
@@ -399,6 +471,97 @@ mod tests {
     }
 
     #[test]
+    fn sparse_rules_skip_misses_but_find_matches_created_across_spool_boundaries() {
+        let mut rules = String::from("BCD==>x\nAB==>wrong\n");
+        for i in 0..64 {
+            rules.push_str(&format!("missing-{i}==>y\n"));
+        }
+        rules.push_str("AxE==>done\n");
+        let policy = BlobPolicy::from_bytes(None, rules.as_bytes()).unwrap();
+        for boundary in [1, 2, 3, 4, 5] {
+            let mut data = vec![b'z'; 65536 - boundary];
+            data.extend_from_slice(b"ABCDE");
+            let mut output = Vec::new();
+            let mut count = 0;
+            let changed = stream_literals(
+                &mut data.as_slice(),
+                &mut output,
+                &policy,
+                || {
+                    count += 1;
+                    spool()
+                },
+                100_000,
+            )
+            .unwrap();
+            assert!(changed);
+            assert_eq!(count, 3, "one discovery pass and two matching rules");
+            let mut expected = vec![b'z'; 65536 - boundary];
+            expected.extend_from_slice(b"done");
+            let mut framed = Vec::new();
+            write_data(&mut framed, &expected).unwrap();
+            assert_eq!(output, framed);
+        }
+    }
+
+    #[test]
+    fn ordered_replacement_probes_are_independent_of_output_write_sizes() {
+        let patterns = ["ABC", "BCDE", "CDE", "DEFG", "ABCDEF", "12345"];
+        let matcher = AhoCorasick::new(patterns).unwrap();
+        let bytes = b"\xffABCDEFG\x0012345A";
+        for start in 0..patterns.len() {
+            for size in 1..=bytes.len() {
+                let mut probe = NextRule {
+                    matcher: &matcher,
+                    start,
+                    next: patterns.len(),
+                    tail: Vec::new(),
+                };
+                for block in bytes.chunks(size) {
+                    probe.observe(block);
+                }
+                assert_eq!(probe.next, start, "start {start} block size {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn dense_matches_fall_back_without_skipping_late_priority_or_cascades() {
+        let policy = BlobPolicy::from_bytes(None, b"Z==>a\na==>x\naa==>wrong\nxx==>Q\n").unwrap();
+        let input = [vec![b'a'; 65536], b"Za".to_vec()].concat();
+        let mut probe = NextRule {
+            matcher: policy.literal_prefilter().unwrap(),
+            start: 0,
+            next: 4,
+            tail: Vec::new(),
+        };
+        probe.observe(&input[..65536]);
+        assert_eq!(probe.next, 0, "dense prefix must stop discovery early");
+        for bytes in [input.as_slice(), &input[..65536]] {
+            let mut out = Vec::new();
+            assert!(stream_literals(&mut &*bytes, &mut out, &policy, spool, 100_000).unwrap());
+            let mut expected = Vec::new();
+            write_data(&mut expected, &vec![b'Q'; bytes.len() / 2]).unwrap();
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn long_repeated_prefix_is_matched_across_spool_writes() {
+        let needle = [vec![b'X'; 65541], b"LAST".to_vec()].concat();
+        let rules = [b"never==>no\n".as_slice(), &needle, b"==>AB\nAB==>Z\n"].concat();
+        let policy = BlobPolicy::from_bytes(None, &rules).unwrap();
+        assert_eq!(
+            policy.literal_prefilter().unwrap().kind(),
+            aho_corasick::AhoCorasickKind::ContiguousNFA
+        );
+        let mut out = Vec::new();
+        let data = [b"start-".as_slice(), &needle, b"-end"].concat();
+        assert!(stream_literals(&mut data.as_slice(), &mut out, &policy, spool, 100_000).unwrap());
+        assert_eq!(out, b"data 11\nstart-Z-end");
+    }
+
+    #[test]
     fn a_many_rule_miss_uses_a_single_spool() {
         let policy =
             BlobPolicy::from_bytes(None, b"abc==>ab\nabab==>e\ne==>Q\nX==>\nzzz==>xyz\n").unwrap();
@@ -407,8 +570,7 @@ mod tests {
         let changed = stream_literals(
             &mut b"noop".as_slice(),
             &mut output,
-            policy.streaming_literals().unwrap(),
-            policy.literal_prefilter(),
+            &policy,
             || {
                 spools += 1;
                 spool()
@@ -435,15 +597,7 @@ mod tests {
         };
         let mut output = Vec::new();
         let policy = BlobPolicy::from_bytes(None, b"abc==>ab\nabab==>done\n").unwrap();
-        assert!(stream_literals(
-            &mut payload,
-            &mut output,
-            policy.streaming_literals().unwrap(),
-            policy.literal_prefilter(),
-            spool,
-            128
-        )
-        .unwrap());
+        assert!(stream_literals(&mut payload, &mut output, &policy, spool, 128).unwrap());
         assert_eq!(reader, b"\nnext\n");
         assert_eq!(output, b"data 4\ndone");
         assert_eq!(dump, b"abcabc");
@@ -453,15 +607,8 @@ mod tests {
     fn an_intermediate_expansion_cannot_exhaust_the_spool() {
         let mut output = Vec::new();
         let policy = BlobPolicy::from_bytes(None, b"a==>zz\nzz==>b\n").unwrap();
-        let err = stream_literals(
-            &mut b"aaa".as_slice(),
-            &mut output,
-            policy.streaming_literals().unwrap(),
-            policy.literal_prefilter(),
-            spool,
-            5,
-        )
-        .unwrap_err();
+        let err =
+            stream_literals(&mut b"aaa".as_slice(), &mut output, &policy, spool, 5).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(output.is_empty());
     }
@@ -473,8 +620,7 @@ mod tests {
         let result = stream_literals(
             &mut b"xx".as_slice(),
             &mut output,
-            policy.streaming_literals().unwrap(),
-            policy.literal_prefilter(),
+            &policy,
             || Err(io::ErrorKind::PermissionDenied.into()),
             128,
         );

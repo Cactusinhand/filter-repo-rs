@@ -21,6 +21,7 @@ pub(crate) fn event(event: RewriteEvent) {
             let noun=if count==1 {"tag"}else{"tags"};
             eprintln!("WARNING: blob filters exclude {count} {noun} pointing to removed blobs.");
         }
+        RewriteEvent::PathBlobTags => eprintln!("WARNING: a selected tag points to a blob removed by path. Path rules alone do not remove tagged content. Review --strip-blobs-with-ids or --replace-text."),
         RewriteEvent::MissingOrigin => eprintln!("WARNING: --sensitive: no 'origin' remote found, skipping ref fetch"),
         RewriteEvent::RemovingOrigin => eprintln!("NOTICE: Removing 'origin' remote. See docs if you want to push back there."),
         RewriteEvent::Completed => eprintln!("New history written ({}).", env!("CARGO_PKG_VERSION")),

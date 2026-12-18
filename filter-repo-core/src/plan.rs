@@ -286,13 +286,17 @@ pub struct Preview {
     pub refs: BTreeSet<String>,
     pub total: usize,
     pub selected: usize,
+    /// Inherited entries projected without a file-change record at a range boundary.
+    pub inherited_path_changes: usize,
 }
 
 /// The importer writes the final object IDs only when it exits. Keep marks
 /// and pending ref changes separate from committed repository state.
 #[derive(Default)]
 pub(crate) struct RefChanges {
+    pub links: ImportLinks,
     pub dropped_tags: BTreeSet<Vec<u8>>,
+    pub inherited: std::collections::HashSet<Vec<u8>>,
     pub excluded_blobs: std::collections::HashSet<Vec<u8>>,
     pub modified_blobs: HashMap<u32, Option<Vec<u8>>>,
     pub ref_renames: RefMap,
@@ -302,6 +306,39 @@ pub(crate) struct RefChanges {
 }
 
 pub type RefSnapshot = HashMap<String, String>;
+pub type MessageReferences = HashMap<u32, Vec<crate::message::MessageReference>>;
+
+/// Links as actually emitted to the importer, after pruning and alias
+/// resolution. Two independent marks can temporarily name identical bytes.
+/// A zero edge denotes a raw external object, never a mark to translate.
+#[derive(Default)]
+pub struct ImportLinks {
+    pub messages: MessageReferences,
+    pub tags: Vec<(u32, u32)>,
+    pub tips: HashMap<Vec<u8>, u32>,
+    pub aliases: HashMap<u32, u32>,
+    pub(crate) parents: Vec<u32>,
+    pub(crate) ends: Vec<usize>,
+}
+
+impl ImportLinks {
+    pub fn parents_of(&self, index: usize) -> Option<&[u32]> {
+        let start = if index == 0 {
+            0
+        } else {
+            *self.ends.get(index - 1)?
+        };
+        self.parents.get(start..*self.ends.get(index)?)
+    }
+
+    pub(crate) fn tip(&mut self, name: &[u8], mark: u32) {
+        if let Some(current) = self.tips.get_mut(name) {
+            *current = mark;
+        } else {
+            self.tips.insert(name.to_vec(), mark);
+        }
+    }
+}
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct RefUpdates {

@@ -9,6 +9,16 @@ use filter_repo_core::object_id::ObjectFormat;
 
 static COMMIT_WARNINGS: OnceLock<bool> = OnceLock::new();
 
+/// An embedded tag authenticates the original merge parent. Git discards
+/// this header independently of its signed-commit and signed-tag notices.
+pub(crate) fn warn_mergetag(preview: bool) {
+    let action = if preview { "would strip" } else { "strips" };
+    let _ = writeln!(
+        io::stderr(),
+        "WARNING: this rewrite {action} embedded merge tags (mergetag headers). Keep the original history to verify the merged tags."
+    );
+}
+
 pub(crate) fn remember(help: &str) {
     let _ = COMMIT_WARNINGS.set(supports_commit_warnings(help));
 }

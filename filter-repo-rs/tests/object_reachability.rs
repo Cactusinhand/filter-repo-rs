@@ -256,3 +256,139 @@ fn size_limits_also_check_unchanged_content_in_an_excluded_parent() {
     );
     assert_eq!(git(p, &["show-ref", "--head"]), before);
 }
+
+#[test]
+fn unrelated_text_rules_cannot_bypass_a_size_limit_at_a_range_boundary() {
+    let (dir, _) = fixture(true);
+    let p = dir.path();
+    write_file(p, "other", "tiny");
+    git(p, &["add", "other"]);
+    git(p, &["commit", "-qm", "next", "--no-gpg-sign"]);
+    let before = git(p, &["show-ref", "--head"]);
+    let rules = tempfile::NamedTempFile::new().unwrap();
+    for rule in ["miss==>new", "tiny==>an expanded value"] {
+        fs::write(rules.path(), rule).unwrap();
+        let out = run(
+            p,
+            &[
+                "--ref",
+                "HEAD^..HEAD",
+                "--max-blob-size",
+                "8",
+                "--replace-text",
+                rules.path().to_str().unwrap(),
+                "--path-rename",
+                "other:moved",
+            ],
+        );
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("oversized blob"),
+            "{out:?}"
+        );
+        assert_eq!(git(p, &["show-ref", "--head"]), before);
+        assert!(!p.join(".git/filter-repo/already_ran").exists());
+    }
+}
+
+#[test]
+fn size_limits_apply_to_originals_even_when_the_replacement_is_larger() {
+    let (dir, _) = fixture(false);
+    let p = dir.path();
+    write_file(p, "other", "tiny");
+    git(p, &["add", "other"]);
+    git(p, &["commit", "-qm", "next", "--no-gpg-sign"]);
+    let rules = tempfile::NamedTempFile::new().unwrap();
+    fs::write(rules.path(), b"tiny==>an expanded value\n").unwrap();
+    let out = run(
+        p,
+        &[
+            "--ref",
+            "HEAD^..HEAD",
+            "--max-blob-size",
+            "8",
+            "--replace-text",
+            rules.path().to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(git(p, &["show", "HEAD:other"]), "an expanded value");
+}
+
+#[test]
+fn sensitive_path_removal_cannot_silently_leave_a_tag_on_the_original() {
+    for mode in ["id", "payload", "miss", "same", "preview"] {
+        let (dir, oid) = fixture(true);
+        let p = dir.path();
+        let before = git(p, &["show-ref", "--head"]);
+        let rules = tempfile::NamedTempFile::new().unwrap();
+        let mut args = vec![
+            "--sensitive",
+            "--no-fetch",
+            "--path",
+            "data",
+            "--invert-paths",
+        ];
+        match mode {
+            "payload" => args.push("--write-report"),
+            "miss" | "same" => {
+                fs::write(
+                    rules.path(),
+                    if mode == "same" {
+                        "old==>old"
+                    } else {
+                        "missing"
+                    },
+                )
+                .unwrap();
+                args.extend(["--replace-text", rules.path().to_str().unwrap()]);
+            }
+            "preview" => args.push("--preview-json"),
+            _ => {}
+        }
+        let out = run(p, &args);
+        assert!(!out.status.success(), "{mode}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("tag") || err.contains("still reachable"),
+            "{out:?}"
+        );
+        assert_eq!(git(p, &["show-ref", "--head"]), before);
+        assert_eq!(git(p, &["rev-parse", "deep^{}"]), oid);
+        assert!(!p.join(".git/filter-repo/already_ran").exists());
+    }
+}
+
+#[test]
+fn sensitive_tagged_paths_allow_actual_content_removal_and_unrelated_tags() {
+    for action in ["strip", "replace", "unrelated", "ordinary"] {
+        let (dir, oid) = fixture(action != "unrelated");
+        let p = dir.path();
+        let rules = tempfile::NamedTempFile::new().unwrap();
+        let mut args = vec!["--path", "data", "--invert-paths"];
+        if action != "ordinary" {
+            args.extend(["--sensitive", "--no-fetch"]);
+        }
+        if action == "strip" || action == "replace" {
+            let flag = if action == "strip" {
+                fs::write(rules.path(), &oid).unwrap();
+                "--strip-blobs-with-ids"
+            } else {
+                fs::write(rules.path(), "old==>new").unwrap();
+                "--replace-text"
+            };
+            args.extend([flag, rules.path().to_str().unwrap()]);
+        }
+        let out = run(p, &args);
+        assert!(out.status.success(), "{action}: {out:?}");
+        if action == "strip" || action == "replace" {
+            assert_gone(p, &oid);
+        } else {
+            assert_eq!(git(p, &["rev-parse", "deep^{}"]), oid);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr).contains("tag points to a blob"),
+                action == "ordinary"
+            );
+        }
+    }
+}

@@ -160,7 +160,7 @@ pub fn sanitize_invalid_windows_path_bytes(p: &[u8]) -> Vec<u8> {
 
 #[allow(dead_code)]
 pub fn dequote_c_style_bytes(s: &[u8]) -> Vec<u8> {
-    // Minimal C-style unescape: handles \\ \" \n \t \r and octal \ooo
+    // Git quotes the ASCII control characters 7..=13 with single letters.
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0usize;
     while i < s.len() {
@@ -179,8 +179,12 @@ pub fn dequote_c_style_bytes(s: &[u8]) -> Vec<u8> {
         match c {
             b'\\' => out.push(b'\\'),
             b'"' => out.push(b'"'),
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
             b'n' => out.push(b'\n'),
             b't' => out.push(b'\t'),
+            b'v' => out.push(0x0b),
+            b'f' => out.push(0x0c),
             b'r' => out.push(b'\r'),
             b'0'..=b'7' => {
                 // up to 3 octal digits; we already consumed one
@@ -359,11 +363,14 @@ pub fn normalize_cli_glob_str(s: &str) -> Result<Vec<u8>, String> {
 /// - Apply C-style quoting if needed (spaces, control, non-ASCII, quotes, backslashes)
 #[allow(dead_code)]
 pub fn encode_path_for_fi(bytes: &[u8]) -> Vec<u8> {
-    let safe = sanitize_fast_import_path_bytes(bytes);
-    if needs_c_style_quote(&safe) {
-        enquote_c_style_bytes(&safe)
+    quote_fast_import_path(sanitize_fast_import_path_bytes(bytes))
+}
+
+pub(crate) fn quote_fast_import_path(path: Vec<u8>) -> Vec<u8> {
+    if needs_c_style_quote(&path) {
+        enquote_c_style_bytes(&path)
     } else {
-        safe
+        path
     }
 }
 
@@ -376,11 +383,8 @@ pub fn encode_path_for_fi_with_policy(
     let encoded = maybe_path.map(|p| encode_path_for_fi(&p));
     Ok((encoded, event))
 }
-/// Sanitize bytes that git fast-import rejects in pathnames.
-///
-/// Map ASCII control bytes (0x00..=0x1F, 0x7F) to underscores. This avoids
-/// fast-import fatal errors like "invalid path" caused by control characters,
-/// while preserving other bytes which are re-quoted later if needed.
+/// Legacy normalization for explicitly rewritten destinations. Existing
+/// Unix names containing controls can be preserved with C-style quoting.
 #[allow(dead_code)]
 pub fn sanitize_fast_import_path_bytes(p: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(p.len());

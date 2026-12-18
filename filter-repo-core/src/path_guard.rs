@@ -3,14 +3,18 @@
 //! A live tree plus a reversible log avoids copying a full file list
 //! for each mark. Changing the contents of an existing file needs no log entry.
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::rc::Rc;
 
 use crate::commit_policy::{parse_from_mark, Commit};
-use crate::file_changes::{modify_fields, parse_file_change_line, FileChange};
-use crate::pathutil::decode_fast_export_path_bytes;
-use crate::ports::HistorySource;
+use crate::file_changes::{
+    compatible_gitlink, modify_fields, parse_file_change_line, project_path, submodule_error,
+    FileChange,
+};
+use crate::pathutil::{decode_fast_export_path_bytes, enquote_c_style_bytes, PathCompatEvent};
+use crate::plan::{BlobPolicy, PathPolicy, RewritePlan};
+use crate::ports::{HistorySource, ParentEntry};
 
 fn conflict() -> io::Error {
     io::Error::new(
@@ -171,23 +175,214 @@ struct Pending {
     edit: Edit,
 }
 
+/// Only store the subset of an external tree that must be projected into
+/// each first selected child. The old tree itself remains unmodified.
+#[derive(Default)]
+struct Boundary {
+    tree: usize,
+    modules: Modules,
+    edits: Vec<Inherited>,
+    // Exported changes supersede these original values independently on
+    // each branch which inherits this parent.
+    checks: Vec<(Name, Box<[u8]>)>,
+}
+
+struct Inherited {
+    source: Name,
+    moved: Option<Vec<u8>>,
+    unsafe_gitlink: bool,
+    delete_source: bool,
+    event: Option<Box<PathCompatEvent>>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum TextCheck {
+    #[default]
+    None,
+    Moved,
+    Retained,
+}
+
+impl Boundary {
+    fn project(
+        &mut self,
+        source: Name,
+        entry: ParentEntry<'_>,
+        policy: &PathPolicy,
+        text_check: TextCheck,
+        removed: &mut dyn FnMut(&[u8]),
+    ) -> io::Result<()> {
+        let path = entry.path;
+        if entry.mode == b"160000" {
+            self.modules.change(path, true, false);
+        }
+        let (target, event) = if policy.should_keep(&[path]) {
+            project_path(path, policy).map_err(io::Error::other)?
+        } else {
+            (None, None)
+        };
+        let dest = target.as_deref().map(decode_fast_export_path_bytes);
+        let unsafe_gitlink =
+            entry.mode == b"160000" && !compatible_gitlink(path, dest.as_deref(), policy);
+        let delete_source = dest.as_deref() != Some(path);
+        if entry.mode != b"160000"
+            && target.is_some()
+            && (text_check == TextCheck::Retained
+                || (delete_source && text_check == TextCheck::Moved))
+        {
+            self.checks.push((source.clone(), entry.oid.into()));
+        }
+        if !unsafe_gitlink && !delete_source {
+            return Ok(());
+        }
+        if target.is_none() && entry.mode != b"160000" {
+            removed(entry.oid);
+        }
+        let moved = target.map(|to| {
+            [
+                b"M ".as_slice(),
+                entry.mode,
+                b" ",
+                entry.oid,
+                b" ",
+                &to,
+                b"\n",
+            ]
+            .concat()
+        });
+        self.edits.push(Inherited {
+            source,
+            moved,
+            unsafe_gitlink,
+            delete_source,
+            event: event.map(Box::new),
+        });
+        Ok(())
+    }
+}
+
+/// Unlike a path selector, a size or ID rule can drop .gitmodules in only
+/// some snapshots. Share each unchanged set of links across its descendants.
+#[derive(Default, Clone)]
+struct Modules {
+    links: Option<Rc<HashSet<Name>>>,
+    dropped_config: bool,
+}
+
+impl Modules {
+    fn change(&mut self, path: &[u8], gitlink: bool, dropped_config: bool) {
+        if path == b".gitmodules" {
+            self.dropped_config = dropped_config;
+        }
+        if self.links.as_ref().is_some_and(|s| s.contains(path)) == gitlink {
+            return;
+        }
+        let links = Rc::make_mut(self.links.get_or_insert_with(Default::default));
+        if gitlink {
+            links.insert(Name::from(path));
+        } else {
+            links.remove(path);
+            if links.is_empty() {
+                self.links = None;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PathGuard {
     tree: Tree,
     // Keep only a compact index per mark, even for a sparse mark space.
     marks: Vec<(u32, u32)>,
-    external: HashMap<Vec<u8>, usize>,
+    external: HashMap<Vec<u8>, Rc<Boundary>>,
+    boundary: Option<Rc<Boundary>>,
+    check_modules: bool,
+    text_check: TextCheck,
+    inherited_blobs: HashSet<Vec<u8>>,
+    modules: Modules,
+    module_marks: HashMap<u32, Modules>,
+    touched: HashSet<Vec<u8>>,
     parent: usize,
     changes: Vec<Pending>,
     sequential: bool,
 }
 
 impl PathGuard {
-    pub(crate) fn parent(&mut self, line: &[u8], history: &dyn HistorySource) -> io::Result<()> {
+    pub(crate) fn new(plan: &RewritePlan, strip_ids: bool) -> Self {
+        let text_check = if !plan.blob_policy.has_replacements() {
+            TextCheck::None
+        } else if plan.scope.sensitive {
+            TextCheck::Retained
+        } else {
+            TextCheck::Moved
+        };
+        Self {
+            check_modules: plan.blob_policy.max_size.is_some() || strip_ids,
+            text_check,
+            ..Self::default()
+        }
+    }
+
+    /// An excluded parent's unchanged files have no blob records in the
+    /// stream. Check each retained object once and never emit its raw bytes.
+    pub(crate) fn validate_inherited(
+        &self,
+        history: &dyn HistorySource,
+        policy: &BlobPolicy,
+    ) -> io::Result<()> {
+        if self.inherited_blobs.is_empty() {
+            return Ok(());
+        }
+        let fallback;
+        let literals = if let Some(rules) = policy.streaming_literals() {
+            Some(if let Some(index) = policy.literal_prefilter() {
+                index
+            } else {
+                fallback = crate::message::literal_automaton(rules.iter().map(|(from, _)| from))
+                    .map_err(io::Error::other)?;
+                &fallback
+            })
+        } else {
+            None
+        };
+        let mut data = Vec::new();
+        history.visit_inherited_blobs(&self.inherited_blobs, &mut |size, reader| {
+            let matched = if let Some(index) = literals.filter(|_| size > 64 * 1024) {
+                index.try_stream_find_iter(reader).map_err(io::Error::other)?
+                    .next().transpose()?.is_some()
+            } else {
+                if size > crate::limits::MAX_DATA_BLOCK_SIZE as u64 {
+                    return Err(io::Error::other("inherited blob exceeds the 500 MiB regex/glob buffer limit"));
+                }
+                data.clear();
+                data.try_reserve_exact(size as usize).map_err(io::Error::other)?;
+                data.resize(size as usize, 0);
+                reader.read_exact(&mut data)?;
+                policy.has_match(&data)
+            };
+            if matched {
+                return Err(io::Error::other(
+                    "--replace-text matches an inherited file. Include the parent history in the rewrite",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn parent(
+        &mut self,
+        line: &[u8],
+        history: &dyn HistorySource,
+        policy: &PathPolicy,
+        removed: &mut dyn FnMut(&[u8]),
+    ) -> io::Result<()> {
         let Some(oid) = line.strip_prefix(b"from ") else {
             return Ok(());
         };
         self.parent = if let Some(mark) = parse_from_mark(line) {
+            if !self.module_marks.is_empty() {
+                self.modules = self.module_marks.get(&mark).cloned().unwrap_or_default();
+            }
             if let Some(&(_, id)) = self.marks.last().filter(|&&(last, _)| last == mark) {
                 id as usize
             } else {
@@ -200,23 +395,127 @@ impl PathGuard {
         } else {
             // Excluded parents keep their actual, unfiltered file paths.
             let oid = oid.trim_ascii_end();
-            if let Some(parent) = self.external.get(oid) {
-                *parent
-            } else {
+            if !self.external.contains_key(oid) {
                 self.tree.checkout(0);
-                history.parent_paths(oid, &mut |path| {
+                let mut boundary = Boundary::default();
+                let mut insert = |path: &[u8]| {
                     let name = Name::from(path);
                     self.tree.edit(&Edit {
                         key: name.clone(),
-                        source: name,
+                        source: name.clone(),
                         add: true,
-                    })
-                })?;
-                self.external.insert(oid.to_vec(), self.tree.current);
-                self.tree.current
+                    })?;
+                    Ok::<_, io::Error>(name)
+                };
+                if policy.can_passthrough()
+                    && !cfg!(windows)
+                    && !self.check_modules
+                    && self.text_check != TextCheck::Retained
+                {
+                    history.parent_paths(oid, &mut |path| insert(path).map(drop))?;
+                } else {
+                    history.parent_entries(oid, &mut |entry| {
+                        boundary.project(
+                            insert(entry.path)?,
+                            entry,
+                            policy,
+                            self.text_check,
+                            removed,
+                        )
+                    })?;
+                }
+                boundary.tree = self.tree.current;
+                self.external.insert(oid.to_vec(), Rc::new(boundary));
             }
+            let parent = &self.external[oid];
+            if self.check_modules {
+                self.modules = parent.modules.clone();
+            }
+            self.boundary = Some(parent.clone());
+            parent.tree
         };
         Ok(())
+    }
+
+    /// Reuse the exported change when a path is modified or deleted in the
+    /// first selected commit. Never restore a stale object over a new version.
+    pub(crate) fn observe_source(&mut self, line: &[u8]) -> io::Result<()> {
+        if self
+            .boundary
+            .as_ref()
+            .is_some_and(|b| !b.edits.is_empty() || !b.checks.is_empty())
+        {
+            match parse_file_change_line(line).ok_or_else(invalid)? {
+                FileChange::Modify { path, .. } | FileChange::Delete { path } => {
+                    self.touched.insert(path);
+                }
+                FileChange::DeleteAll => self.boundary = None,
+                // Real range exports use only M/D. Replaying R/C would
+                // require an unambiguous pre-change source in the new tree.
+                FileChange::Copy { .. } | FileChange::Rename { .. } => return Err(conflict()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn project_boundary(
+        &mut self,
+        commit: &mut Commit,
+        mut record_event: impl FnMut(&PathCompatEvent),
+    ) -> io::Result<usize> {
+        let mut affected = 0;
+        if let Some(parent) = self.boundary.take() {
+            for (path, oid) in &parent.checks {
+                if !self.touched.contains(path.as_ref())
+                    && !self.inherited_blobs.contains(oid.as_ref())
+                {
+                    self.inherited_blobs.insert(oid.to_vec());
+                }
+            }
+            for inherited in &parent.edits {
+                let path = inherited.source.as_ref();
+                let touched = self.touched.contains(path);
+                if !touched {
+                    if let Some(event) = inherited.event.as_deref() {
+                        record_event(event);
+                    }
+                }
+                // A touched gitlink may have become an ordinary file, or
+                // disappeared at this boundary. Its current mode takes priority.
+                if inherited.unsafe_gitlink && !touched {
+                    return Err(submodule_error());
+                }
+                if !inherited.delete_source {
+                    continue;
+                }
+                if !touched {
+                    affected += 1;
+                }
+                if self.check_modules {
+                    self.modules.change(path, false, false);
+                }
+                self.record(commit.header.len(), path, path, false)?;
+                commit.push_change(b"D ");
+                commit
+                    .header
+                    .extend_from_slice(&enquote_c_style_bytes(path));
+                commit.header.push(b'\n');
+                if !touched {
+                    if let Some(change) = &inherited.moved {
+                        let (_, _, target) = modify_fields(change).ok_or_else(invalid)?;
+                        self.record(
+                            commit.header.len(),
+                            path,
+                            &decode_fast_export_path_bytes(target),
+                            true,
+                        )?;
+                        commit.push_change(change);
+                    }
+                }
+            }
+        }
+        self.touched.clear();
+        Ok(affected)
     }
 
     fn record(&mut self, start: usize, source: &[u8], target: &[u8], add: bool) -> io::Result<()> {
@@ -260,8 +559,8 @@ impl PathGuard {
         source: &[u8],
         change: &[u8],
         add: bool,
-    ) -> io::Result<()> {
-        let (_, _, dest) = modify_fields(change).ok_or_else(invalid)?;
+    ) -> io::Result<bool> {
+        let (mode, _, dest) = modify_fields(change).ok_or_else(invalid)?;
         fn decode(p: &[u8]) -> Cow<'_, [u8]> {
             let p = p
                 .strip_suffix(b"\r\n")
@@ -273,15 +572,34 @@ impl PathGuard {
                 Cow::Borrowed(p)
             }
         }
-        self.record(start, &decode(source), &decode(dest), add)
+        let (source, dest) = (decode(source), decode(dest));
+        if !add && self.boundary.is_some() && source != dest {
+            // The excluded parent has the original path only. Its projected
+            // delete will be emitted at the boundary, not at an unrelated
+            // destination where this source never existed.
+            return Ok(false);
+        }
+        if self.check_modules {
+            self.modules.change(&dest, mode == b"160000", !add);
+        }
+        self.record(start, &source, &dest, add)?;
+        Ok(true)
     }
 
-    pub(crate) fn other(&mut self, start: usize, line: &[u8], output: &[u8]) -> io::Result<()> {
+    pub(crate) fn other(&mut self, start: usize, line: &[u8], output: &[u8]) -> io::Result<bool> {
         use FileChange::*;
         let old = parse_file_change_line(line).ok_or_else(invalid)?;
         let new = parse_file_change_line(output).ok_or_else(invalid)?;
         match (old, new) {
-            (Delete { path: a }, Delete { path: b }) => self.record(start, &a, &b, false),
+            (Delete { path: a }, Delete { path: b }) if self.boundary.is_some() && a != b => {
+                return Ok(false)
+            }
+            (Delete { path: a }, Delete { path: b }) => {
+                if self.check_modules {
+                    self.modules.change(&b, false, false);
+                }
+                self.record(start, &a, &b, false)
+            }
             (Copy { dst: a, .. }, Copy { dst: b, .. }) => {
                 self.sequential = true;
                 self.record(start, &a, &b, true)
@@ -292,16 +610,29 @@ impl PathGuard {
                 self.record(start, &b, &d, true)
             }
             (DeleteAll, DeleteAll) => {
+                self.modules = Modules::default();
                 self.parent = 0;
                 self.changes.clear();
                 self.sequential = true;
                 Ok(())
             }
             _ => Err(invalid()),
-        }
+        }?;
+        Ok(true)
     }
 
     pub(crate) fn finish(&mut self, commit: &mut Commit) -> io::Result<()> {
+        if self.modules.dropped_config && self.modules.links.is_some() {
+            return Err(submodule_error());
+        }
+        if self.modules.dropped_config || self.modules.links.is_some() {
+            if let Some(mark) = commit.mark {
+                self.module_marks
+                    .insert(mark, std::mem::take(&mut self.modules));
+            } else {
+                self.modules = Modules::default();
+            }
+        }
         self.tree.checkout(self.parent);
         let initial = self.tree.current;
         if let Err(err) = self

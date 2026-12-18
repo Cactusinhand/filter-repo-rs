@@ -2,7 +2,7 @@
 //! the policy decides whether the resulting commit belongs in the history.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::plan::{CommitPolicy, RefPolicy};
+use crate::plan::{CommitPolicy, ImportLinks, RefPolicy};
 
 pub fn rename_header(
     line: &[u8],
@@ -113,11 +113,21 @@ impl Commit {
         mut self,
         policy: CommitPolicy,
         emitted: &HashSet<u32>,
-        aliases: &mut HashMap<u32, u32>,
+        links: &mut ImportLinks,
         pairs: &mut Vec<(Vec<u8>, Option<u32>)>,
     ) -> Vec<u8> {
         let was_merge = self.parents.len() >= 2;
-        let parents = resolve_parents(&mut self.header, &self.parents, emitted, aliases);
+        let parents = resolve_parents(
+            &mut self.header,
+            &self.parents,
+            emitted,
+            &links.aliases,
+            &mut links.parents,
+        );
+        links.ends.push(links.parents.len());
+        if let Some(mark) = self.mark {
+            links.tip(&self.name, mark);
+        }
         // A single-parent empty commit may carry a release or other
         // intentional marker. Auto prunes only changes made empty by us.
         let preserve = policy.preserve_original_empty && !self.had_file_changes && !was_merge;
@@ -141,7 +151,7 @@ impl Commit {
             return Vec::new();
         };
         // The first surviving parent is already canonical and emitted.
-        aliases.insert(mark, parent);
+        links.aliases.insert(mark, parent);
         let mut out = build_alias(mark, parent);
         // An alias resolves later marks but doesn't itself move the branch or tag.
         out.extend_from_slice(b"reset ");
@@ -234,6 +244,7 @@ fn resolve_parents(
     lines: &[ParentLine],
     emitted: &HashSet<u32>,
     aliases: &HashMap<u32, u32>,
+    edges: &mut Vec<u32>,
 ) -> Parents {
     let mut parents = Parents::default();
     if lines.is_empty() {
@@ -247,6 +258,7 @@ fn resolve_parents(
                 .mark
                 .is_none_or(|m| emitted.contains(&m) && !aliases.contains_key(&m))
         {
+            edges.push(line.mark.unwrap_or(0));
             return Parents {
                 first_mark: line.mark,
                 count: 1,
@@ -270,8 +282,10 @@ fn resolve_parents(
             } else {
                 line.kind
             };
+            edges.push(canonical);
             out.extend_from_slice(&rebuild_parent_line(kind, canonical));
         } else {
+            edges.push(0);
             let raw = &header[line.start..line.end];
             if parents.count == 0 && raw.starts_with(b"merge ") {
                 out.extend_from_slice(b"from ");
@@ -321,7 +335,15 @@ mod tests {
             ParentLine::new(0, split, Some(1), ParentKind::From),
             ParentLine::new(split, header.len(), Some(2), ParentKind::Merge),
         ];
-        let parents = resolve_parents(&mut header, &lines, &HashSet::from([2]), &HashMap::new());
+        let mut edges = Vec::new();
+        let parents = resolve_parents(
+            &mut header,
+            &lines,
+            &HashSet::from([2]),
+            &HashMap::new(),
+            &mut edges,
+        );
+        assert_eq!(edges, [2]);
         assert_eq!(parents.count, 1);
         assert_eq!(header, b"from :2\n");
         assert_eq!(parents.first_mark, Some(2));
@@ -331,7 +353,15 @@ mod tests {
     fn finalize_promotes_raw_merge_to_from() {
         let mut header = b"merge deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n".to_vec();
         let lines = [ParentLine::new(0, header.len(), None, ParentKind::Merge)];
-        let parents = resolve_parents(&mut header, &lines, &HashSet::new(), &HashMap::new());
+        let mut edges = Vec::new();
+        let parents = resolve_parents(
+            &mut header,
+            &lines,
+            &HashSet::new(),
+            &HashMap::new(),
+            &mut edges,
+        );
+        assert_eq!(edges, [0]);
         assert_eq!(parents.count, 1);
         assert_eq!(header, b"from deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n");
         assert_eq!(parents.first_mark, None);
@@ -344,7 +374,10 @@ mod tests {
         commit.push_header(b"original-oid abc\n");
         commit.push_header(b"from :3\n");
         commit.push_header(b"merge :1\n");
-        let mut aliases = HashMap::from([(3, 2), (2, 1)]);
+        let mut links = ImportLinks {
+            aliases: HashMap::from([(3, 2), (2, 1)]),
+            ..Default::default()
+        };
         let emitted = HashSet::from([1]);
         let mut pairs = Vec::new();
         let kept = commit.clone().finish(
@@ -354,7 +387,7 @@ mod tests {
                 keep_empty: false,
             },
             &emitted,
-            &mut aliases,
+            &mut links,
             &mut pairs,
         );
         assert!(kept.ends_with(b"from :1\n\n"));
@@ -366,14 +399,14 @@ mod tests {
                 keep_empty: true,
             },
             &emitted,
-            &mut aliases,
+            &mut links,
             &mut pairs,
         );
         assert_eq!(
             alias,
             b"alias\nmark :4\nto :1\n\nreset refs/heads/topic\nfrom :1\n\n"
         );
-        assert_eq!(aliases.get(&4), Some(&1));
+        assert_eq!(links.aliases.get(&4), Some(&1));
         assert_eq!(pairs.pop(), Some((b"abc".to_vec(), None)));
     }
 }

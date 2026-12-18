@@ -78,6 +78,13 @@ impl Inventory {
             if selected.as_ref().is_some_and(|s| !s.contains(name)) {
                 return Ok(());
             }
+            // Notes use the *old* object IDs as paths. Applying ordinary
+            // path policies can delete notes or leave them on obsolete IDs.
+            if name.starts_with("refs/notes/") {
+                return Err(io::Error::other(
+                    "selected Git notes cannot be safely rewritten. Preserve the original history and use --ref to exclude refs/notes/*, then migrate the notes separately",
+                ));
+            }
             if !sym.is_empty() {
                 if !name.starts_with("refs/remotes/")
                     || !name.ends_with("/HEAD")

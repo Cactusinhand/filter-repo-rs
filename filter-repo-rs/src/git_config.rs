@@ -2,6 +2,64 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// Only supply defaults to the children which map packs or compress new
+/// history. An explicit config (including a smaller user budget) wins.
+/// Never persist tuning in the source, target or global configuration.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PackDefaults {
+    windows: bool,
+    threads: bool,
+    delta_window: bool,
+}
+
+impl PackDefaults {
+    pub fn read(repo: &Path) -> Self {
+        let Ok(output) = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "config",
+                "--name-only",
+                "--get-regexp",
+                r"^(core\.(packedgitlimit|packedgitwindowsize)|pack\.(threads|windowmemory))$",
+            ])
+            .output()
+        else {
+            return Self::default();
+        };
+        if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0 | 1)) {
+            return Self::default();
+        }
+        let keys = String::from_utf8_lossy(&output.stdout);
+        let has = |key: &str| keys.lines().any(|line| line.eq_ignore_ascii_case(key));
+        Self {
+            windows: !has("core.packedgitlimit") && !has("core.packedgitwindowsize"),
+            threads: !has("pack.threads"),
+            delta_window: !has("pack.windowmemory"),
+        }
+    }
+
+    pub fn apply(self, cmd: &mut Command, repack: bool) {
+        if self.windows {
+            cmd.args([
+                "-c",
+                "core.packedGitWindowSize=32m",
+                "-c",
+                "core.packedGitLimit=192m",
+            ]);
+        }
+        if repack {
+            if self.threads {
+                let n = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+                cmd.arg("-c").arg(format!("pack.threads={n}"));
+            }
+            if self.delta_window {
+                cmd.args(["-c", "pack.windowMemory=32m"]);
+            }
+        }
+    }
+}
+
 /// Git configuration settings relevant to sanity checks
 ///
 /// This struct holds Git configuration values that affect how sanity checks
@@ -348,5 +406,16 @@ mod tests {
         assert_eq!(config.origin_url, None); // default
 
         Ok(())
+    }
+
+    #[test]
+    fn process_defaults_never_override_an_explicit_pack_budget() {
+        let repo = create_test_repo().unwrap();
+        set_git_config(repo.path(), "core.packedGitLimit", "16m").unwrap();
+        set_git_config(repo.path(), "pack.threads", "1").unwrap();
+        set_git_config(repo.path(), "pack.windowMemory", "2m").unwrap();
+        let mut cmd = Command::new("git");
+        PackDefaults::read(repo.path()).apply(&mut cmd, true);
+        assert_eq!(cmd.get_args().count(), 0);
     }
 }

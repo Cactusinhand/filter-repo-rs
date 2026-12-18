@@ -84,6 +84,37 @@ pub(crate) fn visit_tree(
     )
 }
 
+/// Read raw paths and object IDs for the first commit after an excluded parent.
+pub(crate) fn visit_tree_entries(
+    repo: &Path,
+    oid: &[u8],
+    visit: &mut dyn FnMut(filter_repo_core::ports::ParentEntry<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    use filter_repo_core::ports::ParentEntry;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid range parent tree");
+    let format = ObjectFormat::from_hex(oid).ok_or_else(invalid)?;
+    let id = std::str::from_utf8(oid).map_err(|_| invalid())?;
+    visit_paths(repo, &["ls-tree", "--full-tree", "-rz", id], |line| {
+        let i = line.iter().position(|&b| b == b'\t').ok_or_else(invalid)?;
+        let path = &line[i + 1..];
+        let mut fields = line[..i].split(|&b| b == b' ');
+        let mode = fields.next().ok_or_else(invalid)?;
+        let kind = fields.next().ok_or_else(invalid)?;
+        let oid = fields.next().ok_or_else(invalid)?;
+        if path.is_empty()
+            || fields.next().is_some()
+            || ObjectFormat::from_hex(oid) != Some(format)
+            || !matches!(
+                (mode, kind),
+                (b"100644" | b"100755" | b"120000", b"blob") | (b"160000", b"commit")
+            )
+        {
+            return Err(invalid());
+        }
+        visit(ParentEntry { mode, oid, path })
+    })
+}
+
 impl NameRules {
     fn path_key(&self, path: &[u8]) -> Vec<u8> {
         if self.ignore_case || self.precompose {
@@ -231,18 +262,7 @@ pub(crate) fn protect_backup(target: &Path, resolved: &Path) -> io::Result<()> {
     if bare {
         return Ok(());
     }
-    // --show-cdup is purely relative (zero or more "../" components), so
-    // the repository itself need not have a UTF-8 path.
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(target)
-        .args(["rev-parse", "--show-cdup"])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("failed to locate the backup worktree"));
-    }
-    let cdup = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
-    let root = target.join(cdup.trim_end()).canonicalize()?;
+    let root = worktree_root(target)?;
     let Ok(relative) = resolved.strip_prefix(root) else {
         return Ok(());
     };
@@ -268,6 +288,24 @@ pub(crate) fn protect_backup(target: &Path, resolved: &Path) -> io::Result<()> {
             Ok(())
         },
     )
+}
+
+pub(crate) fn worktree_root(target: &Path) -> io::Result<PathBuf> {
+    // --show-cdup is purely relative, so the worktree need not have a UTF-8 name.
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(target)
+        .args(["rev-parse", "--show-cdup"])
+        .output()?;
+    let cdup = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
+    let relative = cdup.strip_suffix('\n').and_then(|s| {
+        let s = s.strip_suffix('\r').unwrap_or(s);
+        (s.trim_start_matches("../").is_empty()).then_some(s)
+    });
+    if !output.status.success() || relative.is_none() {
+        return Err(io::Error::other("failed to locate the worktree"));
+    }
+    target.join(relative.unwrap()).canonicalize()
 }
 
 /// Called after the staged HEAD is known but before changing any real ref.

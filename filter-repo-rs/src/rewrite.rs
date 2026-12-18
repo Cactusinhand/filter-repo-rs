@@ -3,7 +3,7 @@ use std::cell::OnceCell;
 use std::io;
 use std::path::Path;
 
-use crate::artifacts::{self, Artifacts};
+use crate::artifacts::{self, Artifacts, Publication};
 use crate::git_cleanup::GitCleanup;
 use crate::git_refs::GitRefs;
 use crate::gitutil::{git_dir, object_format};
@@ -60,13 +60,15 @@ pub(crate) fn run(mut plan: RewritePlan, inputs: RewriteInputs<'_>) -> FilterRep
     // A failed input or capability check must not create a backup, fetch
     // into the current branch or migrate the source's remote-tracking refs.
     let (previous_map, strip_ids) = inputs.rules.load(&mut plan, &debug_dir, format)?;
-    let history = GitHistory::prepare(git, &plan.export, &plan.scope.refs, &plan.output_policy)?;
+    let history = GitHistory::prepare(git, &plan.export, &plan.scope.refs, &plan.output_policy)?
+        .with_pack_defaults(same_repo);
     let original = if plan.safety_policy.dry_run {
         None
     } else {
         Some(Target::read(git.target)?)
     };
     let repo = Repository {
+        publication: Publication::new(&debug_dir),
         plan: &plan,
         staged: OnceCell::new(),
         same_repo,
@@ -98,7 +100,7 @@ pub(crate) fn run(mut plan: RewritePlan, inputs: RewriteInputs<'_>) -> FilterRep
             .map(|(dir, original)| {
                 Import::new(
                     dir,
-                    git.target,
+                    (git.target, &repo.publication),
                     format,
                     original,
                     staged.filter(|_| same_repo),
@@ -134,7 +136,8 @@ pub(crate) fn run(mut plan: RewritePlan, inputs: RewriteInputs<'_>) -> FilterRep
             strip_ids: &strip_ids,
         };
         application::execute(plan, ports, previous_map)
-    })?;
+    })
+    .map_err(|err| repo.publication.failure(err))?;
     if plan.safety_policy.dry_run {
         crate::preview::present(&plan, result);
     }
@@ -142,6 +145,7 @@ pub(crate) fn run(mut plan: RewritePlan, inputs: RewriteInputs<'_>) -> FilterRep
 }
 
 struct Repository<'a> {
+    publication: Publication<'a>,
     plan: &'a RewritePlan,
     same_repo: bool,
     staged: OnceCell<migrate::FetchedRefs>,
@@ -204,6 +208,12 @@ impl RewriteRepository for Repository<'_> {
     }
 
     fn mark_success(&self) -> io::Result<()> {
-        sanity::AlreadyRanChecker::new(self.target)?.mark_as_ran()
+        let marker = sanity::AlreadyRanChecker::new(self.target)?;
+        marker.mark_if_unchanged(|| self.publication.check_success(self.target))?;
+        if let Err(error) = self.publication.complete() {
+            marker.clear_ran_marker()?;
+            return Err(error);
+        }
+        Ok(())
     }
 }

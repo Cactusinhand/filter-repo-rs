@@ -45,6 +45,8 @@ pub(crate) struct GitSettings<'a> {
 
 pub(crate) struct GitHistory<'a> {
     git: GitSettings<'a>,
+    export_defaults: crate::git_config::PackDefaults,
+    import_defaults: crate::git_config::PackDefaults,
     marks_path: Option<PathBuf>,
     import_dir: Option<PathBuf>,
     import_format: Option<ObjectFormat>,
@@ -55,6 +57,65 @@ pub(crate) struct GitHistory<'a> {
 }
 
 impl HistorySource for GitHistory<'_> {
+    fn abbreviations(&self) -> Option<Box<dyn filter_repo_core::ports::AbbreviationLookup>> {
+        if self.import_dir.is_none() || self.git.stream_override.is_some() {
+            return None;
+        }
+        Some(Box::new(crate::git_objects::SourceAbbreviations::new(
+            self.git.source,
+        )))
+    }
+
+    fn validate_commits(
+        &self,
+        originals: &[(Vec<u8>, Option<u32>)],
+        links: &filter_repo_core::plan::ImportLinks,
+        expected: usize,
+        dry_run: bool,
+    ) -> io::Result<()> {
+        // A debug stream may contain synthetic objects with no source.
+        if self.git.stream_override.is_some() {
+            return Ok(());
+        }
+        if originals.len() != expected {
+            return Err(io::Error::other(
+                "missing original commit IDs in fast-export",
+            ));
+        }
+        let reader = crate::git_reader::GitReader::detection(self.git.source);
+        let metadata = reader.check_commit_metadata(originals)?;
+        if metadata.merge_tag {
+            crate::signatures::warn_mergetag(dry_run);
+        }
+        if metadata
+            .change_ids
+            .keys()
+            .any(|&index| originals[index].1.is_some())
+        {
+            if !(self.policy.mark_tags && self.git.caps.fast_export_mark_tags) {
+                return Err(io::Error::other(
+                    "preserving change-id headers requires git fast-export --mark-tags",
+                ));
+            }
+            if dry_run {
+                return Ok(());
+            }
+            let missing =
+                || io::Error::other("missing isolated repository for change-id preservation");
+            let staged = crate::git_reader::GitReader::detection(
+                self.import_dir.as_deref().ok_or_else(missing)?,
+            );
+            staged.restore_change_ids(
+                self.marks_path.as_deref().ok_or_else(missing)?,
+                self.import_format.ok_or_else(missing)?,
+                originals,
+                links,
+                metadata.change_ids,
+            )?;
+        }
+        Ok(())
+    }
+
     fn defer_tips(&self) -> bool {
         self.import_dir.is_some() && self.inventory.is_some_and(|i| i.many_refs())
     }
@@ -87,6 +148,22 @@ impl HistorySource for GitHistory<'_> {
         visit: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         crate::path_guard::visit_tree(self.git.source, oid, visit)
+    }
+
+    fn parent_entries(
+        &self,
+        oid: &[u8],
+        visit: &mut dyn FnMut(filter_repo_core::ports::ParentEntry<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        crate::path_guard::visit_tree_entries(self.git.source, oid, visit)
+    }
+
+    fn visit_inherited_blobs(
+        &self,
+        ids: &std::collections::HashSet<Vec<u8>>,
+        visit: &mut dyn FnMut(u64, &mut dyn io::BufRead) -> io::Result<()>,
+    ) -> io::Result<()> {
+        crate::git_reader::GitReader::detection(self.git.source).visit_inherited_blobs(ids, visit)
     }
 
     fn open(&self, dry_run: bool) -> io::Result<Box<dyn RewriteSession>> {
@@ -163,6 +240,8 @@ impl<'a> GitHistory<'a> {
         }
         Ok(Self {
             git,
+            export_defaults: Default::default(),
+            import_defaults: Default::default(),
             marks_path: None,
             import_dir: None,
             import_format: None,
@@ -171,6 +250,16 @@ impl<'a> GitHistory<'a> {
             quiet: output.quiet,
             inventory: None,
         })
+    }
+
+    pub fn with_pack_defaults(mut self, same_repo: bool) -> Self {
+        self.export_defaults = crate::git_config::PackDefaults::read(self.git.source);
+        self.import_defaults = if same_repo {
+            self.export_defaults
+        } else {
+            crate::git_config::PackDefaults::read(self.git.target)
+        };
+        self
     }
 
     /// Attach the current run's private marks file only when opening the stream.
@@ -228,6 +317,7 @@ impl<'a> GitHistory<'a> {
         }
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(self.git.source);
+        self.export_defaults.apply(&mut cmd, false);
         if policy.quotepath {
             cmd.arg("-c").arg("core.quotepath=false");
         }
@@ -260,6 +350,7 @@ impl<'a> GitHistory<'a> {
     fn fast_import(&self, marks_path: &Path) -> Command {
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(self.git.target);
+        self.import_defaults.apply(&mut cmd, false);
         // Config overrides must precede subcommand
         cmd.arg("-c").arg("core.ignorecase=false");
         if let Some(dir) = &self.import_dir {

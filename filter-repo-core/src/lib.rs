@@ -21,6 +21,7 @@ mod path_guard;
 pub mod pathutil;
 pub mod plan;
 pub mod ports;
+mod redaction;
 mod refs;
 pub mod rewrite_error;
 #[cfg(test)]

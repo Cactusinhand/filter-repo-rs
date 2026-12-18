@@ -4,14 +4,16 @@ use std::io::{self, Write};
 
 use crate::blob::{BlobPolicy, BlobRewrite, Suppression};
 use crate::commit_policy::{self as commit, Commit};
-use crate::file_changes::{handle_file_change_with_policy, modify_fields};
+use crate::file_changes::{
+    compatible_gitlink, final_path, handle_file_change_with_policy, modify_fields, submodule_error,
+};
 use crate::message::{MessagePolicy, ShortHashMapper};
 use crate::object_id::ObjectFormat;
 use crate::plan::{
     PathCompatStats, PathPolicy, Preview, RefChanges, RewritePlan, RewriteResult,
     RewriteStatistics, StreamSummary,
 };
-use crate::ports::{BlobSizes, RewriteStreams, StreamDumps, StripIds};
+use crate::ports::{BlobSizes, PreviousMap, RewriteStreams, StreamDumps, StripIds};
 use crate::stream_io::{write_data, StreamInput, StreamOutput};
 
 const REPORT_SAMPLE_LIMIT: usize = 20;
@@ -33,6 +35,7 @@ pub(crate) struct StreamOutcome {
 enum ResetStateKind {
     Tag,
     Branch,
+    PassThrough,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,20 +148,20 @@ fn path_compat_sample_label(event: &crate::pathutil::PathCompatEvent) -> String 
     }
 }
 
-fn record_path_compat_event(stats: &mut PathCompatStats, event: crate::pathutil::PathCompatEvent) {
+fn record_path_compat_event(stats: &mut PathCompatStats, event: &crate::pathutil::PathCompatEvent) {
     match event.action {
         crate::pathutil::PathCompatAction::Sanitized => {
             stats.sanitized += 1;
             if stats.sanitized_samples.len() < REPORT_SAMPLE_LIMIT {
                 stats
                     .sanitized_samples
-                    .push(path_compat_sample_label(&event));
+                    .push(path_compat_sample_label(event));
             }
         }
         crate::pathutil::PathCompatAction::Skipped => {
             stats.skipped += 1;
             if stats.skipped_samples.len() < REPORT_SAMPLE_LIMIT {
-                stats.skipped_samples.push(path_compat_sample_label(&event));
+                stats.skipped_samples.push(path_compat_sample_label(event));
             }
         }
     }
@@ -212,12 +215,32 @@ impl Suppressed {
 struct BlobTracker {
     by_size: Suppressed,
     by_id: Suppressed,
+    // Only index objects that are actually pinned by a tag. The number of
+    // paths in the history should not determine the cost of this check.
+    tagged: HashSet<Vec<u8>>,
+    tagged_marks: HashMap<u32, Vec<u8>>,
+    removed_tagged: HashSet<Vec<u8>>,
+    inherited: HashSet<Vec<u8>>,
     modified_marks: HashMap<u32, Option<Vec<u8>>>,
     modified_inline: HashSet<Vec<u8>>,
     summary: StreamSummary,
 }
 
 impl BlobTracker {
+    fn removed_path(&mut self, id: &[u8]) {
+        if self.tagged.is_empty() {
+            return;
+        }
+        let oid = if id.starts_with(b":") {
+            commit::parse_mark_value(id, 1).and_then(|mark| self.tagged_marks.get(&mark))
+        } else {
+            self.tagged.get(id)
+        };
+        if let Some(oid) = oid {
+            self.removed_tagged.insert(oid.clone());
+        }
+    }
+
     fn finish(&mut self) -> StreamSummary {
         self.summary.stripped_by_size += self.by_size.count();
         self.summary.stripped_by_sha = self.by_id.count();
@@ -226,6 +249,11 @@ impl BlobTracker {
     }
 
     fn record_blob(&mut self, rewrite: &BlobRewrite<()>, mark: Option<u32>, id: Option<Vec<u8>>) {
+        if let (Some(mark), Some(oid)) = (mark, &id) {
+            if !self.tagged.is_empty() && self.tagged.contains(oid) {
+                self.tagged_marks.insert(mark, oid.clone());
+            }
+        }
         match rewrite {
             BlobRewrite::Drop(Suppression::Size) => self.by_size.record(mark, id),
             BlobRewrite::Drop(Suppression::Id) => self.by_id.record(mark, id),
@@ -335,7 +363,6 @@ impl CommitContext<'_> {
         commit: &mut Commit,
         line: &[u8],
         input: &mut StreamInput<'_, '_>,
-        mapper: Option<&ShortHashMapper>,
         output: &mut StreamOutput<'_, '_>,
     ) -> io::Result<()> {
         let paths = &self.plan.path_policy;
@@ -345,10 +372,25 @@ impl CommitContext<'_> {
 
         if line.starts_with(b"data ") {
             let payload = input.read_data(line)?;
-            let message = output.rewrite_message(&self.plan.message_policy, payload, mapper)?;
+            let message =
+                output.rewrite_message(&self.plan.message_policy, payload, commit.mark)?;
             return write_data(&mut commit.header, &message);
         }
         if !matches!(line, [b'M' | b'D' | b'C' | b'R', b' ', ..] | b"deleteall\n") {
+            if self.plan.scope.partial
+                && self.plan.blob_policy.max_size.is_some()
+                && self.plan.blob_policy.has_replacements()
+            {
+                if let Some(id) = line
+                    .strip_prefix(b"from ")
+                    .or_else(|| line.strip_prefix(b"merge "))
+                {
+                    let id = id.trim_ascii_end();
+                    if ObjectFormat::from_hex(id).is_some() {
+                        self.blobs.inherited.insert(id.to_vec());
+                    }
+                }
+            }
             let header = self
                 .plan
                 .identity_policy
@@ -358,12 +400,29 @@ impl CommitContext<'_> {
         }
 
         commit.had_file_changes = true;
+        self.paths.observe_source(line)?;
         let outcome = handle_file_change_with_policy(line, paths).map_err(io::Error::other)?;
         for event in outcome.path_compat_events {
-            record_path_compat_event(&mut self.blobs.summary.path_compat, event);
+            record_path_compat_event(&mut self.blobs.summary.path_compat, &event);
         }
         let change = outcome.line.as_deref();
         if let Some((mode, id, path)) = modify_fields(line) {
+            if mode == b"160000" {
+                let source = final_path(path).ok_or_else(submodule_error)?;
+                let target = change
+                    .map(|line| {
+                        modify_fields(line)
+                            .and_then(|(_, _, p)| final_path(p))
+                            .ok_or_else(submodule_error)
+                    })
+                    .transpose()?;
+                if !compatible_gitlink(&source, target.as_deref(), paths) {
+                    return Err(submodule_error());
+                }
+            }
+            if change.is_none() && mode != b"160000" {
+                self.blobs.removed_path(id);
+            }
             // An inline payload belongs to this record. Consume it even for
             // excluded paths, without interpreting it as a commit message.
             if id == b"inline" {
@@ -380,14 +439,20 @@ impl CommitContext<'_> {
             if let Some(change) = change {
                 let drop_blob = mode != b"160000"
                     && self.blobs.suppress_reference(id, path, &mut self.lookups)?;
-                self.paths
-                    .modify(commit.header.len(), path, change, !drop_blob)?;
+                if !self
+                    .paths
+                    .modify(commit.header.len(), path, change, !drop_blob)?
+                {
+                    return Ok(());
+                }
                 if drop_blob {
                     return delete_destination(commit, change);
                 }
             }
         } else if let Some(change) = change {
-            self.paths.other(commit.header.len(), line, change)?;
+            if !self.paths.other(commit.header.len(), line, change)? {
+                return Ok(());
+            }
         }
         if let Some(change) = change {
             commit.push_change(change);
@@ -404,7 +469,7 @@ impl CommitContext<'_> {
     ) -> io::Result<()> {
         let summary = &mut self.blobs.summary;
         let rewrite = self.plan.blob_policy.rewrite(data, false)?;
-        self.paths.modify(
+        let emit = self.paths.modify(
             commit.header.len(),
             path,
             change,
@@ -412,7 +477,9 @@ impl CommitContext<'_> {
         )?;
         match rewrite {
             BlobRewrite::Drop(_) => {
-                delete_destination(commit, change)?;
+                if emit {
+                    delete_destination(commit, change)?;
+                }
                 summary.stripped_by_size += 1;
                 add_sample(&mut summary.size_samples, path);
             }
@@ -434,14 +501,41 @@ impl StreamOutput<'_, '_> {
         &mut self,
         policy: &MessagePolicy,
         data: Vec<u8>,
-        mapper: Option<&ShortHashMapper>,
+        owner: Option<u32>,
     ) -> io::Result<Vec<u8>> {
-        let data = policy.rewrite(data, None);
-        let Some(mapper) = mapper else {
+        let data = policy.rewrite(data, None)?;
+        let Some(mapper) = self.mapper.as_mut() else {
             return Ok(data);
         };
+        if self.previous.is_some() {
+            if !mapper.has_candidate(&data, self.import.is_some()) {
+                return Ok(data);
+            }
+            if let Some(reader) = self.previous.take() {
+                mapper.read_rows(reader)?;
+            }
+        }
         match &mut self.import {
-            Some(import) => mapper.rewrite_live(data, |mark| import.resolve_mark(mark)),
+            Some(import) => mapper.rewrite_tracked(
+                data,
+                &mut self.commits,
+                Some(
+                    &mut |key, original, historical| match &mut self.abbreviations {
+                        Some(lookup) => lookup.matches(key, original, historical),
+                        None => Ok(true),
+                    },
+                ),
+                |mark| import.resolve_mark(mark),
+                |reference| {
+                    if let Some(owner) = owner {
+                        self.links
+                            .messages
+                            .entry(owner)
+                            .or_default()
+                            .push(reference);
+                    }
+                },
+            ),
             None => Ok(mapper.rewrite(data)),
         }
     }
@@ -501,35 +595,21 @@ fn clear_import_tip(output: &mut dyn Write, name: &[u8]) -> io::Result<()> {
     output.write_all(b"\n\n")
 }
 
-fn record_emitted_commit_mark(
-    emitted_marks: &mut HashSet<u32>,
-    mapper: &mut Option<ShortHashMapper>,
-    output: &StreamOutput<'_, '_>,
-    commit_pairs: &[(Vec<u8>, Option<u32>)],
-    commit_mark: Option<u32>,
-) {
-    let Some(mark) = commit_mark else {
-        return;
-    };
-    emitted_marks.insert(mark);
-    if output.broken || output.import.is_none() {
-        return;
-    }
-    if let (Some(mapper), Some((old, Some(last)))) = (mapper, commit_pairs.last()) {
-        if *last == mark {
-            mapper.register_mark(old, mark);
-        }
-    }
-}
-
 pub(crate) fn process(
     plan: &RewritePlan,
-    mut short_hash_mapper: Option<ShortHashMapper>,
+    previous_map: PreviousMap,
     streams: RewriteStreams<'_>,
     ports: &crate::ports::RewritePorts<'_>,
     blob_size_tracker: &mut dyn BlobSizes,
     dumps: Option<&mut StreamDumps>,
 ) -> io::Result<StreamOutcome> {
+    let (mapper, previous) = match previous_map {
+        PreviousMap::Prepared(None) if streams.import.is_some() => {
+            (Some(ShortHashMapper::empty()?), None)
+        }
+        PreviousMap::Prepared(map) => (map, None),
+        PreviousMap::Deferred(reader) => (Some(ShortHashMapper::empty()?), Some(reader)),
+    };
     let strip_sha_lookup = ports.strip_ids;
     let artifacts = ports.artifacts;
     let (original, filtered) = match dumps {
@@ -547,10 +627,15 @@ pub(crate) fn process(
         import: streams.import,
         filtered,
         broken: false,
+        links: Default::default(),
+        commits: Default::default(),
+        mapper,
+        previous,
+        abbreviations: ports.history.abbreviations(),
     };
     let mut context = CommitContext {
         plan,
-        paths: Default::default(),
+        paths: crate::path_guard::PathGuard::new(plan, !strip_sha_lookup.is_empty()),
         blobs: BlobTracker::default(),
         lookups: BlobLookups {
             strip_ids: strip_sha_lookup,
@@ -565,6 +650,16 @@ pub(crate) fn process(
     context.blobs.by_id.ids = std::mem::take(&mut tags.by_id);
     context.blobs.by_size.ids = std::mem::take(&mut tags.by_size);
     context.blobs.summary.blob_tags_removed = tags.dropped.len();
+    if plan.path_policy.has_selectors()
+        || (cfg!(windows)
+            && plan.path_policy.path_compat_policy == crate::pathutil::PathCompatPolicy::Skip)
+    {
+        for tag in ports.history.tagged_blobs() {
+            if !tags.dropped.contains(&tag.name) {
+                context.blobs.tagged.insert(tag.oid.clone());
+            }
+        }
+    }
     if let Some(preview) = &mut context.preview {
         for tag in ports.history.tagged_blobs() {
             preview
@@ -573,8 +668,6 @@ pub(crate) fn process(
         }
     }
     let mut state = ParseState::Idle;
-    let mut commit_pairs = Vec::new();
-    let mut alias_map = HashMap::new();
     let mut emitted_marks = HashSet::new();
     let mut ref_renames = BTreeSet::new();
     let mut annotated_tag_refs = BTreeSet::new();
@@ -658,6 +751,15 @@ pub(crate) fn process(
                                 branch_reset_targets.push((ref_name, target));
                             }
                         }
+                        ResetStateKind::PassThrough => {
+                            // Custom and remote refs are written directly by
+                            // the importer. Keep their mark for later repairs.
+                            output.links.tip(
+                                &ref_name,
+                                commit::parse_from_mark(&current_line).unwrap_or(0),
+                            );
+                            output.write_all(&current_line)?;
+                        }
                     }
                     continue;
                 }
@@ -701,7 +803,6 @@ pub(crate) fn process(
                             clear_import_tip(&mut output, &full)?;
                         }
                     }
-                    let short_mapper = short_hash_mapper.as_ref();
                     crate::tag::process_tag_block(
                         &current_line,
                         &mut input,
@@ -710,7 +811,6 @@ pub(crate) fn process(
                             history: ports.history,
                             resets: &mut branch_reset_targets,
                             messages: &plan.message_policy,
-                            short_mapper,
                             policy: &plan.ref_policy,
                             annotated_tag_refs: &mut annotated_tag_refs,
                             ref_renames: &mut ref_renames,
@@ -783,7 +883,10 @@ pub(crate) fn process(
                         }
                     } else {
                         output.write_all(&current_line)?;
-                        ParseState::Idle
+                        ParseState::InReset {
+                            ref_name: name.to_vec(),
+                            kind: ResetStateKind::PassThrough,
+                        }
                     }
                 } else {
                     needs_done |= current_line == b"feature done\n";
@@ -845,31 +948,32 @@ pub(crate) fn process(
                     if let Some(tips) = &mut deferred {
                         tips.record(&commit);
                     }
+                    let inherited = context.paths.project_boundary(&mut commit, |event| {
+                        record_path_compat_event(&mut context.blobs.summary.path_compat, event);
+                    })?;
+                    if let Some(preview) = &mut context.preview {
+                        preview.inherited_path_changes += inherited;
+                    }
                     context.paths.finish(&mut commit)?;
                     let bytes = commit.finish(
                         plan.commit_policy,
                         &emitted_marks,
-                        &mut alias_map,
-                        &mut commit_pairs,
+                        &mut output.links,
+                        &mut output.commits.pairs,
                     );
                     output.write_all(&bytes)?;
-                    record_emitted_commit_mark(
-                        &mut emitted_marks,
-                        &mut short_hash_mapper,
-                        &output,
-                        &commit_pairs,
-                        mark,
-                    );
+                    if let Some(mark) = mark {
+                        emitted_marks.insert(mark);
+                    }
                     ParseState::Idle
                 } else {
-                    context.paths.parent(&current_line, ports.history)?;
-                    context.push(
-                        &mut commit,
+                    context.paths.parent(
                         &current_line,
-                        &mut input,
-                        short_hash_mapper.as_ref(),
-                        &mut output,
+                        ports.history,
+                        &plan.path_policy,
+                        &mut |id| context.blobs.removed_path(id),
                     )?;
+                    context.push(&mut commit, &current_line, &mut input, &mut output)?;
                     ParseState::InCommit(commit)
                 }
             }
@@ -893,6 +997,12 @@ pub(crate) fn process(
             ));
         }
         context.lookups.sizes.finish()?;
+        if let Some(lookup) = output.abbreviations.take() {
+            lookup.finish()?;
+        }
+        context
+            .paths
+            .validate_inherited(ports.history, &plan.blob_policy)?;
         tags.finish(crate::tagged_blobs::TagOutput {
             history: ports.history,
             artifacts,
@@ -913,6 +1023,14 @@ pub(crate) fn process(
             &annotated_tag_refs,
         )?;
     }
+    // The first eligible reset wins, as in flush_lightweight_tag_resets.
+    for (name, from) in buffered_tag_resets.iter().rev() {
+        if !annotated_tag_refs.contains(name) {
+            output
+                .links
+                .tip(name, commit::parse_from_mark(from).unwrap_or(0));
+        }
+    }
     crate::tag::flush_lightweight_tag_resets(
         &mut buffered_tag_resets,
         &annotated_tag_refs,
@@ -924,6 +1042,18 @@ pub(crate) fn process(
     let summary = context.blobs.finish();
     let mut excluded_blobs = context.blobs.by_id.ids;
     excluded_blobs.extend(context.blobs.by_size.ids);
+    if !context.blobs.removed_tagged.is_empty() {
+        if plan.scope.sensitive {
+            if !plan.blob_policy.has_replacements() {
+                return Err(io::Error::other("a selected tag points to a blob removed by path. Use --strip-blobs-with-ids or --replace-text to remove the original content"));
+            }
+            // A rule might not match, or replace a value with itself. Check
+            // the exact original IDs against the proposed tips after import.
+            excluded_blobs.extend(context.blobs.removed_tagged);
+        } else {
+            (ports.events)(crate::ports::RewriteEvent::PathBlobTags);
+        }
+    }
     Ok(StreamOutcome {
         result: RewriteResult {
             preview: context.preview,
@@ -932,11 +1062,13 @@ pub(crate) fn process(
             ..RewriteResult::default()
         },
         changes: RefChanges {
+            links: output.links,
             dropped_tags: tags.dropped,
             excluded_blobs,
+            inherited: context.blobs.inherited,
             modified_blobs: context.blobs.modified_marks,
             ref_renames,
-            commit_pairs,
+            commit_pairs: output.commits.pairs,
             updated_branch_refs,
             branch_reset_targets,
         },

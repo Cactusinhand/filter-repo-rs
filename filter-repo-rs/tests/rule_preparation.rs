@@ -30,6 +30,81 @@ fn clone_with_pending_changes() -> tempfile::TempDir {
     root
 }
 
+#[test]
+fn sensitive_replacement_rules_treat_editor_line_endings_consistently() {
+    for (rule, expected) in [
+        (b"before\r\n".as_slice(), "***REMOVED***"),
+        (b"before==>after\r\n", "after"),
+        (b"\xef\xbb\xbfregex:bef(ore)==>aft$1\r\n", "aftore"),
+    ] {
+        let root = clone_with_pending_changes();
+        let repo = root.path().join("clone");
+        let rules = root.path().join("rules");
+        std::fs::write(&rules, rule).unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "before",
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "tag",
+                "-a",
+                "-m",
+                "before",
+                "marked",
+            ],
+        );
+        let out = common::cli_command()
+            .current_dir(&repo)
+            .args(["--force", "--sensitive", "--no-fetch", "--replace-text"])
+            .arg(&rules)
+            .arg("--replace-message")
+            .arg(&rules)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(git(&repo, &["show", "HEAD:file"]), expected);
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%s"]),
+            format!("{expected}\n")
+        );
+        assert!(git(&repo, &["cat-file", "tag", "marked"]).ends_with(&format!("\n\n{expected}\n")));
+    }
+}
+
+#[test]
+fn invalid_drafts_and_utf16_cannot_start_a_sensitive_rewrite() {
+    let root = clone_with_pending_changes();
+    let repo = root.path().join("clone");
+    for content in [
+        b"\xff\xfeA\x00\r\x00\n\x00".as_slice(),
+        b"# filter-repo-rs: redact-overlaps-v1\nrule-body-marker==>custom\n",
+        b"# filter-repo-rs: redact-overlaps-v1\nregex:rule-body-marker\n",
+    ] {
+        let rules = root.path().join("rules");
+        std::fs::write(&rules, content).unwrap();
+        reject_before_writes(
+            &repo,
+            &["--sensitive", "--replace-text", rules.to_str().unwrap()],
+            "--replace-text",
+        );
+    }
+}
+
 fn reject_before_writes(repo: &Path, flags: &[&str], diagnostic: &str) {
     let refs = git(repo, &["show-ref", "--head"]);
     let origin = git(repo, &["remote", "-v"]);

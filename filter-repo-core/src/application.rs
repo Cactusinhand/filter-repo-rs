@@ -1,7 +1,6 @@
 //! Run the stream once, then publish its results only after the importer succeeds.
-use crate::message::ShortHashMapper;
 use crate::plan::{RewritePlan, RewriteResult};
-use crate::ports::{EventSink, RewriteEvent, RewritePorts, RewriteRepository};
+use crate::ports::{EventSink, PreviousMap, RewriteEvent, RewritePorts, RewriteRepository};
 use crate::rewrite_error::{ApplicationError, AtStage, Stage};
 use crate::stream::{self, StreamOutcome};
 
@@ -55,7 +54,7 @@ pub fn run(
 pub fn execute(
     plan: &RewritePlan,
     ports: RewritePorts<'_>,
-    previous_map: Option<ShortHashMapper>,
+    previous_map: impl Into<PreviousMap>,
 ) -> Result<RewriteResult, ApplicationError> {
     let mut dumps = plan
         .output_policy
@@ -76,7 +75,7 @@ pub fn execute(
         import_broken,
     } = stream::process(
         plan,
-        previous_map,
+        previous_map.into(),
         session.split(),
         &ports,
         sizes.as_mut(),
@@ -92,5 +91,14 @@ pub fn execute(
     if let Some(dumps) = &mut dumps {
         dumps.filtered.flush().at(Stage::FlushFiltered)?;
     }
+    ports
+        .history
+        .validate_commits(
+            &changes.commit_pairs,
+            &changes.links,
+            result.statistics.commits_processed,
+            plan.safety_policy.dry_run,
+        )
+        .at(Stage::FinishSession)?;
     crate::finalize::publish(plan, &ports, changes, result)
 }

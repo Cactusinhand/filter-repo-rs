@@ -40,6 +40,7 @@ fn engine_accepts_readers_and_ports_without_cli_git_or_file_adapters() {
                 | "message"
                 | "object_id"
                 | "blob"
+                | "redaction"
                 | "identity"
                 | "refs"
                 | "analyze"

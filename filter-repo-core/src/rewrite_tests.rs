@@ -26,6 +26,7 @@ enum Fault {
     BrokenPipe,
     Finish,
     Publication(&'static str),
+    ChangedAfter(&'static str),
     MissingMark,
     FailedSizeBatch,
     MissingLiveMark,
@@ -285,6 +286,14 @@ impl RefStore for Memory {
         self.head.replace(Some(name.into()));
         Ok(())
     }
+    fn verify_published(&self, _: &RefSnapshot) -> io::Result<()> {
+        if let Fault::ChangedAfter(stage) = self.fault {
+            if self.stages.borrow().last() == Some(&stage) {
+                return Err(io::Error::other("concurrent ref update"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ReportSink for Memory {
@@ -326,6 +335,36 @@ fn plan() -> RewritePlan {
         .path_renames
         .push((b"src/".to_vec(), b"app/".to_vec()));
     plan
+}
+
+#[test]
+fn a_counter_only_history_never_materializes_the_previous_map() {
+    let memory = Memory {
+        input: b"commit refs/heads/main\nmark :2\noriginal-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndata 15\nchore 00001234\n\n\ndone\n",
+        ..Default::default()
+    };
+    let previous = crate::ports::PreviousMap::Deferred(Box::new(io::BufReader::new(FailingMap)));
+    execute(&plan(), memory.ports(), previous).unwrap();
+    assert!(memory.live_queries.borrow().is_empty());
+}
+
+struct FailingMap;
+impl std::io::Read for FailingMap {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("previous map read failed"))
+    }
+}
+
+#[test]
+fn previous_map_failure_at_first_reference_aborts_the_import() {
+    let memory = Memory {
+        input: LIVE_HISTORY,
+        ..Default::default()
+    };
+    let previous = crate::ports::PreviousMap::Deferred(Box::new(io::BufReader::new(FailingMap)));
+    let error = execute(&plan(), memory.ports(), previous).unwrap_err();
+    assert!(error.to_string().contains("previous map read failed"));
+    assert_eq!(*memory.stages.borrow(), ["open", "abort"]);
 }
 
 #[test]
@@ -417,9 +456,9 @@ M 100644 :1 app/a\n\nreset refs/tags/v1\nfrom :2\ndone\n";
             "marks",
             "snapshot",
             "head",
+            "reset",
             "publish_marks",
             "maps",
-            "reset",
             "report",
             "origin"
         ]
@@ -563,9 +602,9 @@ fn publication_stops_at_the_first_failed_stage() {
         "refs",
         "head",
         "set_head",
+        "reset",
         "publish_marks",
         "maps",
-        "reset",
         "report",
         "origin",
         "gc",
@@ -846,6 +885,7 @@ fn run_with_repository(
             }
             RewriteEvent::PartialSensitive => "partial_notice",
             RewriteEvent::DroppedBlobTags(_)
+            | RewriteEvent::PathBlobTags
             | RewriteEvent::DumpStreams(_)
             | RewriteEvent::InvalidBlobSize(_)
             | RewriteEvent::BlobSizeFallback(_)
@@ -928,6 +968,33 @@ fn sensitive_fetch_requires_full_scope_origin_and_fetch_enabled() {
 }
 
 #[test]
+fn concurrent_ref_changes_stop_publication_before_the_next_side_effect() {
+    for stage in ["reset", "report", "origin", "gc"] {
+        let memory = Memory {
+            input: RENAMED_HISTORY,
+            fault: Fault::ChangedAfter(stage),
+            ..Default::default()
+        };
+        let error = run_with_repository(&memory, rename_plan()).unwrap_err();
+        assert!(
+            error.to_string().contains("concurrent ref update"),
+            "{error}"
+        );
+        let ApplicationError::Partial(source) = error else {
+            panic!("an interrupted publication must be marked partial");
+        };
+        assert!(matches!(
+            *source,
+            ApplicationError::Adapter(ref e) if e.stage == Stage::VerifyPublication
+        ));
+        let calls = memory.stages.take();
+        assert_eq!(calls.last(), Some(&stage));
+        assert!(!calls.contains(&"marker"));
+        assert!(!calls.contains(&"completed"));
+    }
+}
+
+#[test]
 fn success_is_announced_only_after_cleanup_and_marker() {
     let memory = Memory {
         input: RENAMED_HISTORY,
@@ -964,9 +1031,9 @@ fn failures_stop_at_the_first_error_and_only_writes_warn_about_partial_results()
         "refs",
         "head",
         "set_head",
+        "reset",
         "publish_marks",
         "maps",
-        "reset",
         "report",
         "gc",
         "marker",

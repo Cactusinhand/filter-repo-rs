@@ -7,6 +7,7 @@ use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::artifacts::Publication;
 use crate::git_refs::GitRefs;
 use crate::inventory::{Inventory, Target};
 use crate::{gitutil, migrate, path_guard};
@@ -16,6 +17,7 @@ use filter_repo_core::ports::{RefStore, StripIds};
 
 pub(crate) struct Import<'a> {
     target: &'a Path,
+    publication: &'a Publication<'a>,
     path: PathBuf,
     objects: PathBuf,
     original: &'a Target,
@@ -28,7 +30,7 @@ pub(crate) struct Import<'a> {
 impl<'a> Import<'a> {
     pub(crate) fn new(
         parent: &Path,
-        target: &'a Path,
+        (target, publication): (&'a Path, &'a Publication<'a>),
         format: ObjectFormat,
         original: &'a Target,
         tracking: Option<&'a migrate::FetchedRefs>,
@@ -41,6 +43,7 @@ impl<'a> Import<'a> {
             migrate::initialize_alternate(&path, &migrate::common_directory(target)?, format)?;
         Ok(Self {
             target,
+            publication,
             path,
             objects,
             original,
@@ -66,13 +69,27 @@ impl<'a> Import<'a> {
 
     fn verify_objects(
         &self,
+        repo: &Path,
         after: &RefSnapshot,
         excluded: &HashSet<Vec<u8>>,
         requested: &dyn StripIds,
+        inherited: &HashSet<Vec<u8>>,
     ) -> io::Result<()> {
+        let limit = self
+            .plan
+            .blob_policy
+            .max_size
+            .filter(|_| self.plan.scope.partial);
+        if !self.plan.scope.sensitive
+            && excluded.is_empty()
+            && requested.is_empty()
+            && limit.is_none()
+        {
+            return Ok(());
+        }
         // Use the proposed tips, including resets and lightweight tags not
         // present in fast-import. An anonymous file avoids argv and pipe limits.
-        let mut roots: HashSet<&[u8]> =
+        let roots: HashSet<&[u8]> =
             if let Some(inventory) = self.inventory.filter(|_| self.plan.scope.partial) {
                 inventory
                     .selected_ids(after)
@@ -81,6 +98,32 @@ impl<'a> Import<'a> {
             } else {
                 after.values().map(String::as_bytes).collect()
             };
+        // Size rules apply to original blobs. In a range the exporter never
+        // visits unchanged ancestors. Check those original trees separately
+        // if replacements can legitimately expand a new blob past the limit.
+        if self.plan.blob_policy.has_replacements() {
+            if limit.is_some() && !inherited.is_empty() {
+                Self::check_reachable(
+                    repo,
+                    inherited.iter().map(Vec::as_slice).collect(),
+                    excluded,
+                    requested,
+                    limit,
+                )?;
+            }
+            Self::check_reachable(repo, roots, excluded, requested, None)
+        } else {
+            Self::check_reachable(repo, roots, excluded, requested, limit)
+        }
+    }
+
+    fn check_reachable(
+        repo: &Path,
+        mut roots: HashSet<&[u8]>,
+        excluded: &HashSet<Vec<u8>>,
+        requested: &dyn StripIds,
+        limit: Option<usize>,
+    ) -> io::Result<()> {
         if roots.is_empty() {
             return Ok(());
         }
@@ -96,7 +139,7 @@ impl<'a> Import<'a> {
         tips.rewind()?;
         let mut cmd = Command::new("git");
         cmd.arg("-C")
-            .arg(&self.path)
+            .arg(repo)
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_NO_LAZY_FETCH", "1")
             .args([
@@ -106,18 +149,9 @@ impl<'a> Import<'a> {
                 "--missing=error",
                 "--stdin",
             ]);
-        // A range can still inherit large objects from its excluded
-        // parents. Enforce the limit on originals, not on replacement bytes.
-        if self.plan.scope.partial && !self.plan.blob_policy.has_replacements() {
-            if let Some(limit) = self
-                .plan
-                .blob_policy
-                .max_size
-                .and_then(|n| n.checked_add(1))
-            {
-                cmd.arg(format!("--filter=blob:limit={limit}"))
-                    .arg("--filter-print-omitted");
-            }
+        if let Some(limit) = limit.and_then(|n| n.checked_add(1)) {
+            cmd.arg(format!("--filter=blob:limit={limit}"))
+                .arg("--filter-print-omitted");
         }
         let mut child = gitutil::ChildGuard::new(
             cmd.stdin(Stdio::from(tips))
@@ -161,7 +195,7 @@ impl<'a> Import<'a> {
         Ok(())
     }
 
-    fn check_published(&self, after: &RefSnapshot, head: Option<&String>) -> io::Result<()> {
+    fn check_published(&self, after: &RefSnapshot, head: Option<&String>) -> io::Result<Target> {
         let actual = Target::read(self.target)?;
         let expected_alias = |name: &str| {
             self.original
@@ -180,7 +214,7 @@ impl<'a> Import<'a> {
                 "published refs or HEAD differ from the verified rewrite",
             ));
         }
-        Ok(())
+        Ok(actual)
     }
 
     fn restore_refs(&self, after: &RefSnapshot) -> io::Result<()> {
@@ -255,7 +289,7 @@ impl<'a> Import<'a> {
     }
 }
 
-fn edits(before: &RefSnapshot, after: &RefSnapshot) -> io::Result<Vec<u8>> {
+pub(crate) fn edits(before: &RefSnapshot, after: &RefSnapshot) -> io::Result<Vec<u8>> {
     let mut payload = Vec::new();
     for (name, old) in before {
         match after.get(name) {
@@ -307,16 +341,11 @@ impl RefStore for Import<'_> {
         after: &RefSnapshot,
         excluded: &HashSet<Vec<u8>>,
         requested: &dyn StripIds,
+        inherited: &HashSet<Vec<u8>>,
     ) -> io::Result<()> {
         self.original
             .validate_aliases(after, self.tracking.is_some())?;
-        if self.plan.scope.sensitive
-            || !excluded.is_empty()
-            || !requested.is_empty()
-            || (self.plan.scope.partial && self.plan.blob_policy.max_size.is_some())
-        {
-            self.verify_objects(after, excluded, requested)?;
-        }
+        self.verify_objects(&self.path, after, excluded, requested, inherited)?;
         let next = self.next_head.borrow();
         let head = next.as_ref().or(self.original.head.as_ref());
         if self.plan.safety_policy.reset {
@@ -333,17 +362,86 @@ impl RefStore for Import<'_> {
         if safety.reset && safety.enforce_sanity && !safety.force {
             crate::sanity::recheck_worktree(self.target)?;
         }
+        let marker = self
+            .publication
+            .begin(self.original, after, head.map(String::as_str))?;
         if !batch.is_empty() {
-            migrate::update_refs(self.target, &batch)?;
+            if let Err(err) = migrate::update_refs(self.target, &batch) {
+                if self.check_target().is_ok() {
+                    self.publication.abort_unchanged(marker)?;
+                }
+                return Err(err);
+            }
         }
         if let Some(name) = next.as_deref() {
             if let Err(err) = GitRefs(self.target).set_head(name) {
+                // A failed command can have side effects. Only roll back if the
+                // refs still match this transaction and HEAD never switched.
+                self.check_published(after, self.original.head.as_ref())?;
                 self.restore_refs(after)?;
+                self.check_target()?;
+                self.publication.abort_unchanged(marker)?;
                 return Err(err);
             }
         }
         if !batch.is_empty() || next.is_some() {
             self.check_published(after, head)?;
+        }
+        Ok(())
+    }
+
+    fn verify_published(&self, after: &RefSnapshot) -> io::Result<()> {
+        let next = self.next_head.borrow();
+        self.check_published(after, next.as_ref().or(self.original.head.as_ref()))
+            .map(drop)
+    }
+
+    fn verify_result(
+        &self,
+        after: &RefSnapshot,
+        excluded: &HashSet<Vec<u8>>,
+        requested: &dyn StripIds,
+        inherited: &HashSet<Vec<u8>>,
+    ) -> io::Result<()> {
+        // The private import may still own objects pruned from the live
+        // repository. Verify the target itself, then catch ref drift during
+        // this potentially long traversal before reporting success.
+        self.verify_objects(self.target, after, excluded, requested, inherited)?;
+        let next = self.next_head.borrow();
+        let actual = self.check_published(after, next.as_ref().or(self.original.head.as_ref()))?;
+        self.publication.verified(actual)
+    }
+
+    fn recover_checkout(&self, after: &RefSnapshot) -> io::Result<()> {
+        let next = self.next_head.borrow();
+        let published = next.as_ref().or(self.original.head.as_ref());
+        self.check_published(after, published)?;
+        // update-ref uses the published IDs as the expected old values. Do
+        // not unconditionally reset a branch or replace a concurrent commit.
+        self.restore_refs(after)?;
+        if published != self.original.head.as_ref() {
+            let refs = GitRefs(self.target);
+            if refs.symbolic_head()?.as_ref() != published {
+                return Err(io::Error::other("HEAD changed during checkout recovery"));
+            }
+            let original = self
+                .original
+                .head
+                .as_deref()
+                .ok_or_else(|| io::Error::other("missing original HEAD"))?;
+            refs.set_head(original)?;
+        }
+        self.check_target()?;
+        let safety = &self.plan.safety_policy;
+        if safety.enforce_sanity
+            && !safety.force
+            && self
+                .original
+                .head
+                .as_ref()
+                .is_some_and(|name| self.original.refs.contains_key(name))
+        {
+            crate::git_cleanup::restore_missing(self.target)?;
         }
         Ok(())
     }

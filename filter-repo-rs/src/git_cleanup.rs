@@ -1,4 +1,4 @@
-//! Git operations performed after ref and map publication. The application
+//! Git operations performed after ref publication. The application
 //! chooses which steps run; repository-specific checks stay here.
 use std::io;
 use std::path::Path;
@@ -7,6 +7,52 @@ use std::process::{Command, Stdio};
 use crate::gitutil::{is_bare_repository, run_required};
 use crate::migrate::has_origin;
 use filter_repo_core::ports::{Cleanup, EventSink, RewriteEvent};
+
+/// A required smudge filter can fail after removing old files but before
+/// committing the index. Only recreate missing paths from the verified old
+/// index. Never run a second forced reset over a partially changed checkout.
+pub(crate) fn restore_missing(target: &Path) -> io::Result<()> {
+    use std::io::Seek;
+    if is_bare_repository(target)? {
+        return Ok(());
+    }
+    let git = || {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(target)
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1");
+        cmd
+    };
+    run_required(
+        git().args(["diff", "--cached", "--quiet", "--no-ext-diff", "HEAD", "--"]),
+        "checking the original index",
+    )?;
+    let mut missing = tempfile::tempfile()?;
+    let status = git()
+        .args(["ls-files", "--deleted", "--full-name", "-z", "--", ":/"])
+        .stdout(Stdio::from(missing.try_clone()?))
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("failed to list missing tracked files"));
+    }
+    if missing.stream_position()? > 0 {
+        missing.rewind()?;
+        let root = crate::path_guard::worktree_root(target)?;
+        run_required(
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .args(["checkout-index", "--stdin", "-z"])
+                .stdin(Stdio::from(missing)),
+            "restoring missing tracked files",
+        )?;
+    }
+    crate::sanity::recheck_worktree(target)
+}
 
 pub(crate) struct GitCleanup<'a> {
     pub target: &'a Path,
@@ -58,6 +104,14 @@ impl Cleanup for GitCleanup<'_> {
     }
 
     fn cleanup(&self, aggressive: bool) -> io::Result<()> {
+        self.cleanup_checked(aggressive, &|| Ok(()))
+    }
+
+    fn cleanup_checked(
+        &self,
+        aggressive: bool,
+        guard: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut reflog = Command::new("git");
         reflog
             .arg("-C")
@@ -69,9 +123,10 @@ impl Cleanup for GitCleanup<'_> {
         run_required(reflog.arg("--all"), "git reflog expire")?;
 
         let mut gc = Command::new("git");
-        gc.arg("-C")
-            .arg(self.target)
-            .args(["gc", "--prune=now", "--quiet"]);
+        gc.arg("-C").arg(self.target);
+        crate::git_config::PackDefaults::read(self.target).apply(&mut gc, true);
+        guard()?;
+        gc.args(["gc", "--prune=now", "--quiet"]);
         if aggressive {
             gc.arg("--aggressive");
         }
@@ -168,6 +223,10 @@ mod tests {
                 "seed",
             ],
         );
+        let error = cleanup
+            .cleanup_checked(false, &|| Err(io::Error::other("concurrent ref update")))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "concurrent ref update");
         cleanup.cleanup(false).unwrap();
         cleanup.cleanup(true).unwrap();
     }

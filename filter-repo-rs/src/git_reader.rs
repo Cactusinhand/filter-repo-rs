@@ -11,6 +11,10 @@ use crate::gitutil::ChildGuard;
 use filter_repo_core::inspection::{Inventory, Object, ObjectReadError, ObjectReader};
 use filter_repo_core::object_id::ObjectFormat;
 
+mod change_ids;
+mod headers;
+mod metadata_pack;
+
 /// Do not recreate a tracked file deleted from the working tree. On-disk
 /// conflicts, including symlinks, are checked atomically by the draft writer.
 pub(crate) fn require_untracked(repo: &Path, name: &str) -> io::Result<()> {
@@ -51,6 +55,7 @@ enum Query {
     Reachable,
     Metadata,
     Contents,
+    CommitMetadata,
 }
 
 impl Query {
@@ -62,6 +67,7 @@ impl Query {
                 "--batch-check=%(objectname) %(objecttype) %(objectsize)",
             ],
             Self::Contents => &["cat-file", "--batch"],
+            Self::CommitMetadata => &["cat-file", "--buffer", "--batch"],
         }
     }
 
@@ -70,6 +76,7 @@ impl Query {
             Self::Reachable => "git rev-list --objects --all",
             Self::Metadata => "git cat-file --batch-check",
             Self::Contents => "git cat-file --batch",
+            Self::CommitMetadata => "git cat-file --buffer --batch",
         }
     }
 }
@@ -268,6 +275,35 @@ impl<'a> GitReader<'a> {
 }
 
 impl GitReader<'_> {
+    /// The batch follows the same immutable set iteration order in both
+    /// threads. Validate each header and delimiter before trusting a miss.
+    pub(crate) fn visit_inherited_blobs(
+        &self,
+        ids: &std::collections::HashSet<Vec<u8>>,
+        visit: &mut dyn FnMut(u64, &mut dyn BufRead) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if ids.iter().any(|id| ObjectFormat::from_hex(id).is_none()) {
+            return Err(io::Error::other("invalid inherited blob ID"));
+        }
+        let objects = ids
+            .iter()
+            .map(|id| std::str::from_utf8(id).expect("validated hex ID"));
+        self.query(Query::Contents, objects.clone(), |reader| {
+            let mut header = String::new();
+            for id in objects {
+                let Some(("blob", size)) = read_header(reader, &mut header, id, Query::Contents)?
+                else {
+                    return Err(io::Error::other("missing or invalid inherited blob"));
+                };
+                read_framed_payload(reader, size, |payload| visit(size, payload))?;
+            }
+            if !reader.fill_buf()?.is_empty() {
+                return Err(io::Error::other("unexpected extra inherited blob"));
+            }
+            Ok(())
+        })
+    }
+
     /// Read only an annotation's direct target and embedded name. Stream
     /// past messages and signatures, checking every byte count and delimiter.
     pub(crate) fn tag_headers(
@@ -394,6 +430,16 @@ impl ObjectReader for GitReader<'_> {
         select: &dyn Fn(&Object) -> io::Result<bool>,
         visit: &mut dyn FnMut(&Object, Vec<u8>) -> io::Result<()>,
     ) -> Result<(), ObjectReadError> {
+        self.visit_selected_stream(select, &mut |object, reader| {
+            visit(object, read_payload(reader, object.size)?)
+        })
+    }
+
+    fn visit_selected_stream(
+        &self,
+        select: &dyn Fn(&Object) -> io::Result<bool>,
+        visit: &mut dyn FnMut(&Object, &mut dyn BufRead) -> io::Result<()>,
+    ) -> Result<(), ObjectReadError> {
         let selected = self.selected(select).map_err(ObjectReadError::Inventory)?;
         let mut line = String::new();
         selected
@@ -417,8 +463,8 @@ impl ObjectReader for GitReader<'_> {
                         vec![String::from_utf8_lossy(path).into_owned()]
                     },
                 };
-                let data = read_object(reader, &mut line, &obj)?.ok_or_else(missing_object)?;
-                visit(&obj, data)
+                with_payload(reader, &mut line, &obj, |payload| visit(&obj, payload))?
+                    .ok_or_else(missing_object)
             })
             .map_err(ObjectReadError::Scan)
     }
@@ -564,6 +610,7 @@ fn read_tag_headers(
     let mut target = String::new();
     let mut kind = String::new();
     let mut name = String::new();
+    let mut line = Vec::new();
     for id in ids {
         let Some(("tag", size)) = read_header(reader, &mut header, id, Query::Contents)? else {
             return Err(bad());
@@ -572,12 +619,12 @@ fn read_tag_headers(
         for field in [&mut target, &mut kind, &mut name] {
             field.clear();
             payload.by_ref().take(8192).read_line(field)?;
-            if !field.ends_with('\n') {
+            if !field.ends_with('\n') || field.contains('\0') {
                 return Err(bad());
             }
             field.pop();
         }
-        io::copy(&mut payload, &mut io::sink())?;
+        headers::check_payload(&mut payload, &mut line, headers::Kind::Tag)?;
         if payload.limit() != 0 || !reader.fill_buf()?.starts_with(b"\n") {
             return Err(bad());
         }
@@ -618,18 +665,21 @@ fn read_objects(
 ) -> io::Result<()> {
     let mut header = String::new();
     for object in objects {
-        if let Some(payload) = read_object(reader, &mut header, object)? {
+        if let Some(payload) = with_payload(reader, &mut header, object, |input| {
+            read_payload(input, object.size)
+        })? {
             visit(object, payload);
         }
     }
     Ok(())
 }
 
-fn read_object(
+fn with_payload<T>(
     reader: &mut dyn BufRead,
     header: &mut String,
     object: &Object,
-) -> io::Result<Option<Vec<u8>>> {
+    visit: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+) -> io::Result<Option<T>> {
     let Some((kind, size)) = read_header(reader, header, &object.oid, Query::Contents)? else {
         return Ok(None);
     };
@@ -638,16 +688,35 @@ fn read_object(
             "cat-file object does not match its metadata",
         ));
     }
-    let size =
-        usize::try_from(size).map_err(|_| io::Error::other("invalid cat-file object size"))?;
-    let mut payload = vec![0; size];
-    reader.read_exact(&mut payload)?;
+    read_framed_payload(reader, size, visit).map(Some)
+}
+
+fn read_framed_payload<T>(
+    reader: &mut dyn BufRead,
+    size: u64,
+    visit: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut input = reader.take(size);
+    let result = visit(&mut input)?;
+    if input.limit() != 0 {
+        return Err(io::Error::other("incomplete scan: unread object data"));
+    }
     let mut delimiter = [0; 1];
     reader.read_exact(&mut delimiter)?;
     if delimiter != [b'\n'] {
         return Err(io::Error::other("invalid cat-file payload delimiter"));
     }
-    Ok(Some(payload))
+    Ok(result)
+}
+
+fn read_payload(reader: &mut dyn BufRead, size: u64) -> io::Result<Vec<u8>> {
+    let size =
+        usize::try_from(size).map_err(|_| io::Error::other("invalid cat-file object size"))?;
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(size).map_err(io::Error::other)?;
+    payload.resize(size, 0);
+    reader.read_exact(&mut payload)?;
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -774,6 +843,33 @@ mod tests {
         })
         .unwrap();
         assert_eq!(hits, [(b.oid, b"a\0b".to_vec())]);
+    }
+
+    #[test]
+    fn object_stream_is_bounded_and_must_be_fully_consumed() {
+        let object = object('a', "blob", 3);
+        let input = format!("{} blob 3\nabc\nnext\n", object.oid);
+        let mut reader = input.as_bytes();
+        let mut header = String::new();
+        let payload = with_payload(&mut reader, &mut header, &object, |part| {
+            let mut data = Vec::new();
+            part.read_to_end(&mut data)?;
+            Ok(data)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(payload, b"abc");
+        assert_eq!(reader, b"next\n");
+        assert!(with_payload(&mut input.as_bytes(), &mut header, &object, |_| Ok(())).is_err());
+        for malformed in ["ab", "abc", "abc!"] {
+            let data = format!("{} blob 3\n{malformed}", object.oid);
+            assert!(
+                with_payload(&mut data.as_bytes(), &mut header, &object, |part| {
+                    io::copy(part, &mut io::sink())
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]

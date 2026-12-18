@@ -1,6 +1,6 @@
 //! Publication is an application step. Git commands, files and presentation
-//! belong to the adapters. A failure stops publication, without rolling back
-//! operations that the importer or an earlier stage has already completed.
+//! belong to the adapters. Recover a failed checkout before publishing maps
+//! or attempting the irreversible cleanup steps.
 use std::io;
 
 use crate::plan::{
@@ -59,27 +59,40 @@ pub(crate) fn publish(
         .at(Stage::PreparePublication)?;
     ports
         .refs
-        .publish(&after, &changes.excluded_blobs, ports.strip_ids)
+        .publish(
+            &after,
+            &changes.excluded_blobs,
+            ports.strip_ids,
+            &changes.inherited,
+        )
         .at(Stage::UpdateRefs)?;
+    let guard = || ports.refs.verify_published(&after);
+    // A reset must see the new branch. Leave the previous maps in place
+    // until it succeeds so a failed checkout cannot publish mixed results.
+    if plan.safety_policy.reset {
+        if let Err(error) = ports.cleanup.reset_worktree(plan.output_policy.quiet) {
+            let error = match ports.refs.recover_checkout(&after) {
+                Ok(()) => error,
+                Err(recovery) => {
+                    io::Error::other(format!("{error}. Recovery incomplete: {recovery}"))
+                }
+            };
+            return Err(error).at(Stage::Reset);
+        }
+        // Checkout filters can mutate refs even when reset succeeds.
+        guard().at(Stage::VerifyPublication)?;
+    }
     ports.artifacts.publish_marks().at(Stage::PublishMarks)?;
     ports
         .artifacts
         .write_maps(&result.commit_map, &result.ref_map)
         .at(Stage::WriteMaps)?;
-
-    // A reset must see the new branch. Reports must succeed before removing
-    // origin or expiring reflogs, even when the user requested aggressive GC.
-    if plan.safety_policy.reset {
-        ports
-            .cleanup
-            .reset_worktree(plan.output_policy.quiet)
-            .at(Stage::Reset)?;
-    }
     ports
         .reports
         .write_reports(&plan.output_policy, false, &result, ports.events)
         .at(Stage::Report)?;
     if !plan.scope.sensitive && !plan.scope.partial {
+        guard().at(Stage::VerifyPublication)?;
         ports
             .cleanup
             .remove_origin(ports.events)
@@ -87,11 +100,21 @@ pub(crate) fn publish(
     }
     let cleanup = plan.safety_policy.cleanup;
     if cleanup != CleanupPolicy::None {
+        guard().at(Stage::VerifyPublication)?;
         ports
             .cleanup
-            .cleanup(cleanup == CleanupPolicy::Aggressive)
+            .cleanup_checked(cleanup == CleanupPolicy::Aggressive, &guard)
             .at(Stage::Cleanup)?;
     }
+    ports
+        .refs
+        .verify_result(
+            &after,
+            &changes.excluded_blobs,
+            ports.strip_ids,
+            &changes.inherited,
+        )
+        .at(Stage::VerifyPublication)?;
     Ok(result)
 }
 

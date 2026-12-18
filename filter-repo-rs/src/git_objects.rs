@@ -1,4 +1,4 @@
-//! Size filtering for objects referenced by ID (e.g. fast-export --no-data).
+//! Query original object names and sizes without reading their contents.
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use filter_repo_core::ports::{BlobSizes, EventSink, RewriteEvent};
 // Cache only explicit observations. A missing ID is never proof that a
 // blob is small. Keep the packed index and the on-demand cache bounded.
 const MAX_INDEX_BYTES: usize = 30 * 1024 * 1024;
-const MAX_FALLBACK_BLOBS: usize = 8_192;
+const MAX_CACHED_QUERIES: usize = 8_192;
 // 64 hex digits, type, decimal size, separators and CRLF fit comfortably.
 const MAX_SIZE_RECORD: u64 = 128;
 
@@ -133,57 +133,8 @@ impl<'a> BlobSizeTracker<'a> {
         tracker
     }
 
-    fn ensure_batch(&mut self) -> io::Result<()> {
-        if self.batch.is_some() {
-            return Ok(());
-        }
-        let mut cmd = Command::new("git");
-        cmd.arg("-C")
-            .arg(&self.source)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .arg("cat-file")
-            .arg("--batch-check=%(objectname) %(objecttype) %(objectsize)")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = ChildGuard::new(cmd.spawn().map_err(|e| {
-            io::Error::other(format!("failed to spawn git cat-file --batch-check: {e}"))
-        })?);
-        let stdin = child
-            .child_mut()
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("missing stdin for cat-file batch"))?;
-        let stdout = child
-            .child_mut()
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("missing stdout for cat-file batch"))?;
-        self.batch = Some(BatchCat {
-            child,
-            stdin: BufWriter::new(stdin),
-            stdout: BufReader::new(stdout),
-        });
-        Ok(())
-    }
-
     fn query_size_via_batch(&mut self, sha: &[u8]) -> io::Result<u64> {
-        self.ensure_batch()?;
-        let batch = self
-            .batch
-            .as_mut()
-            .ok_or_else(|| io::Error::other("batch process not initialized before query"))?;
-        // Write request (sha + newline)
-        batch.stdin.write_all(sha)?;
-        batch.stdin.write_all(b"\n")?;
-        batch.stdin.flush()?;
-        let mut line = Vec::with_capacity(MAX_SIZE_RECORD as usize);
-        batch
-            .stdout
-            .by_ref()
-            .take(MAX_SIZE_RECORD)
-            .read_until(b'\n', &mut line)?;
+        let line = BatchCat::query(&mut self.batch, &self.source, sha)?;
         let (oid, kind, size) = parse_object(&line).inspect_err(|error| {
             if let Some(events) = self
                 .events
@@ -262,7 +213,7 @@ impl BlobSizes for BlobSizeTracker<'_> {
         }
         let size = self.query_size_via_batch(sha).map_err(size_error)?;
         let oversize = size > max as u64;
-        if self.oversize.len() < MAX_FALLBACK_BLOBS {
+        if self.oversize.len() < MAX_CACHED_QUERIES {
             self.oversize.insert(sha.into(), oversize);
         }
         Ok(oversize)
@@ -334,6 +285,57 @@ struct BatchCat {
 }
 
 impl BatchCat {
+    fn open(source: &Path) -> io::Result<Self> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(source)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .arg("cat-file")
+            .arg("--batch-check=%(objectname) %(objecttype) %(objectsize)")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = ChildGuard::new(cmd.spawn().map_err(|e| {
+            io::Error::other(format!("failed to spawn git cat-file --batch-check: {e}"))
+        })?);
+        let stdin = child
+            .child_mut()
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdin for cat-file batch"))?;
+        let stdout = child
+            .child_mut()
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout for cat-file batch"))?;
+        Ok(Self {
+            child,
+            stdin: BufWriter::new(stdin),
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    fn query(batch: &mut Option<Self>, source: &Path, id: &[u8]) -> io::Result<Vec<u8>> {
+        if batch.is_none() {
+            *batch = Some(Self::open(source)?);
+        }
+        batch.as_mut().expect("initialized above").read_object(id)
+    }
+
+    fn read_object(&mut self, sha: &[u8]) -> io::Result<Vec<u8>> {
+        // Write request (sha + newline)
+        self.stdin.write_all(sha)?;
+        self.stdin.write_all(b"\n")?;
+        self.stdin.flush()?;
+        let mut line = Vec::with_capacity(MAX_SIZE_RECORD as usize);
+        self.stdout
+            .by_ref()
+            .take(MAX_SIZE_RECORD)
+            .read_until(b'\n', &mut line)?;
+        Ok(line)
+    }
+
     fn finish(mut self) -> io::Result<()> {
         // Each query flushed its request and consumed one line. Closing input
         // lets Git exit. Any extra response is a protocol error, so stop the
@@ -353,9 +355,85 @@ impl BatchCat {
     }
 }
 
+/// The stream index only sees earlier commits. Ask the original repository
+/// about matching abbreviations, including later commits and other objects.
+/// Keep a single child for the rewrite and bound the repeated-query cache.
+pub(crate) struct SourceAbbreviations {
+    source: PathBuf,
+    batch: Option<BatchCat>,
+    cache: HashMap<Box<[u8]>, PrefixResult>,
+}
+
+enum PrefixResult {
+    Missing,
+    Ambiguous,
+    Found(Box<[u8]>),
+}
+
+impl SourceAbbreviations {
+    pub(crate) fn new(source: &Path) -> Self {
+        Self {
+            source: source.to_owned(),
+            batch: None,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn resolve(&mut self, prefix: &[u8]) -> io::Result<PrefixResult> {
+        if !(7..64).contains(&prefix.len()) || !prefix.iter().all(u8::is_ascii_hexdigit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid commit abbreviation",
+            ));
+        }
+        let row = BatchCat::query(&mut self.batch, &self.source, prefix)?;
+        if let Some(suffix) = row.strip_prefix(prefix) {
+            match suffix {
+                b" missing\n" | b" missing\r\n" => return Ok(PrefixResult::Missing),
+                b" ambiguous\n" | b" ambiguous\r\n" => return Ok(PrefixResult::Ambiguous),
+                _ => {}
+            }
+        }
+        let (id, kind, _) = parse_object(&row)?;
+        if kind != b"commit" || !id.starts_with(prefix) {
+            return Ok(PrefixResult::Ambiguous);
+        }
+        Ok(PrefixResult::Found(id.into()))
+    }
+}
+
+impl filter_repo_core::ports::AbbreviationLookup for SourceAbbreviations {
+    fn matches(&mut self, prefix: &[u8], original: &[u8], historical: bool) -> io::Result<bool> {
+        let result;
+        let found = if let Some(found) = self.cache.get(prefix) {
+            found
+        } else {
+            result = self.resolve(prefix)?;
+            if self.cache.len() < MAX_CACHED_QUERIES {
+                self.cache.entry(prefix.into()).or_insert(result)
+            } else {
+                &result
+            }
+        };
+        Ok(match found {
+            PrefixResult::Missing => historical,
+            PrefixResult::Ambiguous => false,
+            PrefixResult::Found(id) => id.eq_ignore_ascii_case(original),
+        })
+    }
+
+    fn finish(mut self: Box<Self>) -> io::Result<()> {
+        if let Some(batch) = self.batch.take() {
+            batch.finish()?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use filter_repo_core::ports::AbbreviationLookup;
     use tempfile::TempDir;
 
     fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
@@ -380,6 +458,25 @@ mod tests {
             .trim()
             .as_bytes()
             .to_vec()
+    }
+
+    #[test]
+    fn abbreviated_commit_lookup_checks_the_source_and_allows_collected_history() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q"]);
+        let blob = store_blob(repo, 100);
+        let mut lookup = Box::new(SourceAbbreviations::new(repo));
+        assert!(lookup.matches(b"bad\ninput", &blob, true).is_err());
+        assert!(lookup.batch.is_none());
+        // A blob with that prefix in the current object store must not
+        // silently turn into a historical commit reference.
+        assert!(!lookup.matches(&blob[..12], &blob, true).unwrap());
+        let missing = b"abcd12345";
+        assert!(!lookup.matches(missing, &[], false).unwrap());
+        assert!(lookup.matches(missing, &[], true).unwrap());
+        assert_eq!(lookup.cache.len(), 2);
+        lookup.finish().unwrap();
     }
 
     #[test]

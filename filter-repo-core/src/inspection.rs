@@ -70,6 +70,27 @@ pub trait ObjectReader {
         }
         Ok(())
     }
+
+    /// Strict traversal with a reader limited to one object's payload. A
+    /// successful visitor consumes every byte. In-memory implementations can
+    /// reuse their existing traversal. Pipe adapters can avoid a full buffer.
+    fn visit_selected_stream(
+        &self,
+        select: &dyn Fn(&Object) -> io::Result<bool>,
+        visit: &mut dyn FnMut(&Object, &mut dyn io::BufRead) -> io::Result<()>,
+    ) -> Result<(), ObjectReadError> {
+        self.visit_selected(select, &mut |object, data| {
+            if object.size != data.len() as u64 {
+                return Err(io::Error::other("incomplete scan: object size mismatch"));
+            }
+            let mut reader = data.as_slice();
+            visit(object, &mut reader)?;
+            if !reader.is_empty() {
+                return Err(io::Error::other("incomplete scan: unread object data"));
+            }
+            Ok(())
+        })
+    }
 }
 
 #[derive(Default)]

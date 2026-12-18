@@ -2,7 +2,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::io::{self, Write};
 
-use crate::message::{MessagePolicy, ShortHashMapper};
+use crate::message::MessagePolicy;
 use crate::object_id::ObjectFormat;
 use crate::plan::RefPolicy;
 use crate::ports::{HistorySource, TagBinding};
@@ -13,7 +13,6 @@ pub(crate) struct TagProcessContext<'a, 'io, 'dump> {
     pub history: &'a dyn HistorySource,
     pub resets: &'a mut Vec<(Vec<u8>, Vec<u8>)>,
     pub messages: &'a MessagePolicy,
-    pub short_mapper: Option<&'a ShortHashMapper>,
     pub policy: &'a RefPolicy,
     pub annotated_tag_refs: &'a mut BTreeSet<Vec<u8>>,
     pub ref_renames: &'a mut BTreeSet<(Vec<u8>, Vec<u8>)>,
@@ -102,9 +101,7 @@ pub(crate) fn process_tag_block(
 
     // get-mark is a top-level command. Resolve message references before
     // writing even the first header of this tag.
-    let payload = ctx
-        .output
-        .rewrite_message(ctx.messages, payload, ctx.short_mapper)?;
+    let payload = ctx.output.rewrite_message(ctx.messages, payload, mark)?;
     ctx.output.write_all(b"tag ")?;
     ctx.output.write_all(tag_name)?;
     ctx.output.write_all(b"\n")?;
@@ -113,6 +110,16 @@ pub(crate) fn process_tag_block(
     }
     if let Some(mark) = mark {
         ctx.emitted_marks.insert(mark);
+        let target = headers
+            .iter()
+            .find_map(|line| crate::commit_policy::parse_from_mark(line))
+            .unwrap_or(0);
+        ctx.output.links.tags.push((mark, target));
+        if !temporary {
+            ctx.output
+                .links
+                .tip(&[b"refs/tags/".as_slice(), tag_name].concat(), mark);
+        }
     }
     write_data(ctx.output, &payload)?;
     if temporary {

@@ -14,7 +14,7 @@ pub struct MessageReplacer {
 
 impl MessageReplacer {
     pub fn from_file(path: &Path) -> io::Result<Self> {
-        let (matcher, pairs) = LiteralMatcher::compile(&fs::read(path)?);
+        let (matcher, pairs) = LiteralMatcher::try_compile(&fs::read(path)?)?;
         Ok(Self { pairs, matcher })
     }
 

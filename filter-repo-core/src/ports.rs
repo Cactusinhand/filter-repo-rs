@@ -1,6 +1,7 @@
 //! Dependencies of a single rewrite. No process handles cross this boundary.
 use std::io::{self, BufRead, Write};
 
+use crate::message::ShortHashMapper;
 use crate::plan::{
     CommitMap, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewritePlan, RewriteResult,
     TargetMarks,
@@ -34,6 +35,7 @@ pub enum RewriteEvent {
     MissingOrigin,
     PartialSensitive,
     DroppedBlobTags(usize),
+    PathBlobTags,
     RemovingOrigin,
     Completed,
 }
@@ -73,7 +75,38 @@ pub enum TagBinding<'a> {
     Alias(&'a [u8]),
 }
 
+/// The original bytes of a file or gitlink inherited across a revision boundary.
+pub struct ParentEntry<'a> {
+    pub mode: &'a [u8],
+    pub oid: &'a [u8],
+    pub path: &'a [u8],
+}
+
+/// Resolve short IDs against the source, including objects that the stream
+/// has not reached yet. Previous maps can reference objects removed by GC.
+pub trait AbbreviationLookup {
+    fn matches(&mut self, prefix: &[u8], original: &[u8], historical: bool) -> io::Result<bool>;
+    fn finish(self: Box<Self>) -> io::Result<()>;
+}
+
 pub trait HistorySource {
+    fn abbreviations(&self) -> Option<Box<dyn AbbreviationLookup>> {
+        None
+    }
+
+    /// Check that the source objects can be represented by the export.
+    /// The original ID and optional destination mark are retained even
+    /// for a preview or a commit whose changes were all pruned.
+    fn validate_commits(
+        &self,
+        _originals: &[(Vec<u8>, Option<u32>)],
+        _links: &crate::plan::ImportLinks,
+        _expected: usize,
+        _dry_run: bool,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
     /// An isolated importer can leave ref writes to the final transaction.
     fn defer_tips(&self) -> bool {
         false
@@ -103,6 +136,28 @@ pub trait HistorySource {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "external parent paths unavailable",
+        ))
+    }
+    /// Range rewrites need modes and IDs to move inherited, unmodified files.
+    fn parent_entries(
+        &self,
+        _oid: &[u8],
+        _visit: &mut dyn FnMut(ParentEntry<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "external parent entries unavailable",
+        ))
+    }
+    /// Deliver exactly one complete, length-delimited blob per requested ID.
+    fn visit_inherited_blobs(
+        &self,
+        _ids: &std::collections::HashSet<Vec<u8>>,
+        _visit: &mut dyn FnMut(u64, &mut dyn BufRead) -> io::Result<()>,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "inherited blob contents unavailable",
         ))
     }
     fn blob_sizes<'a>(
@@ -137,6 +192,19 @@ pub struct StreamDumps {
 /// Private scratch storage used only while framing a large replacement.
 pub trait BlobSpool: io::Read + Write + io::Seek {}
 impl<T: io::Read + Write + io::Seek> BlobSpool for T {}
+
+/// Accept in-memory mappings as well as a checked, private snapshot. The
+/// snapshot can be discarded without building an index on a reference-free run.
+pub enum PreviousMap {
+    Prepared(Option<ShortHashMapper>),
+    Deferred(Box<dyn BufRead>),
+}
+
+impl From<Option<ShortHashMapper>> for PreviousMap {
+    fn from(map: Option<ShortHashMapper>) -> Self {
+        Self::Prepared(map)
+    }
+}
 
 pub trait ArtifactStore {
     fn temporary_blob(&self) -> io::Result<Box<dyn BlobSpool>> {
@@ -176,7 +244,27 @@ pub trait RefStore {
         _after: &RefSnapshot,
         _excluded: &std::collections::HashSet<Vec<u8>>,
         _requested: &dyn StripIds,
+        _inherited: &std::collections::HashSet<Vec<u8>>,
     ) -> io::Result<()> {
+        Ok(())
+    }
+    /// Verify the live refs and HEAD still match the published state.
+    fn verify_published(&self, _after: &RefSnapshot) -> io::Result<()> {
+        Ok(())
+    }
+    /// Recheck excluded objects on the real target, after checkout and cleanup.
+    fn verify_result(
+        &self,
+        after: &RefSnapshot,
+        _excluded: &std::collections::HashSet<Vec<u8>>,
+        _requested: &dyn StripIds,
+        _inherited: &std::collections::HashSet<Vec<u8>>,
+    ) -> io::Result<()> {
+        self.verify_published(after)
+    }
+    /// Undo publication only while refs still match our proposed snapshot.
+    /// The adapter must never overwrite concurrent edits during recovery.
+    fn recover_checkout(&self, _after: &RefSnapshot) -> io::Result<()> {
         Ok(())
     }
 }
@@ -195,6 +283,14 @@ pub trait Cleanup {
     fn reset_worktree(&self, quiet: bool) -> io::Result<()>;
     fn remove_origin(&self, events: EventSink<'_>) -> io::Result<()>;
     fn cleanup(&self, aggressive: bool) -> io::Result<()>;
+    /// Multi-step implementations should call the guard between destructive steps.
+    fn cleanup_checked(
+        &self,
+        aggressive: bool,
+        _guard: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.cleanup(aggressive)
+    }
 }
 
 pub struct RewritePorts<'a> {

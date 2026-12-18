@@ -79,7 +79,7 @@ fn alloc_probe_many_tiny_blobs() {
 
     let allocs_before = ALLOC_COUNT.load(Ordering::Relaxed);
     let bytes_before = ALLOC_BYTES.load(Ordering::Relaxed);
-    let _ = fr::run(&opts);
+    fr::run(&opts).expect("the allocation probe must complete the rewrite");
     let allocs_after = ALLOC_COUNT.load(Ordering::Relaxed);
     let bytes_after = ALLOC_BYTES.load(Ordering::Relaxed);
 

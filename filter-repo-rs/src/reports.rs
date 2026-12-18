@@ -13,6 +13,7 @@ pub(crate) struct Reports<'a>(pub &'a Path);
 const WINDOWS: &str = "windows-path-report.txt";
 const TEXT: &str = "report.txt";
 const JSON: &str = "report.json";
+pub(crate) const ALL: [&str; 3] = [WINDOWS, TEXT, JSON];
 
 /// The same selection drives preflight and publication. Do not touch
 /// destinations for optional reports that this run will never emit.

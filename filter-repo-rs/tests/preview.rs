@@ -213,6 +213,38 @@ fn preview(repo: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn a_range_preview_distinguishes_inherited_edits_from_exported_matches() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    let before = snapshot(&repo);
+    let args = ["--ref", "HEAD^..HEAD", "--path", "docs/", "--invert-paths"];
+    let report = preview(&repo, &args);
+    assert_eq!(report["status"], "no_match");
+    assert_eq!(
+        report["counts"],
+        json!({"total":1,"matched":0,"selected":1})
+    );
+    assert_eq!(report["inherited_path_changes"], 1);
+    let rename = preview(
+        &repo,
+        &["--ref", "HEAD^..HEAD", "--path-rename", "docs/:dst/"],
+    );
+    assert_eq!(rename["inherited_path_changes"], 1);
+    let untouched = preview(
+        &repo,
+        &["--ref", "HEAD^..HEAD", "--path-rename", "missing/:dst/"],
+    );
+    assert!(untouched.get("inherited_path_changes").is_none());
+    assert_eq!(snapshot(&repo), before);
+    cli(&repo, &args, 0);
+    assert_eq!(
+        git(&repo, &["ls-tree", "-r", "--name-only", "HEAD"]),
+        "keep\n"
+    );
+    assert_eq!(git(&repo, &["show", "HEAD^:docs/name"]), "v2");
+}
+
+#[test]
 fn path_matches_are_scoped_to_exported_history_before_inversion_and_renames() {
     let root = fixture();
     let repo = root.path().join("clone");

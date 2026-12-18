@@ -1,13 +1,14 @@
 //! Read external rewrite inputs at the adapter boundary. The same loaders
 //! back the compatibility constructors and the production rewrite.
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Seek};
 use std::path::Path;
 
 use filter_repo_core::identity;
 use filter_repo_core::message::ShortHashMapper;
 use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::plan::{BlobPolicy, IdentityPolicy, MessagePolicy, RewritePlan};
+use filter_repo_core::ports::PreviousMap;
 
 use crate::strip_ids::StripShaLookup;
 
@@ -28,13 +29,19 @@ impl RuleFiles<'_> {
         plan: &mut RewritePlan,
         debug_dir: &Path,
         format: ObjectFormat,
-    ) -> io::Result<(Option<ShortHashMapper>, StripShaLookup)> {
+    ) -> io::Result<(PreviousMap, StripShaLookup)> {
+        let sensitive = plan.scope.sensitive;
         if let Some(path) = self.message {
-            plan.message_policy = load_rules(path, "--replace-message", MessagePolicy::from_bytes)?;
+            plan.message_policy = load_rules(
+                path,
+                "--replace-message",
+                sensitive,
+                MessagePolicy::from_bytes,
+            )?;
         }
-        let previous_map = load_previous_map(debug_dir)?;
+        let previous_map = snapshot_previous_map(debug_dir)?;
         if let Some(path) = self.text {
-            plan.blob_policy = load_rules(path, "--replace-text", |bytes| {
+            plan.blob_policy = load_rules(path, "--replace-text", sensitive, |bytes| {
                 BlobPolicy::from_bytes(plan.blob_policy.max_size, bytes)
             })?;
         }
@@ -69,10 +76,30 @@ fn rule_error(flag: &str, e: io::Error) -> io::Error {
 fn load_rules<T>(
     path: &Path,
     flag: &str,
+    sensitive: bool,
     compile: impl FnOnce(&[u8]) -> io::Result<T>,
 ) -> io::Result<T> {
     std::fs::read(path)
-        .and_then(|bytes| compile(&bytes))
+        .and_then(|bytes| {
+            // Keep the compatibility API's byte-literal BOM outside sensitive
+            // mode. An editor's encoding signature must not mask the first
+            // rule in a sensitive cleanup.
+            if sensitive
+                && (bytes.starts_with(b"\xff\xfe")
+                    || bytes.starts_with(b"\xfe\xff")
+                    || bytes.starts_with(b"\0\0\xfe\xff"))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "save the replacement rules as UTF-8, not UTF-16 or UTF-32",
+                ));
+            }
+            if sensitive {
+                compile(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+            } else {
+                compile(&bytes)
+            }
+        })
         .map_err(|e| rule_error(flag, e))
 }
 
@@ -84,10 +111,62 @@ pub(crate) fn load_mailmap(path: &Path) -> io::Result<identity::MailmapRewriter>
     identity::MailmapRewriter::from_reader(BufReader::new(File::open(path)?))
 }
 
-pub(crate) fn load_previous_map(dir: &Path) -> io::Result<Option<ShortHashMapper>> {
+fn previous_map_file(dir: &Path) -> io::Result<Option<File>> {
     match File::open(dir.join("commit-map")) {
-        Ok(file) => ShortHashMapper::from_reader(BufReader::new(file)),
+        Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn load_previous_map(dir: &Path) -> io::Result<Option<ShortHashMapper>> {
+    match previous_map_file(dir)? {
+        Some(file) => ShortHashMapper::from_reader(BufReader::new(file)),
+        None => Ok(None),
+    }
+}
+
+// Validate the complete input before any side effects. A private snapshot
+// isolates subsequent lookups from changes to the published map while
+// avoiding an in-memory index for histories without message references.
+fn snapshot_previous_map(dir: &Path) -> io::Result<PreviousMap> {
+    let Some(mut file) = previous_map_file(dir)? else {
+        return Ok(PreviousMap::Prepared(None));
+    };
+    if file.metadata()?.len() < 1024 * 1024 {
+        return ShortHashMapper::from_reader(BufReader::new(file)).map(PreviousMap::Prepared);
+    }
+    let mut snapshot = tempfile::tempfile()?;
+    io::copy(&mut file, &mut snapshot)?;
+    snapshot.rewind()?;
+    Ok(PreviousMap::Deferred(Box::new(BufReader::new(snapshot))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn large_previous_map_uses_a_private_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("commit-map");
+        let mut file = io::BufWriter::new(File::create(&path).unwrap());
+        for i in 1..=13_000 {
+            writeln!(file, "{i:040x} {:040x}", i + 1).unwrap();
+        }
+        file.flush().unwrap();
+        drop(file);
+        let PreviousMap::Deferred(reader) = snapshot_previous_map(temp.path()).unwrap() else {
+            panic!("expected a large map to be deferred");
+        };
+        std::fs::write(path, b"").unwrap();
+        let mapper = ShortHashMapper::from_reader(reader).unwrap().unwrap();
+        for n in [1, 6_500, 13_000] {
+            assert_eq!(
+                mapper.rewrite(format!("{n:040x}").into_bytes()),
+                format!("{:040x}", n + 1).as_bytes()
+            );
+        }
     }
 }

@@ -4,6 +4,7 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+use caseless::Caseless;
 use filter_repo_core::plan::{RefSnapshot, RewritePlan};
 use filter_repo_core::ports::RefStore;
 use unicode_normalization::UnicodeNormalization;
@@ -167,23 +168,28 @@ pub(crate) struct NameRules {
 
 impl NameRules {
     pub(crate) fn read(repo: &Path) -> io::Result<Self> {
+        // core.ignorecase can be stale when a repository has moved between
+        // volumes. Probe an existing Git name without creating a file during
+        // preview. Be conservative if both spellings happen to exist.
+        let ignore_case = GitConfig::get_bool_config(repo, "core.ignorecase")?.unwrap_or(false)
+            || gitutil::git_dir(repo)?.join("head").try_exists()?;
         Ok(Self {
-            ignore_case: GitConfig::get_bool_config(repo, "core.ignorecase")?.unwrap_or(false),
-            precompose: GitConfig::get_bool_config(repo, "core.precomposeunicode")?
-                .unwrap_or(false),
+            ignore_case,
+            precompose: cfg!(target_os = "macos")
+                || GitConfig::get_bool_config(repo, "core.precomposeunicode")?.unwrap_or(false),
         })
     }
 
     pub(crate) fn key(&self, name: &str) -> String {
-        let mut name = if self.ignore_case {
-            name.to_lowercase()
-        } else {
-            name.to_owned()
-        };
-        if self.precompose {
-            name = name.nfc().collect();
+        // Full case folding also handles multi-character aliases (ß / ss)
+        // and context-sensitive letters such as Greek final sigma.
+        match (self.ignore_case, self.precompose) {
+            (true, _) if name.is_ascii() => name.to_ascii_lowercase(),
+            (true, true) => name.nfd().default_case_fold().nfd().collect(),
+            (true, false) => name.chars().default_case_fold().collect(),
+            (false, true) if !name.is_ascii() => name.nfd().collect(),
+            _ => name.to_owned(),
         }
-        name
     }
 }
 
