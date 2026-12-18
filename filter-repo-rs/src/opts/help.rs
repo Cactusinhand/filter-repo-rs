@@ -460,15 +460,19 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                 HelpOption {
                     name: "--detect-secrets".to_string(),
                     description: vec![
-                        "Detect likely secret values in reachable history".to_string(),
-                        "and create a private detected-secrets.txt draft, even in dry runs.".to_string(),
+                        "Scan all reachable local history. Ref and path filters are rejected.".to_string(),
+                        "Create a private detected-secrets.txt draft, even in dry runs.".to_string(),
+                        "A detected value over 4096 bytes stops the scan without a new draft.".to_string(),
+                        "FRRS_DETECT_MAX_OBJECT_SIZE limits each object (default 128 MiB).".to_string(),
+                        "Set positive bytes or a K, M, G suffix. Exceeding the limit aborts the scan.".to_string(),
                     ],
                 },
                 HelpOption {
                     name: "--detect-pattern REGEX".to_string(),
                     description: vec![
                         "Additional regex pattern for --detect-secrets".to_string(),
-                        "Repeatable. First capture group is used when present.".to_string(),
+                        "Repeatable. Use capture group 1 when defined, otherwise the whole match.".to_string(),
+                        "A missing or empty capture or an empty match stops the scan.".to_string(),
                     ],
                 },
                 HelpOption {

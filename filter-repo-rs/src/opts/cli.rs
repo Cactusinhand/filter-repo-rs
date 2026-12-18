@@ -45,6 +45,7 @@ fn resolve(
 ) -> Result<Options, FilterRepoError> {
     let Arguments {
         options: mut opts,
+        explicit_target,
         config: explicit,
         overrides,
         cleanup,
@@ -57,7 +58,10 @@ fn resolve(
         ));
     }
 
-    if opts.mode == Mode::Filter && !opts.detect_secrets {
+    if opts.detect_secrets {
+        opts.validate_detection()?;
+        opts.validate_detection_target(explicit_target)?;
+    } else if opts.mode == Mode::Filter {
         opts.validate_blob_inputs()?;
     }
     overrides.apply(&mut opts.analyze);
@@ -75,6 +79,21 @@ fn resolve(
         }
     });
     Ok(opts)
+}
+
+impl Options {
+    // A plain --source keeps the historical "." target default. Library
+    // callers also use "." as the default when scanning another directory.
+    pub(crate) fn validate_detection_target(&self, explicit: bool) -> Result<(), FilterRepoError> {
+        if (explicit || self.target != Path::new("."))
+            && !same_directory(&self.source, &self.target)
+        {
+            return Err(FilterRepoError::invalid_options(
+                "--detect-secrets writes its draft in --source and cannot use a separate --target",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn same_directory(source: &Path, target: &Path) -> bool {

@@ -1058,3 +1058,331 @@ fn detection_cannot_follow_git_environment_to_another_repository() {
     assert!(!first.join("detected-secrets.txt").exists());
     assert!(!second.join("detected-secrets.txt").exists());
 }
+
+#[test]
+fn detection_rejects_selectors_and_rewrites_before_writing_any_draft() {
+    let repo = init_repo();
+    for extra in [
+        &["--ref", "HEAD"][..],
+        &["--refs", "--all"],
+        &["--partial"],
+        &["--path", "file"],
+        &["--path-glob", "*.env"],
+        &["--path-regex", "^file$"],
+        &["--invert-paths"],
+        &["--path-rename", "old:new"],
+        &["--subdirectory-filter", "docs"],
+        &["--to-subdirectory-filter", "docs"],
+        &["--no-data"],
+        &["--max-blob-size", "3M"],
+        &["--strip-blobs-with-ids", "ids"],
+        &["--replace-text", "rules"],
+        &["--replace-message", "rules"],
+        &["--analyze"],
+        &["--sensitive"],
+        &["--backup"],
+        &["--backup-path", "copy.bundle"],
+        &["--target", "separate"],
+    ] {
+        let out = cli_command()
+            .current_dir(&repo)
+            .args(extra)
+            .args(["--detect-secrets", "--dry-run"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{extra:?} {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--detect-secrets"));
+        assert!(out.stdout.is_empty());
+        assert!(!repo.join("detected-secrets.txt").exists());
+    }
+    for (refs, partial) in [(vec!["HEAD".into()], false), (vec!["--all".into()], true)] {
+        let result = filter_repo_rs::run(&filter_repo_rs::Options {
+            source: repo.clone(),
+            refs,
+            partial,
+            detect_secrets: true,
+            ..Default::default()
+        });
+        assert!(matches!(
+            result,
+            Err(filter_repo_rs::FilterRepoError::InvalidOptions(_))
+        ));
+        assert!(!repo.join("detected-secrets.txt").exists());
+    }
+}
+
+#[test]
+fn detection_uses_source_without_redirecting_the_draft_to_another_directory() {
+    let source = init_repo();
+    let other = init_repo();
+    let detect = || {
+        let mut command = cli_command();
+        command
+            .current_dir(&other)
+            .args(["--detect-secrets", "--no-fetch", "--source"])
+            .arg(&source);
+        command
+    };
+    let out = detect().args(["--target", "."]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!source.join("detected-secrets.txt").exists());
+    let out = detect().output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(source.join("detected-secrets.txt").exists());
+    assert!(!other.join("detected-secrets.txt").exists());
+}
+
+#[test]
+fn detection_budget_rejects_invalid_values_and_never_skips_an_oversized_blob() {
+    const BUDGET: &str = "FRRS_DETECT_MAX_OBJECT_SIZE";
+    let repo = init_repo();
+    let mut data = vec![b'.'; 1024];
+    let needle = b"\ntoken=review-demo-only";
+    data[1024 - needle.len()..].copy_from_slice(needle);
+    std::fs::write(repo.join("payload"), data).unwrap();
+    assert_eq!(run_git(&repo, &["add", "payload"]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "add"]).0, 0);
+    assert_eq!(run_git(&repo, &["rm", "-q", "payload"]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "delete"]).0, 0);
+    let detect = |budget: &str| {
+        cli_command()
+            .current_dir(&repo)
+            .args(["--detect-secrets", "--dry-run"])
+            .env(BUDGET, budget)
+            .output()
+            .unwrap()
+    };
+    for invalid in [
+        "",
+        "0",
+        "-1",
+        "1MB",
+        "unlimited",
+        "18446744073709551615G",
+        "1023",
+    ] {
+        let out = detect(invalid);
+        assert!(!out.status.success(), "{invalid}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(BUDGET), "{err}");
+        assert!(!err.contains("review-demo-only"));
+        assert!(out.stdout.is_empty());
+        assert!(!repo.join("detected-secrets.txt").exists());
+    }
+    let out = detect("1K");
+    assert!(out.status.success(), "{out:?}");
+    let draft = std::fs::read_to_string(repo.join("detected-secrets.txt")).unwrap();
+    assert!(draft.contains("review-demo-only==>***REMOVED***"));
+    let out = cli_command()
+        .current_dir(&repo)
+        .args(["--dry-run", "--path", "payload"])
+        .env(BUDGET, "unlimited")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn absent_or_empty_custom_matches_fail_without_a_partial_draft() {
+    let repo = init_repo();
+    write_file(&repo, "fixture", "token=OTHER_FAKE_VALUE\nEXAMPLE_BETA\n");
+    assert_eq!(run_git(&repo, &["add", "fixture"]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "fixture"]).0, 0);
+    for pattern in ["(EXAMPLE_ALPHA)|EXAMPLE_BETA", "EXAMPLE_()BETA", "^"] {
+        let out = cli_command()
+            .current_dir(&repo)
+            .args([
+                "--detect-secrets",
+                "--dry-run",
+                "--detect-pattern",
+                "first-pattern",
+                "--detect-pattern",
+                pattern,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("--detect-pattern #2"), "{error}");
+        assert!(!error.contains("EXAMPLE") && !error.contains("OTHER_FAKE"));
+        assert!(out.stdout.is_empty());
+        assert!(!repo.join("detected-secrets.txt").exists());
+    }
+}
+
+#[test]
+fn assignments_are_redacted_through_the_end_or_fail_at_the_value_limit() {
+    let repo = init_repo();
+    let long = format!("{}FAKE_END_123", "A".repeat(256));
+    let max = "B".repeat(4096);
+    write_file(
+        &repo,
+        "file",
+        &format!("token={long}\ngemini_key='{max}'\n"),
+    );
+    assert_eq!(run_git(&repo, &["add", "file"]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "fixture"]).0, 0);
+    let scan = || {
+        cli_command()
+            .current_dir(&repo)
+            .args(["--detect-secrets", "--dry-run"])
+            .output()
+            .unwrap()
+    };
+    let out = scan();
+    assert!(out.status.success(), "{out:?}");
+    let path = repo.join("detected-secrets.txt");
+    let draft = std::fs::read_to_string(&path).unwrap();
+    for value in [&long, &max] {
+        assert!(draft
+            .lines()
+            .any(|line| line == fake_secrets::removed_rule(value)));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules");
+    std::fs::write(&rules, draft).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let out = cli_command()
+        .current_dir(&repo)
+        .args(["--force", "--sensitive", "--no-fetch", "--replace-text"])
+        .arg(rules)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        run_git(&repo, &["show", "HEAD:file"]).1.trim_end(),
+        "token=***REMOVED***\ngemini_key='***REMOVED***'"
+    );
+    write_file(&repo, "file", &format!("token={max}C\n"));
+    assert_eq!(run_git(&repo, &["commit", "-qam", "over limit"]).0, 0);
+    let out = scan();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("4096") && !error.contains("BBBB"), "{error}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn reviewed_draft_redacts_every_byte_of_prefix_and_crossing_matches() {
+    let repo = init_repo();
+    let example = "token=EXAMPLEONLY token=EXAMPLEONLYREMAINDER ABCDEFG";
+    write_file(&repo, "example.txt", example);
+    assert_eq!(run_git(&repo, &["add", "example.txt"]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", example]).0, 0);
+    assert_eq!(run_git(&repo, &["tag", "-a", "test", "-m", example]).0, 0);
+    let out = cli_command()
+        .current_dir(&repo)
+        .args([
+            "--detect-secrets",
+            "--detect-pattern",
+            "ABCDE",
+            "--detect-pattern",
+            "CDEFG",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let path = repo.join("detected-secrets.txt");
+    let contents = std::fs::read_to_string(&path).unwrap();
+    assert!(contents
+        .lines()
+        .any(|s| s == "# filter-repo-rs: redact-overlaps-v1"));
+    for expected in ["EXAMPLEONLY", "EXAMPLEONLYREMAINDER", "ABCDE", "CDEFG"] {
+        let rule = fake_secrets::removed_rule(expected);
+        assert!(contents.lines().any(|line| line == rule));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let rules = temp.path().join("rules.txt");
+    std::fs::write(&rules, contents).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let out = cli_command()
+        .current_dir(&repo)
+        .args(["--force", "--sensitive", "--no-fetch", "--replace-text"])
+        .arg(&rules)
+        .arg("--replace-message")
+        .arg(&rules)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let redacted = "token=***REMOVED*** token=***REMOVED*** ***REMOVED***";
+    for command in [
+        &["show", "HEAD:example.txt"][..],
+        &["log", "-1", "--format=%B"],
+        &["for-each-ref", "--format=%(contents)", "refs/tags/test"],
+    ] {
+        let (code, text, err) = run_git(&repo, command);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(text.trim_end(), redacted, "{command:?}");
+    }
+}
+
+#[test]
+fn generated_rules_cover_overlaps_across_scan_and_rewrite_buffers() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("source");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let (code, stdout, stderr) = run_git(&repo, args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        stdout
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Detection Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "core.autocrlf", "false"]);
+    let mut input = Vec::new();
+    let mut expected = Vec::new();
+    // Supply the three distinct values only via the built-in assignment
+    // detector. The final three occurrences join overlapping values in
+    // unlabelled binary data. Two also cross the scanner's 1 MiB boundary.
+    let mib = 1024 * 1024;
+    for (boundary, token) in [
+        (mib, "VALUE_PREFIX"),
+        (2 * mib, "VALUE_PREFIX_ABCDEF"),
+        (3 * mib, "ABCDEF_TAIL"),
+        (4 * mib, "VALUE_PREFIX_ABCDEF_TAIL"),
+        (4 * mib + 64 * 1024, "VALUE_PREFIX_ABCDEF_TAIL"),
+        (8 * mib, "VALUE_PREFIX_ABCDEF_TAIL"),
+    ] {
+        let assignment = boundary <= 3 * mib;
+        let prefix = if assignment { "\ntoken=" } else { "\n" };
+        let offset = boundary - prefix.len() - if assignment { 4 } else { 16 };
+        let padding = offset - input.len();
+        input.resize(offset, 0);
+        expected.resize(expected.len() + padding, 0);
+        input.extend_from_slice(prefix.as_bytes());
+        input.extend_from_slice(token.as_bytes());
+        expected.extend_from_slice(prefix.as_bytes());
+        expected.extend_from_slice(b"***REMOVED***");
+    }
+    std::fs::write(repo.join("sample.bin"), input).unwrap();
+    git(&["add", "sample.bin"]);
+    git(&["commit", "--no-gpg-sign", "-qm", "large sample"]);
+    let out = cli_command()
+        .current_dir(&repo)
+        .args(["--detect-secrets", "--dry-run"])
+        .env("FRRS_DETECT_MAX_OBJECT_SIZE", "9M")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let draft = root.path().join("rules.txt");
+    std::fs::rename(repo.join("detected-secrets.txt"), &draft).unwrap();
+    let contents = std::fs::read_to_string(&draft).unwrap();
+    assert_eq!(
+        contents
+            .lines()
+            .filter(|s| s.ends_with("==>***REMOVED***"))
+            .count(),
+        3
+    );
+    let out = cli_command()
+        .current_dir(&repo)
+        .args(["--force", "--replace-text"])
+        .arg(&draft)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body = git(&["show", "HEAD:sample.bin"]);
+    assert_eq!(body.len(), expected.len());
+    assert!(body.as_bytes() == expected.as_slice());
+}

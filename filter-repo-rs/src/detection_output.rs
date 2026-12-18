@@ -2,10 +2,10 @@
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use filter_repo_core::message::{REDACTION, REDACT_OVERLAPS_HEADER};
 use filter_repo_core::scanner::{Detection, DetectionKind, DetectionReport};
 
 const OUTPUT_FILE_NAME: &str = "detected-secrets.txt";
-const REDACTION: &str = "***REMOVED***";
 
 pub(crate) fn present(repo: &Path, report: &DetectionReport) -> io::Result<()> {
     let output_path = write_detection_draft(repo, &report.detections)?;
@@ -48,6 +48,9 @@ fn write_rules(out: &mut dyn Write, detections: &[Detection]) -> io::Result<()> 
         out,
         "# Review privately and move this draft outside the repository before using --replace-text and --replace-message."
     )?;
+    // The reviewer may remove rules, but the remaining values should still
+    // cover every overlapping occurrence before any replacement is written.
+    writeln!(out, "{REDACT_OVERLAPS_HEADER}")?;
 
     if detections.is_empty() {
         writeln!(out, "# No potential secrets detected.")?;

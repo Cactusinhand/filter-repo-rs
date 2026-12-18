@@ -19,7 +19,7 @@ const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
 
-pub(super) fn parse_max_blob_size(s: &str) -> Result<usize, ()> {
+pub(crate) fn parse_size_bytes(s: &str) -> Result<usize, ()> {
     if s.is_empty() {
         return Err(());
     }

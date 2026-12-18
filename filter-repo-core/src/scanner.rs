@@ -1,6 +1,6 @@
 //! Detect potential secrets without retaining an entire history of blob data.
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, BufRead};
 use std::sync::Arc;
 
 use aho_corasick::AhoCorasick;
@@ -9,9 +9,8 @@ use regex::bytes::Regex;
 
 use crate::inspection::{Object, ObjectReader};
 
-// Regexes can span any part of a payload. Fail explicitly rather than split
-// the input at arbitrary boundaries or silently omit large objects.
-const MAX_OBJECT_BYTES: u64 = 128 * 1024 * 1024;
+// The budget applies to the complete logical object, including any headers.
+const DEFAULT_MAX_OBJECT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_UNIQUE_VALUES: usize = 100_000;
 const MAX_VALUE_BYTES: usize = 4096;
 const MAX_TOTAL_VALUE_BYTES: usize = 32 * 1024 * 1024;
@@ -26,7 +25,7 @@ pub struct SecretPattern {
 
 #[derive(Clone)]
 pub struct Detection {
-    value: String,
+    value: Arc<str>,
     pattern: String,
     oid: String,
     path: Option<Arc<str>>,
@@ -53,6 +52,8 @@ impl std::fmt::Debug for Detection {
 
 pub struct DetectPlan {
     patterns: Vec<SecretPattern>,
+    max_object_bytes: usize,
+    builtin_only: bool,
 }
 
 #[derive(Debug)]
@@ -98,7 +99,24 @@ impl DetectPlan {
                 prefilter: None,
             });
         }
-        Ok(Self { patterns })
+        Ok(Self {
+            patterns,
+            max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
+            builtin_only: custom.is_empty(),
+        })
+    }
+
+    /// Allow a different positive per-object limit. An unrestricted custom
+    /// pattern can require one contiguous buffer for the entire object.
+    pub fn with_max_object_size(mut self, bytes: usize) -> io::Result<Self> {
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "object limit must be positive and fit in a single byte buffer",
+            ));
+        }
+        self.max_object_bytes = bytes;
+        Ok(self)
     }
 }
 
@@ -114,16 +132,72 @@ pub use crate::inspection::ObjectReadError as ScanError;
 
 const BATCH_LIMIT: usize = 256;
 const BATCH_BYTES: usize = 8 * 1024 * 1024;
+const READ_BLOCK: usize = 1024 * 1024;
 
 struct Payload {
     oid: String,
     path: Option<Arc<str>>,
     kind: DetectionKind,
     data: Vec<u8>,
-    start: usize,
 }
 
-fn content_kind(object: &Object) -> io::Result<Option<DetectionKind>> {
+// Skip author/committer/tagger fields and signatures without buffering them.
+fn message_size(reader: &mut dyn BufRead, size: usize) -> io::Result<usize> {
+    let mut remaining = size;
+    let mut previous_lf = false;
+    while remaining != 0 {
+        let bytes = reader.fill_buf()?;
+        let bytes = &bytes[..bytes.len().min(remaining)];
+        if bytes.is_empty() {
+            break;
+        }
+        let end = if previous_lf && bytes[0] == b'\n' {
+            Some(1)
+        } else {
+            bytes
+                .windows(2)
+                .position(|pair| pair == b"\n\n")
+                .map(|p| p + 2)
+        };
+        previous_lf = bytes.last() == Some(&b'\n');
+        let consumed = end.unwrap_or(bytes.len());
+        reader.consume(consumed);
+        remaining -= consumed;
+        if end.is_some() {
+            return Ok(remaining);
+        }
+    }
+    Err(io::Error::other("incomplete scan: invalid message object"))
+}
+
+/// Built-ins consume whitespace only around ':' / '=' or after 'bearer'.
+/// Only a database URL can span NUL, and only after its first colon.
+/// Keep the separator on the left to preserve word boundaries. Revisit
+/// this proof when adding patterns. Recheck the last separator and its
+/// neighbors when a buffer ends in whitespace.
+fn builtin_boundary(data: &[u8], start: usize, has_colon: bool) -> Option<usize> {
+    let first = start.saturating_sub(1).max(1);
+    if !has_colon {
+        if let Some(nul) = data[start..].iter().rposition(|&b| b == 0) {
+            return Some(start + nul + 1);
+        }
+    }
+    (first..data.len().saturating_sub(1)).rev().find_map(|i| {
+        if !matches!(data[i], b' ' | b'\n' | b'\t') {
+            return None;
+        }
+        let crlf = data[i] == b'\n' && data[i - 1] == b'\r';
+        let left = data[i.saturating_sub(1 + usize::from(crlf))];
+        let right = data[i + 1];
+        (left.is_ascii_graphic()
+            && right.is_ascii_graphic()
+            && !matches!(left, b':' | b'=' | b'r' | b'R')
+            && !matches!(right, b':' | b'='))
+        .then_some(i + 1)
+    })
+}
+
+fn content_kind(object: &Object, plan: &DetectPlan) -> io::Result<Option<DetectionKind>> {
     let kind = match object.kind.as_str() {
         "blob" => DetectionKind::Blob,
         "commit" => DetectionKind::CommitMessage,
@@ -131,9 +205,15 @@ fn content_kind(object: &Object) -> io::Result<Option<DetectionKind>> {
         "tree" => return Ok(None),
         _ => return Err(io::Error::other("incomplete scan: unknown object type")),
     };
-    if object.size > MAX_OBJECT_BYTES {
-        return Err(io::Error::other(
-            "incomplete scan: a reachable object exceeds 128 MiB",
+    if object.size > plan.max_object_bytes as u64 {
+        let limit = if plan.max_object_bytes == DEFAULT_MAX_OBJECT_BYTES {
+            "128 MiB".to_owned()
+        } else {
+            format!("{} bytes", plan.max_object_bytes)
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("incomplete scan: a reachable object exceeds {limit}"),
         ));
     }
     Ok(Some(kind))
@@ -141,9 +221,9 @@ fn content_kind(object: &Object) -> io::Result<Option<DetectionKind>> {
 
 pub fn scan(source: &dyn ObjectReader, plan: &DetectPlan) -> Result<DetectionReport, ScanError> {
     let mut scanner = Scanner::default();
-    source.visit_selected(
-        &|object| Ok(content_kind(object)?.is_some() && object.size > 0),
-        &mut |object, data| scanner.push(object, data, plan),
+    source.visit_selected_stream(
+        &|object| Ok(content_kind(object, plan)?.is_some() && object.size > 0),
+        &mut |object, reader| scanner.read(object, reader, plan),
     )?;
     scanner.flush(plan).map_err(ScanError::Scan)?;
     scanner.report.detections = scanner.hits.into_values().collect();
@@ -156,48 +236,84 @@ struct Scanner {
     batch: Vec<Payload>,
     bytes: usize,
     value_bytes: usize,
-    hits: BTreeMap<String, Detection>,
+    hits: BTreeMap<Arc<str>, Detection>,
 }
 
 impl Scanner {
-    fn push(&mut self, obj: &Object, data: Vec<u8>, plan: &DetectPlan) -> io::Result<()> {
-        let Some(kind) = content_kind(obj)? else {
+    fn read(
+        &mut self,
+        obj: &Object,
+        reader: &mut dyn BufRead,
+        plan: &DetectPlan,
+    ) -> io::Result<()> {
+        let Some(kind) = content_kind(obj, plan)? else {
             return Ok(());
         };
-        if obj.size != data.len() as u64 {
-            return Err(io::Error::other("incomplete scan: object size mismatch"));
-        }
-        if self.batch.len() == BATCH_LIMIT || self.bytes + data.len() > BATCH_BYTES {
-            self.flush(plan)?;
-        }
-        let (path, start) = match kind {
+        let mut remaining = obj.size as usize;
+        let path = match kind {
             DetectionKind::Blob => {
                 self.report.blobs += 1;
-                (obj.paths.first().map(|p| Arc::from(p.as_str())), 0)
+                obj.paths.first().map(|p| Arc::from(p.as_str()))
             }
             DetectionKind::CommitMessage | DetectionKind::TagMessage => {
-                // Ignore object headers (author, tree IDs, tagger and signatures).
-                let start = data
-                    .windows(2)
-                    .position(|pair| pair == b"\n\n")
-                    .ok_or_else(|| io::Error::other("incomplete scan: invalid message object"))?
-                    + 2;
+                remaining = message_size(reader, remaining)?;
                 if kind == DetectionKind::CommitMessage {
                     self.report.commits += 1;
                 } else {
                     self.report.tags += 1;
                 }
-                (None, start)
+                None
             }
         };
-        self.bytes += data.len();
-        self.batch.push(Payload {
-            data,
-            kind,
-            start,
-            path,
-            oid: obj.oid.clone(),
-        });
+        // Preserve all bytes between proven boundaries. A custom expression
+        // can match across any of them, so it always sees the entire body.
+        let stream = plan.builtin_only && remaining > BATCH_BYTES;
+        let mut data = Vec::new();
+        let mut has_colon = false;
+        while remaining != 0 {
+            let n = if stream {
+                remaining.min(READ_BLOCK)
+            } else {
+                remaining
+            };
+            let start = data.len();
+            if data.capacity() - start < n {
+                data.try_reserve_exact(start.max(n).min(remaining))
+                    .map_err(io::Error::other)?;
+            }
+            data.resize(start + n, 0);
+            reader.read_exact(&mut data[start..])?;
+            remaining -= n;
+            let tail = if remaining != 0 {
+                has_colon |= data[start..].contains(&b':');
+                let Some(end) = builtin_boundary(&data, start, has_colon) else {
+                    continue;
+                };
+                has_colon = data[end..].contains(&b':');
+                data.split_off(end)
+            } else {
+                Vec::new()
+            };
+            self.push(
+                Payload {
+                    data,
+                    kind,
+                    path: path.clone(),
+                    oid: obj.oid.clone(),
+                },
+                plan,
+            )?;
+            data = tail;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, payload: Payload, plan: &DetectPlan) -> io::Result<()> {
+        if self.batch.len() == BATCH_LIMIT || self.bytes + payload.data.len() > BATCH_BYTES {
+            self.flush(plan)?;
+        }
+        self.bytes += payload.data.len();
+        self.batch.push(payload);
         if self.bytes >= BATCH_BYTES {
             self.flush(plan)?;
         }
@@ -215,15 +331,18 @@ impl Scanner {
             .par_iter()
             .map(|item| {
                 let mut found = BTreeMap::new();
-                for (value, pattern) in matches_in(&item.data[item.start..], &plan.patterns) {
+                for hit in matches_in(&item.data, &plan.patterns) {
+                    let (value, pattern) = hit?;
                     if value.len() > MAX_VALUE_BYTES {
                         return Err(io::Error::other(
                             "incomplete scan: matched value exceeds 4096 bytes",
                         ));
                     }
-                    let value=std::str::from_utf8(value).map_err(|_| io::Error::other(
-                        "incomplete scan: a match is not UTF-8 and cannot be encoded as a draft rule"
-                    ))?;
+                    let value = std::str::from_utf8(value).map_err(|_| {
+                        io::Error::other(
+                            "incomplete scan: a match is not UTF-8 and cannot be encoded as a draft rule",
+                        )
+                    })?;
                     found.entry(value).or_insert(pattern);
                     if found.len() > MAX_UNIQUE_VALUES {
                         return Err(too_many());
@@ -234,7 +353,20 @@ impl Scanner {
             .collect();
         for (item, hits) in self.batch.iter().zip(rows?) {
             for (value, pattern) in hits {
-                if self.hits.contains_key(value) {
+                if let Some(prior) = self.hits.get_mut(value) {
+                    // Whole-object scans visit patterns in declaration order.
+                    // Apply the same priority across chunks, even when they
+                    // span batches. A later object never replaces the first.
+                    if prior.oid == item.oid
+                        && prior.pattern != pattern.name
+                        && plan
+                            .patterns
+                            .iter()
+                            .take_while(|p| p.name != prior.pattern)
+                            .any(|p| p.name == pattern.name)
+                    {
+                        prior.pattern.clone_from(&pattern.name);
+                    }
                     continue;
                 }
                 self.value_bytes += value.len();
@@ -242,10 +374,12 @@ impl Scanner {
                 {
                     return Err(too_many());
                 }
+                // The index and its report share one copy of each secret.
+                let value: Arc<str> = Arc::from(value);
                 self.hits.insert(
-                    value.to_owned(),
+                    value.clone(),
                     Detection {
-                        value: value.to_owned(),
+                        value,
                         pattern: pattern.name.clone(),
                         oid: item.oid.clone(),
                         path: item.path.clone(),
@@ -274,6 +408,9 @@ fn build_prefilter(literals: &[&[u8]]) -> io::Result<Option<AhoCorasick>> {
 }
 
 fn default_patterns() -> io::Result<Vec<SecretPattern>> {
+    // Assignment captures must include the entire value. An upper bound
+    // here would publish a prefix and hide the suffix on a second scan.
+    // Scanner::flush checks the actual match against MAX_VALUE_BYTES.
     let mut patterns = Vec::new();
     patterns.push(SecretPattern {
         name: "aws_access_key_id".to_string(),
@@ -285,7 +422,7 @@ fn default_patterns() -> io::Result<Vec<SecretPattern>> {
     patterns.push(SecretPattern {
         name: "aws_secret_access_key".to_string(),
         regex: Regex::new(
-            r#"(?i)\baws(?:_|-)?secret(?:_|-)?access(?:_|-)?key\b\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})["']?"#,
+            r#"(?i)\baws(?:_|-)?secret(?:_|-)?access(?:_|-)?key\b\s*[:=]\s*["']?([A-Za-z0-9/+=]{40,})["']?"#,
         )
         .map_err(|e| io::Error::other(format!("invalid aws_secret_access_key regex: {e}")))?,
         capture_group: Some(1),
@@ -406,7 +543,7 @@ fn default_patterns() -> io::Result<Vec<SecretPattern>> {
     patterns.push(SecretPattern {
         name: "llm_vendor_key_assignment".to_string(),
         regex: Regex::new(
-            r#"(?i)\b(?:gemini|google[_-]?ai|anthropic|claude|xai|grok|deepseek|z\.?ai|glm|minimax|moonshot|kimi|qwen|dashscope)(?:[_-]?(?:api|access))?[_-]?(?:key|token)\b\s*[:=]\s*["']?([A-Za-z0-9._-]{16,256})["']?"#,
+            r#"(?i)\b(?:gemini|google[_-]?ai|anthropic|claude|xai|grok|deepseek|z\.?ai|glm|minimax|moonshot|kimi|qwen|dashscope)(?:[_-]?(?:api|access))?[_-]?(?:key|token)\b\s*[:=]\s*["']?([A-Za-z0-9._-]{16,})["']?"#,
         )
         .map_err(|e| io::Error::other(format!("invalid llm_vendor_key_assignment regex: {e}")))?,
         capture_group: Some(1),
@@ -414,7 +551,7 @@ fn default_patterns() -> io::Result<Vec<SecretPattern>> {
     });
     patterns.push(SecretPattern {
         name: "azure_storage_account_key".to_string(),
-        regex: Regex::new(r#"(?i)\baccountkey\b\s*[:=]\s*["']?([A-Za-z0-9+/]{40,120}={0,2})["']?"#)
+        regex: Regex::new(r#"(?i)\baccountkey\b\s*[:=]\s*["']?([A-Za-z0-9+/]{40,}={0,2})["']?"#)
             .map_err(|e| {
                 io::Error::other(format!("invalid azure_storage_account_key regex: {e}"))
             })?,
@@ -438,7 +575,7 @@ fn default_patterns() -> io::Result<Vec<SecretPattern>> {
     patterns.push(SecretPattern {
         name: "assignment_value".to_string(),
         regex: Regex::new(
-            r#"(?i)\b(?:api[_-]?key|token|secret|password|passwd)\b\s*[:=]\s*["']?([A-Za-z0-9_./+=:@-]{8,256})["']?"#,
+            r#"(?i)\b(?:api[_-]?key|token|secret|password|passwd)\b\s*[:=]\s*["']?([A-Za-z0-9_./+=:@-]{8,})["']?"#,
         )
         .map_err(|e| io::Error::other(format!("invalid assignment_value regex: {e}")))?,
         capture_group: Some(1),
@@ -456,9 +593,12 @@ pub fn collect_blob_detections(
 ) -> Vec<Detection> {
     let path: Option<Arc<str>> = path.map(Arc::from);
     matches_in(payload, patterns)
+        // This legacy helper returns a Vec, with no error channel. The
+        // report-producing scanner above always propagates invalid matches.
+        .flatten()
         .filter_map(|(value, pattern)| {
             Some(Detection {
-                value: std::str::from_utf8(value).ok()?.to_owned(),
+                value: Arc::from(std::str::from_utf8(value).ok()?),
                 pattern: pattern.name.clone(),
                 oid: oid.to_owned(),
                 path: path.clone(),
@@ -471,7 +611,7 @@ pub fn collect_blob_detections(
 fn matches_in<'a>(
     payload: &'a [u8],
     patterns: &'a [SecretPattern],
-) -> impl Iterator<Item = (&'a [u8], &'a SecretPattern)> {
+) -> impl Iterator<Item = io::Result<(&'a [u8], &'a SecretPattern)>> {
     patterns
         .iter()
         .filter(move |pattern| {
@@ -484,9 +624,16 @@ fn matches_in<'a>(
             pattern
                 .regex
                 .captures_iter(payload)
-                .filter_map(move |captures| {
-                    let bytes = captures.get(pattern.capture_group.unwrap_or(0))?.as_bytes();
-                    (!bytes.is_empty()).then_some((bytes, pattern))
+                .map(move |captures| {
+                    let group = pattern.capture_group.unwrap_or(0);
+                    let bytes = captures.get(group).filter(|m| !m.is_empty()).ok_or_else(|| {
+                        let index = pattern.name.strip_prefix("custom_pattern_").unwrap_or("?");
+                        let part = if group == 0 { "match" } else { "first capture group" };
+                        io::Error::other(format!(
+                            "incomplete scan: --detect-pattern #{index} has an empty or missing {part}"
+                        ))
+                    })?;
+                    Ok((bytes.as_bytes(), pattern))
                 })
         })
 }
@@ -581,6 +728,176 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, PatternError::InvalidCustom(2)));
+    }
+
+    #[test]
+    fn check_budget_before_requesting_any_payload() {
+        let plan = DetectPlan::new(&[])
+            .unwrap()
+            .with_max_object_size(16)
+            .unwrap();
+        // The fixture's visitor asserts all objects were requested. An
+        // oversized commit must stop selection before invoking that visitor.
+        assert!(
+            matches!(scan(&Fixture::Mixed, &plan), Err(ScanError::Inventory(e)) if e.kind() == io::ErrorKind::FileTooLarge)
+        );
+        for n in [0, usize::MAX] {
+            assert!(DetectPlan::new(&[])
+                .unwrap()
+                .with_max_object_size(n)
+                .is_err());
+        }
+        let plan = DetectPlan::new(&[])
+            .unwrap()
+            .with_max_object_size(17)
+            .unwrap();
+        assert!(scan(&Fixture::Mixed, &plan).is_ok());
+    }
+
+    #[test]
+    fn message_separator_can_span_two_reads() {
+        let input = b"headers\ncontinued\n\nbody\n\n";
+        for capacity in 1..=input.len() {
+            let mut reader = io::BufReader::with_capacity(capacity, input.as_slice());
+            assert_eq!(message_size(&mut reader, input.len()).unwrap(), 6);
+            let mut body = Vec::new();
+            io::Read::read_to_end(&mut reader, &mut body).unwrap();
+            assert_eq!(body, b"body\n\n");
+        }
+        let mut malformed = &b"headers\n\n"[..];
+        assert!(message_size(&mut malformed, 8).is_err());
+        assert_eq!(malformed, b"\n");
+    }
+
+    #[test]
+    fn builtin_boundaries_preserve_whitespace_and_word_checks() {
+        let patterns = default_patterns().unwrap();
+        let input = b"intro\n\
+            token = ABCDEFGH Next\n\
+            password\n:\nXXXXXXXX\n\
+            authorization : bearer ABCDEFGH123456789012\n\
+            AUTHORIZATION:\nBEARER\ncorrect-synthetic-example\n\
+            sql://user:ABCDEFGH@server/path\n\
+            token=firstvalue next\n\
+            \xff token=lastvalue";
+        let matches = |bytes: &[u8]| {
+            let mut values = matches_in(bytes, &patterns)
+                .map(Result::unwrap)
+                .map(|(value, pat)| (value.to_vec(), pat.name.clone()))
+                .collect::<Vec<_>>();
+            values.sort();
+            values
+        };
+        let all = matches(input);
+        assert!(all.len() >= 7);
+        let mut boundaries = 0;
+        for end in 1..=input.len() {
+            if let Some(split) =
+                builtin_boundary(&input[..end], end - 1, input[..end].contains(&b':'))
+            {
+                let mut parts = matches(&input[..split]);
+                parts.extend(matches(&input[split..]));
+                parts.sort();
+                assert_eq!(parts, all, "changed detection at byte {split}");
+                boundaries += 1;
+            }
+        }
+        assert!(boundaries >= 5);
+    }
+
+    #[test]
+    fn builtin_boundaries_preserve_binary_and_crlf_database_and_assignment_values() {
+        for line in [
+            b"sql://u\0ser:ABCDEFGH@host".as_slice(),
+            b"token\r\n=ABCDEFGH",
+            b"token:\r\nABCDEFGH",
+            b"Authorization:\tBearer\tABCDEFGH123456789012",
+        ] {
+            for end in 1..=line.len() {
+                let prefix = &line[..end];
+                assert_eq!(
+                    builtin_boundary(prefix, end - 1, prefix.contains(&b':')),
+                    None
+                );
+            }
+        }
+        assert_eq!(builtin_boundary(b"end\r\nnext", 5, false), Some(5));
+        assert_eq!(builtin_boundary(b"\0\0\0", 0, false), Some(3));
+    }
+
+    #[test]
+    fn builtin_scan_keeps_cross_block_matches_and_counts_each_object_once() {
+        // Fill with separators, leaving a hit split across each read. The
+        // final two blocks lack separators and must remain a single buffer.
+        let mut data = b"nonsecret text\n".repeat(BATCH_BYTES / 15 + 1);
+        data.resize(BATCH_BYTES + 512, b'.');
+        for i in 1..BATCH_BYTES / READ_BLOCK {
+            let value = format!("\ntoken=boundary{i:04}\n");
+            let offset = i * READ_BLOCK - 11;
+            data[offset..offset + value.len()].copy_from_slice(value.as_bytes());
+        }
+        data[BATCH_BYTES - READ_BLOCK + 64..].fill(b'.');
+        let value = b"\nAuthorization: Bearer ABCDEF1234567890EXAMPLE\n";
+        data[BATCH_BYTES - 17..BATCH_BYTES - 17 + value.len()].copy_from_slice(value);
+        let plan = DetectPlan::new(&[]).unwrap();
+        let mut scanner = Scanner::default();
+        let obj = Object {
+            oid: "id".into(),
+            kind: "blob".into(),
+            size: data.len() as u64,
+            paths: vec!["example".into()],
+        };
+        scanner.read(&obj, &mut data.as_slice(), &plan).unwrap();
+        scanner.flush(&plan).unwrap();
+        assert_eq!(scanner.report.blobs, 1);
+        assert_eq!(scanner.hits.len(), BATCH_BYTES / READ_BLOCK);
+        assert!(scanner.hits.contains_key("ABCDEF1234567890EXAMPLE"));
+        assert!(scanner.hits.contains_key("boundary0001"));
+        assert!(scanner
+            .hits
+            .values()
+            .all(|hit| hit.path() == Some("example")));
+    }
+
+    #[test]
+    fn priority_within_one_object_is_independent_of_chunking() {
+        let mut data = b"token=EXAMPLE_FAKE_VALUE_123456\n".to_vec();
+        data.extend(b"ordinary words\n".repeat(BATCH_BYTES / 14 + 1));
+        data.extend_from_slice(b"Authorization: Bearer EXAMPLE_FAKE_VALUE_123456\n");
+        let object = Object {
+            oid: "first".into(),
+            kind: "blob".into(),
+            size: data.len() as u64,
+            paths: vec!["input".into()],
+        };
+        for patterns in [vec![], vec!["NO_MATCH_CUSTOM".to_string()]] {
+            let plan = DetectPlan::new(&patterns).unwrap();
+            let mut scanner = Scanner::default();
+            scanner.read(&object, &mut data.as_slice(), &plan).unwrap();
+            scanner.flush(&plan).unwrap();
+            assert_eq!(scanner.hits.len(), 1);
+            let hit = scanner.hits.get("EXAMPLE_FAKE_VALUE_123456").unwrap();
+            assert_eq!(hit.pattern(), "authorization_bearer");
+        }
+    }
+
+    #[test]
+    fn custom_regex_can_span_arbitrary_read_boundaries() {
+        let plan = DetectPlan::new(&[r"(?s)^START.*(final-value)$".into()]).unwrap();
+        let mut data = b"START ".to_vec();
+        data.extend(b"ordinary text\n".repeat(BATCH_BYTES / 14 + 1));
+        data.extend(b"final-value");
+        let obj = Object {
+            oid: "id".into(),
+            kind: "blob".into(),
+            size: data.len() as u64,
+            paths: vec![],
+        };
+        let mut scanner = Scanner::default();
+        scanner.read(&obj, &mut data.as_slice(), &plan).unwrap();
+        scanner.flush(&plan).unwrap();
+        assert_eq!(scanner.hits.len(), 1);
+        assert!(scanner.hits.contains_key("final-value"));
     }
 
     fn token(prefix: &[u8], fill: u8, fill_len: usize) -> Vec<u8> {

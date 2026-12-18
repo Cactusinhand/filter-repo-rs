@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use regex::bytes::Regex;
 
 use super::config::AnalyzeOverrides;
-use super::values::{parse_duration, parse_max_blob_size, parse_timestamp, parse_u64, parse_usize};
+use super::values::{parse_duration, parse_size_bytes, parse_timestamp, parse_u64, parse_usize};
 use super::{guard_debug, valid_ref_argument, CleanupMode, Mode, Options, PruneMode};
 use crate::error::FilterRepoError;
 use crate::pathutil::{normalize_cli_glob_str, normalize_cli_path_str, PathCompatPolicy};
@@ -33,6 +33,7 @@ pub(super) enum Action {
 
 pub(super) struct Arguments {
     pub options: Options,
+    pub explicit_target: bool,
     pub config: Option<PathBuf>,
     pub overrides: AnalyzeOverrides,
     // An omitted flag and an explicit CleanupMode::None have different defaults.
@@ -53,6 +54,7 @@ pub(super) fn parse(
         ..Options::default()
     };
     let mut overrides = AnalyzeOverrides::default();
+    let mut explicit_target = false;
     let mut cleanup = None;
     let mut it = args.into_iter().peekable();
     while let Some(arg) = it.next() {
@@ -95,6 +97,7 @@ pub(super) fn parse(
                 opts.source = PathBuf::from(require_arg_value(&mut it, "--source requires value")?)
             }
             "--target" => {
+                explicit_target = true;
                 opts.target = PathBuf::from(require_arg_value(&mut it, "--target requires value")?)
             }
             "--ref" | "--refs" => {
@@ -225,7 +228,7 @@ pub(super) fn parse(
             }
             "--max-blob-size" => {
                 let v = require_arg_value(&mut it, "--max-blob-size requires BYTES")?;
-                let n = parse_max_blob_size(&v).map_err(|_| {
+                let n = parse_size_bytes(&v).map_err(|_| {
                     FilterRepoError::invalid_options(
                         "--max-blob-size expects an integer number of bytes (optionally suffixed with K, M, or G)",
                     )
@@ -390,6 +393,7 @@ pub(super) fn parse(
     }
     Ok(Action::Run(Box::new(Arguments {
         options: opts,
+        explicit_target,
         config,
         overrides,
         cleanup,

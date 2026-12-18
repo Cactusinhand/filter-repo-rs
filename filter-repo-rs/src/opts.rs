@@ -8,6 +8,7 @@ mod warnings;
 
 pub use cli::parse_args;
 pub use help::{print_help, print_version};
+pub(crate) use values::parse_size_bytes;
 
 use regex::bytes::Regex;
 use std::path::PathBuf;
@@ -252,6 +253,52 @@ impl Options {
     // the CLI parser. Only the default all-refs scope may be full.
     fn is_partial_rewrite(&self) -> bool {
         self.partial || self.refs != ["--all"]
+    }
+
+    // Detection always traverses all reachable local objects. Refusing
+    // selectors here also covers library callers that bypass the CLI.
+    pub(crate) fn validate_detection(&self) -> Result<(), FilterRepoError> {
+        if self.sensitive {
+            return Err(FilterRepoError::invalid_options(
+                "--detect-secrets scans local history only and never fetches remote refs. Use --sensitive separately when rewriting.",
+            ));
+        }
+        if self.backup || self.backup_path.is_some() {
+            return Err(FilterRepoError::invalid_options(
+                "--detect-secrets does not create backups. Use --backup and --backup-path when rewriting.",
+            ));
+        }
+        if self.is_partial_rewrite()
+            || !self.paths.is_empty()
+            || !self.path_globs.is_empty()
+            || !self.path_regexes.is_empty()
+            || !self.path_renames.is_empty()
+            || self.invert_paths
+            || self.no_data
+            || self.max_blob_size.is_some()
+            || self.strip_blobs_with_ids.is_some()
+        {
+            return Err(FilterRepoError::invalid_options(
+                "--detect-secrets scans all reachable local history and cannot be combined with --ref/--refs, --partial, --path filters, path renames or blob filters",
+            ));
+        }
+        if self.mode != Mode::Filter
+            || self.replace_text_file.is_some()
+            || self.replace_message_file.is_some()
+            || self.branch_rename.is_some()
+            || self.tag_rename.is_some()
+            || self.mailmap_file.is_some()
+            || self.author_rewrite_file.is_some()
+            || self.committer_rewrite_file.is_some()
+            || self.email_rewrite_file.is_some()
+            || self.date_shift.is_some()
+            || self.date_set.is_some()
+        {
+            return Err(FilterRepoError::invalid_options(
+                "--detect-secrets scans local history only. Run analysis and history rewrites separately.",
+            ));
+        }
+        Ok(())
     }
 
     // Called both by argument resolution and by direct library users.
