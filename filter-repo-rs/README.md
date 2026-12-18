@@ -20,20 +20,48 @@ Run in an independent full clone. This example counts changes under `data/` in l
 filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 ```
 
-Read the exit status first. On success, stdout contains one JSON object with `status` set to `matched` or `no_match`. On failure, check `stage` and stderr. `counts.matched` counts original file changes before inversion. `counts.selected` counts changes after inversion. Neither predicts how many commit IDs will change.
+Read the exit status first. On success, stdout contains one JSON object with `status` set to `matched` or `no_match`. On failure, check `stage` and stderr. `counts.matched` counts original file changes before inversion. `counts.selected` counts changes after inversion. Neither predicts how many commit IDs will change. In range previews the optional top-level `inherited_path_changes` counts unchanged inherited entries moved or removed. Even `no_match` can change the selected tree. Preview skips import and final verification.
 
 Repeat `--refs` for each revision. Omitting the flag selects all refs. Path matching uses byte prefixes. For an exact file use `--path-regex '^docs/secret\.md$'`.
 
 ## Rewrite safely
 
+The safeguards below describe the current source build. The published 1.1.0 binaries predate the new detection limit setting and recovery record. To try these changes, run `cargo build -p filter-repo-rs --release --locked` at the workspace root and use the resulting executable in a disposable clone.
+
 - Start each job in a new clone. A normal full in-place rewrite removes `origin` and performs cleanup. Partial rewrites stay local and may leave other refs pointing to old history.
 - In this checkout, size and ID filters also remove selected tags that point at a discarded blob. Review the tag count and signature warnings before publishing. Verify an independent backup before using `--force`.
-- Secret detection creates a private draft even in dry-run mode and refuses to overwrite an existing file. Review the draft outside the clone before using it for file and message replacements.
+- Secret detection scans all reachable local history. It rejects ref and path filters. Even with `--dry-run`, it creates a private `detected-secrets.txt` and refuses to overwrite an existing draft. Keep the generated header when reviewing the draft outside the clone so overlapping matches are removed together.
+- Custom patterns use capture group 1 when defined, otherwise the full match. Absent or empty captures, empty matches and values over 4,096 bytes stop the scan without a new draft. Assignment rules check the full value. Rule priority stays consistent across chunks.
+- The scan limit is 128 MiB per object. Exceeding it stops the scan without writing a new draft. If memory permits, retry with a larger limit such as `FRRS_DETECT_MAX_OBJECT_SIZE=256M`. Regex and glob replacements have a separate 500 MiB limit.
 - Filter previews leave rewrite maps and markers untouched. Optional reports use `.git/filter-repo/preview/`.
 - Leave out `--no-data` when using `--replace-text`. Store one full blob ID per line for `--strip-blobs-with-ids`, matching the repository format. Use the same object format for both repositories.
 - Rust callers selecting specific `Options.refs` get a partial rewrite. The default `["--all"]` means a full rewrite unless `partial` is set.
 - Only `--dump-streams` writes raw debug exports. They can contain removed data. Inspect reports, old exports, backups and detection drafts before sharing.
-- Stop on any failure. Some refs may already have changed. There is no automatic rollback or push.
+- In a range, `--replace-text` checks unchanged inherited files that move. With `--sensitive` it checks all retained inherited files. Include the parent history if a rule matches. A selected tag that still exposes removed content stops a sensitive rewrite.
+- Repeat rewrites make a private temporary copy of a previous `commit-map` of 1 MiB or more. Reserve disk space for it. The index is built only for potential message references.
+- Real rewrites update commit and tag messages from the first run. Use full IDs for previously exported commits. Ambiguous abbreviations stay unchanged. A preserved `change-id` must appear once after the committer and contain 1–245 printable ASCII bytes without spaces.
+- Selected Notes, unsupported metadata and unsafe submodule moves stop publication. Excluding Notes retains their original associations.
+- Refs and HEAD are rechecked after checkout, before cleanup and before success. An aborted ref transaction restores the previous `already_ran` marker only after verifying the original state.
+- Stop on any failure. After a failed checkout, the tool attempts recovery only if refs and HEAD still match the proposed rewrite. Later steps can leave partial state. Inspect `filter-repo/recovery.json` in the Git directory and retry in a fresh clone. A completed rewrite archives obsolete optional reports and ref maps under `previous-*/`. The CLI never pushes automatically.
+
+## 中文使用说明
+
+以上说明适用于当前源码版。已发布的 1.1.0 安装包不包含新的检测上限配置和恢复记录。请在项目根目录运行 `cargo build -p filter-repo-rs --release --locked`，然后在独立完整克隆中使用构建出的可执行文件。
+
+- `--detect-secrets` 扫描本地所有可达历史，拒绝按引用或路径筛选。即使带上 `--dry-run`，也会创建私有草稿 `detected-secrets.txt`，不会覆盖已有草稿。请移到克隆外私下审核，并保留头部注释，以完整清除重叠匹配的内容。
+- 自定义正则优先取第一捕获组，未定义捕获组时取整个匹配。捕获组未参与匹配、捕获值或整个匹配为空、匹配值超过 4,096 字节时，扫描停止且不生成新草稿。赋值规则检查完整值，分块读取不改变规则优先级。
+- 检测默认上限为每个对象 128 MiB。超限时停止扫描，不生成新草稿。内存充足时，可设置 `FRRS_DETECT_MAX_OBJECT_SIZE=256M` 后重试。正则和 glob 替换另有 500 MiB 上限。
+- 按范围预演时，可选顶层字段 `inherited_path_changes` 统计被移动或删除的未改动继承条目。即使状态为 `no_match`，实际文件树也可能改变。预演跳过导入和最终校验。
+- 范围改写使用 `--replace-text` 时会检查被移动的未改动继承文件，启用 `--sensitive` 后会检查所有保留的继承文件。命中规则时请将父提交历史纳入范围。若选中的标签仍指向被移除的内容，敏感模式会停止。
+- 若旧 `commit-map` 达到 1 MiB，请预留临时磁盘空间存放私有副本。只有消息中存在可能的提交引用时，工具才建立索引。
+- 从首次正式改写起，工具会更新提交消息和附注标签正文中的提交引用。建议使用已导出提交的完整 ID，歧义短 ID 会原样保留。可保留的 `change-id` 须在 committer 后出现一次，值为 1 至 245 个不含空格的可打印 ASCII 字节。
+- 改写前请验证独立备份。选中 Git Notes、元数据无法保留或子模块路径会失效时，工具会在更新引用前停止。部分改写可能保留旧历史，工具不会自动推送。
+- 检出后、清理前和报告成功前都会复核引用与 HEAD。引用事务中止后，只有确认原状态已恢复，才会还原旧的 `already_ran` 标记。
+- 失败后请停止后续任务。检出失败时，仅当引用和 HEAD 仍与预期结果相符，工具才尝试恢复。后续步骤仍可能留下部分结果。请检查 Git 目录下的 `filter-repo/recovery.json`，在独立克隆中重试。旧的可选报告和引用映射会在不再生成时归档到 `previous-*/`。
+
+[Source guide](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.md) · [源码版中文指南](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.zh-CN.md)
+
+## Version 1.1.0
 
 [Full guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/README.md) · [中文文档](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/README.zh-CN.md) · [Keep the latest data snapshot](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.1.0/filter-repo-rs/examples/keep-latest-data.sh) · [Release notes](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.1.0)
 

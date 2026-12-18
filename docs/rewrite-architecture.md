@@ -101,7 +101,9 @@ in `sanity/checks.rs`, leaving out the path and remote URL.
    stage tracking refs as local branches without changing the source.
    Partial runs never fetch or migrate. Preview skips backup and source staging.
 4. `inventory.rs` checks the effective source refs and peels tag targets in
-   batches. `import.rs` creates a second private bare repository under the
+   batches. Selected Notes refs stop the run because their paths encode
+   original IDs. An explicit scope excluding them preserves the original
+   associations. `import.rs` creates a second private bare repository under the
    target artifact directory. Both staging repositories read existing objects
    via one-way alternates. Fast-import can only update its private refs.
    Preview opens no importer.
@@ -113,15 +115,32 @@ in `sanity/checks.rs`, leaving out the path and remote URL.
 ## Policy inputs and ordering
 
 The [rule loader](../filter-repo-rs/src/rules.rs) reads each replacement file
-once. The previous commit map changes as live marks resolve and stays separate
-from the immutable policies. The original file-based constructors live in
+once. Keep the previous commit map separate from live marks. For maps of
+1 MiB or more the adapter reads the entire file into a private temporary
+snapshot before writes. The stream builds the prior index only if a
+candidate survives replacement and decimal-counter filtering. This trades
+temporary disk space for lower memory on reference-free runs. The stream
+indexes the original commit pairs lazily by their first 16 bits and compares
+the full requested prefix within each bucket. Its cached resolutions apply
+only to the current import. The original file-based constructors live in
 `filter-repo-rs`. Core policies accept bytes or readers.
 
 - Commit and annotated tag messages use the same `MessagePolicy`. Literal
   replacements precede regex replacements and short-hash remapping. A full
   ID wins over an abbreviated match. Ambiguous prefixes are left alone.
-  Register live marks immediately but query the importer only when a message
-  can use a unique mapping. Resolve it before framing the message or tag.
+  Start tracking even without a previous map. Follow a previous mapping into
+  the current import when its destination has already been exported. Check
+  abbreviations of at least seven digits against the source using one lazy
+  `git cat-file --batch-check` process and an 8,192-entry cache. This catches
+  collisions with objects exported later. Only a historical mapping may
+  resolve an abbreviation missing from the source. Bare decimal counters
+  require an explicit commit cue or the matching full ID. Forward references
+  may remain unchanged. Query the live importer only for a matching mark,
+  before framing the message or tag.
+  Preserve the byte ranges and target marks of live references, including
+  cached lookups, so a later metadata correction can repair exactly those
+  ranges. LF and CRLF delimit rules. Sensitive runs accept a leading UTF-8
+  BOM and reject UTF-16 and UTF-32 byte order marks.
 - `ObjectFormat` recognizes SHA-1 and SHA-256. ID lists use the source's
   full width. Large sorted ID tables spill to a private file. A two-byte
   prefix index bounds the search without approximating matches.
@@ -135,15 +154,36 @@ from the immutable policies. The original file-based constructors live in
   lookup before data transfer to avoid repacking unchanged objects.
 - Large literal replacements use ordered passes over private spools with an
   8 MiB in-memory threshold and a per-pass limit of the larger of 500 MiB or
-  four times the input length. Regex and glob replacements, inline data and
-  messages retain the 500 MiB buffer limit. Dropped blobs are fully consumed.
+  four times the input length. When an Aho-Corasick index is available, each
+  pass observes its output to find the next matching rule in file order,
+  including newly formed matches spanning writes. After 1,024 dense hits,
+  resume ordinary ordered passes at the next remaining rule. Patterns of
+  1 KiB or more use a contiguous NFA to avoid long DFA build times.
+  The mutable public compatibility API checks its current rule keys before
+  using a cached index and respects replacement changes. A generated detection
+  draft uses `redact-overlaps-v1` to merge overlapping regions in a single
+  pass. Arbitrary ordered rules keep their cascading behavior. Regex and
+  glob replacements, inline data and messages retain the 500 MiB buffer
+  limit. Dropped blobs are fully consumed.
 - `path_guard.rs` in core checks ownership on the actual first-parent tree.
   A reversible log and a bounded set of recent tips avoid copying all paths
-  per commit. The Git adapter supplies paths of external range parents.
+  per commit. The Git adapter supplies paths, modes and IDs of external
+  range parents. Project their unchanged paths exactly once at each boundary
+  and honor explicit changes in that commit. Preserve unmodified Unix path
+  bytes and quote them only when emitting a Git command. Include Windows
+  compatibility events for untouched inherited entries. For replacement rules,
+  deduplicate inherited blob IDs and check moved files, or all retained files
+  in sensitive mode, via a checked batch reader. A match stops before
+  publication and requires including the parent history. A gitlink move
+  or a selector splitting it from `.gitmodules` is rejected before ref
+  publication. User edits to the configuration text still require review.
 - `tagged_blobs.rs` reconciles direct blob targets omitted by Git. Selected
   light and annotated tags on discarded blobs are retired in the same batch.
   A replacement uses the new blob mark. Hidden nested annotations never
-  introduce extra refs. Unsupported tree targets abort the operation.
+  introduce extra refs. Unsupported tree targets abort the operation. If
+  a path filter encounters content pinned by a selected tag, ordinary runs
+  warn and sensitive runs require proof that the original is no longer
+  reachable. An ID rule can explicitly retire all selected tags on that blob.
 - The size adapter uses a sorted binary index of up to 30 MiB. Misses
   use one persistent `git cat-file` process with a separate 8,192-entry
   cache. If prefetch fails, its
@@ -159,6 +199,22 @@ from the immutable policies. The original file-based constructors live in
 
 ## Post-import order
 
+Before publication, read all original commit headers and messages with one
+buffered `git cat-file` process. Check exact lengths and IDs in export order,
+including pruned commits. Check the headers and payloads of selected
+annotations as well. NUL bytes and unsupported headers stop publication.
+Signature and `mergetag` removal emits a warning. Surviving single-line
+`change-id` headers are restored in the private import using marked tags.
+Accept one value after the committer with 1–245 non-space ASCII graphic bytes.
+Record ordered parent marks after pruning, raw external edges, aliases,
+message byte ranges, nested annotation targets and private tips. During
+repair, validate each link against the staged bytes and translate by mark.
+Independent commits can share a temporary Git object. A raw external parent
+keeps its ID even if a mark points to that exact object. Inconsistent links
+stop publication. Git checks the corrected SHA-1 or SHA-256 pack with
+`index-pack --strict`.
+Raw debug streams precede these corrections.
+
 1. Read only the new private marks file. Validate widths, uniqueness and
    required marks. The compact commit map shares this index. Pruned commits
    map to the zero ID of the correct width.
@@ -171,18 +227,39 @@ from the immutable policies. The original file-based constructors live in
    reports privately and check known output and lock failures.
 3. Check reachable objects for sensitive rewrites and blob exclusions.
    Include the requested ID list even if the stream contains no matching
-   modification. Recheck proposed checkout paths against ignored and
-   untracked files, including new backups. Recheck target refs and HEAD.
+   modification. With a range, size limit and replacements, check excluded
+   parent history separately so new replacement bytes may grow. Recheck
+   proposed checkout paths against ignored and untracked files, including
+   new backups. Case-insensitive comparisons use full Unicode folding and
+   account for normalization. Recheck target refs and HEAD.
 4. Make the required objects available in the target and submit all direct
    ref edits, including tracking-ref retirement, in one `update-ref --stdin`
-   transaction with expected old IDs. Update symbolic HEAD separately when
-   necessary. If that command fails, attempt to restore the original refs
-   and aliases. Read the published state back before replacing marks and maps.
-5. Reset the worktree when requested, publish reports, and remove origin only
+   transaction with expected old IDs. First claim `recovery.json` exclusively
+   with the original and proposed refs and HEAD, then move any prior success
+   marker to private staging. Update symbolic HEAD separately when necessary.
+   If that command fails, attempt to restore the original refs and aliases.
+   Restore the staged marker with its original timestamp only after verifying
+   the aborted transaction left the original state intact. Never overwrite a
+   concurrent marker. Read back refs and HEAD after checkout.
+5. Reset the worktree when requested. Publish marks, maps and reports only
+   after a successful checkout. Move obsolete regular optional reports and
+   ref maps into private `previous-*` directories. Remove origin only
    for full, non-sensitive, in-place rewrites. The CLI enables automatic
    reflog expiration and GC only for full in-place runs. Explicit
    `--cleanup=none` disables both. Neither the whole operation nor the set
    of individual artifact renames is a single atomic filesystem transaction.
+6. Check refs and HEAD before removing origin and around irreversible
+   cleanup steps. Recheck required object exclusions in the published
+   repository, verify the final refs and HEAD and check the snapshot again
+   before recording success. Drift stops the rewrite and preserves the
+   recovery record. Publish the success timestamp and remove the recovery
+   record. A pending record takes precedence over a timestamp.
+
+Fast-export and fast-import use a 32 MiB pack window and a 192 MiB mapping
+budget when the caller has configured neither setting. GC additionally
+defaults to at most four threads and a 32 MiB delta search window per thread.
+These defaults only affect the Git child processes. Configured values take
+precedence. Total process memory still depends on the repository and Git.
 
 ## Failure and preview semantics
 
@@ -197,16 +274,27 @@ color choices live in `preflight_output.rs`.
 Validate rule files, debug permissions and export capabilities before opening
 any dump file. Only `--dump-streams` enables raw dumps. A preview has no
 importer. It returns empty maps and zero rewritten refs and only runs the
-report stage in the preview directory. It never reads or replaces the real
-rewrite's marks or maps.
+report stage in the preview directory. It leaves the real rewrite's maps,
+marks and success marker untouched. Version 1 counts
+exported path changes only. The optional top-level `inherited_path_changes`
+counts additional inherited entries moved or removed at range boundaries
+and is omitted at zero. A `no_match` result does not guarantee an unchanged tree.
 
 Real Git exports must end with `done`. Emit pending lightweight commit tag
 resets first. A test stream without the done feature can end at EOF. Flush the
 original dump, finish the session, then flush the filtered dump. A broken
 import pipe is reported by the session so the importer exit status takes
 precedence over a stopped exporter. A parser or I/O error drops the unfinished
-session, which stops and reaps the children. Failure stops later stages;
-it does not roll back changes Git has already made.
+session, which stops and reaps the children. Failure stops later stages.
+If checkout fails and the proposed snapshot still matches, reverse the ref
+transaction with expected IDs and restore the original symbolic HEAD. For
+a guarded, non-forced checkout, verify the original index before asking
+`checkout-index` to recreate missing files without overwriting existing
+ones. Never repeat a forced reset during recovery. A concurrent change,
+crash or later failure can leave partial state. Check the exit status and
+inspect the private `recovery.json` record, `git show-ref --head` and
+`git status` before attempting recovery. The record can outlive the original
+objects after pruning, so retain a separate verified backup.
 
 ## Analyze and Detect
 
@@ -226,9 +314,19 @@ session. `inspection.rs` defines their shared read-only contracts.
   blob bytes and commit and tag messages in batches of up to 256 payloads
   or 8 MiB, processing a larger payload on its own. Anonymous files hold
   object IDs and paths between the three streaming Git queries. Incomplete
-  input, an object over 128 MiB, invalid captures and match limit overruns
-  stop detection without publishing a draft. The internal
-  `DetectionReport` preserves the first location per value, sorted by value.
+  input, an object over the configured budget, invalid captures and match
+  limit overruns stop detection without publishing a draft. The budget
+  defaults to 128 MiB per reachable blob, commit or tag, including headers.
+  `FRRS_DETECT_MAX_OBJECT_SIZE` accepts positive bytes or a K, M or G suffix.
+  For large objects, built-in patterns can use 1 MiB reads split only at
+  safe boundaries. A custom regex or an unsplittable payload can still
+  require a whole-object buffer. Scan scope always covers all reachable
+  local history. Reject conflicting selectors before writing. Check complete
+  assignment values against the 4,096-byte limit. A custom expression with a
+  capture group must return a nonempty first group on every match. Otherwise
+  use the nonempty full match. The internal `DetectionReport` preserves the
+  first object per value and the earliest applicable rule within that object,
+  even across chunks. Sort results by value.
   Only `detect::run` invokes `detection_output.rs` to write the draft in the
   source repository, including in dry-run mode. It refuses existing files,
   links and tracked output paths, even if the tracked file was deleted locally.
@@ -278,6 +376,7 @@ cargo test -p filter-repo-rs --lib -- inspection_tests git_reader::tests git_ins
 cargo test -p filter-repo-rs --test analyze --test detect_secrets -- --test-threads=1
 cargo test -p filter-repo-rs --test history_integrity --test nested_tags --test ref_safety --test path_safety --test object_reachability --test large_payload --test signature_policy -- --test-threads=1
 cargo test -p filter-repo-rs --test architecture --test rewrite_golden --test preview --test finalize_failures -- --test-threads=1
+cargo test -p filter-repo-rs --test metadata_integrity --test range_paths --test rule_preparation -- --test-threads=1
 ```
 
 The in-memory tests exercise the same application and stream processor as

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Range previews include `inherited_path_changes` when the selected tree inherits files that move or disappear without an exported change. Existing status and count definitions are unchanged.
+
+- Set `FRRS_DETECT_MAX_OBJECT_SIZE` to adjust the default 128 MiB limit per scanned object. A scan that exceeds the limit stops without writing a new draft.
+- Record original and proposed refs and HEAD in `filter-repo/recovery.json` during publication. A pending record blocks further rewrites, including with `--force`.
+
 ### Fixed
 
 - Preflight stops when required Git checks fail or their responses are malformed. It preserves whitespace-only filenames and skips worktree file checks in bare repositories.
@@ -22,11 +29,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fetch full sensitive rewrites in isolation. Partial rewrites stay local. Full rewrites into a separate target preserve the source and skip automatic cleanup. Honor explicit `--cleanup=none`.
 - Apply size, ID and text rules to direct blob tags. Count removed tags in reports and reject unsupported tree targets.
 - Verify self-contained backup bundles and prevent overwrites. Protect detection drafts, scan binary data and commit and tag messages, and fail on incomplete scans.
+- Check Unicode filename aliases before checkout to protect ignored files and backup bundles. Apply path rules to inherited files at range boundaries and verify original sizes even when replacing text.
+- Reject filters that would silently change the expected scope of secret detection. Redact overlapping matches together in generated drafts, accept CRLF rules and handle rule file byte order marks in sensitive mode.
+- Restore parent edges, annotation targets, messages and refs by import mark even when independent commits have identical intermediate bytes. Retain raw external parents and custom refs. Update references to earlier commits on first and repeated rewrites while preserving ambiguous short IDs and ordinary decimal counters.
+- Preserve untouched Unix filenames byte for byte. Include inherited changes in Windows compatibility reports and protect skipped paths pinned by tags. Sensitive range rewrites check retained inherited files for replacement matches.
+- Check complete assignment values, reject missing and empty captures and keep detection priorities independent of chunk boundaries. Honor edits to public replacement pairs, including generated drafts.
+- Verify refs and HEAD after checkout and around cleanup, then recheck required exclusions in the published history. Restore the previous confirmation marker after a verified aborted ref transaction.
+- Preserve supported single-line `change-id` headers. Stop before updating refs if selected Git Notes, unsupported metadata or unsafe submodule moves would lose information. Reject sensitive path removal when a selected tag still exposes the original content.
+- Attempt to restore refs and HEAD after a failed checkout only when they still match the rewrite. Archive obsolete reports and ref maps under `previous-*/` and check for hard-linked outputs before updating refs.
 
 ### Performance
 
+- Snapshot previous commit maps of 1 MiB or more in temporary storage and build the index only when a message contains a possible commit reference.
+- Bound the search for the next matching literal rule on dense inputs. Avoid expensive DFA construction for rules with long repeated prefixes.
 - Reuse blob IDs for eligible in-place rewrites. Stream large blob data and literal replacements. Batch ref and size checks, resolve short hashes on demand and share compact mark storage.
 - Add a reproducible benchmark that checks the full commit graph, each tree and all refs, with an optional million-commit run.
+- Skip unnecessary passes over large blobs while preserving ordered literal replacements. Scan large objects in chunks when the built-in patterns can split safely. Reduce Git memory use with temporary pack settings that respect explicit user configuration.
 
 ## [1.1.0] - 2026-12-13
 

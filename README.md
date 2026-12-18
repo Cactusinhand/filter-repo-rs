@@ -36,6 +36,7 @@ filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 
 - `scope.refs` lists export arguments. `scope.effective_refs` includes refs observed in the local export and selected direct blob tags before renaming. Preview skips fetching and remote-tracking ref migration. Repeat `--refs REF` or `--ref REF` once per revision. Explicit refs replace the default `--all` and imply partial mode. If your script requires refs, reject an empty list **before** building the command. Omitting every ref flag selects all refs.
 - `counts.total` counts file changes in the export, including deletions and repeated changes across commits. A copy or rename record counts once if either path matches. `counts.matched` is measured before inversion, `counts.selected` after inversion, both before renaming and blob filtering. With no path selectors all changes count as matches. These counts do not predict changed commit IDs. `--analyze-json` still reports repository health.
+- In a range rewrite, also check the optional top-level `inherited_path_changes` field in the current source build. It counts inherited entries moved or removed without an exported change for that path. A missing field means zero in this build. Even `no_match` can change the selected tree. Preview skips import and final verification.
 - `--path docs/secret.md` uses a byte prefix and also matches `docs/secret.md.bak`. Use the anchored regex above for a single file. Use a trailing slash for a directory.
 
 For example, if 6 of 7 file changes are under `data/`, the command above reports `matched` with `counts.matched = 6` and `counts.selected = 1`. If the directory is absent, inversion selects all 7 changes. Check `status` before starting a rewrite.
@@ -72,18 +73,36 @@ filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 
 ### Detect Potential Secrets Automatically
 
-```sh
-# Scan reachable history for potential secrets
-filter-repo-rs --detect-secrets --dry-run
+Detection scans file contents, commit messages and annotated tag messages across **all reachable local history**. It never fetches remote refs. In the [current source build](#build-from-source), detection rejects ref, path and blob filters, a separate target, backup options and `--sensitive`.
 
-# Alternatively, include custom patterns on that first run
+Choose **one** scan. Even with `--dry-run`, a successful scan creates a private `detected-secrets.txt` file in the source repository. The tool refuses to overwrite a draft or write to a tracked path.
+
+```sh
+# Use the built-in patterns
+filter-repo-rs --detect-secrets --dry-run
+```
+
+Or add custom patterns to the same scan.
+
+```sh
 filter-repo-rs --detect-secrets \
   --detect-pattern 'ZZZ-CUSTOM-SECRET-[0-9]{4}' \
   --detect-pattern 'my_internal_token_[A-Za-z0-9_-]{16,}' \
   --dry-run
+```
 
-# Detection writes detected-secrets.txt even with --dry-run. It may contain secrets.
-# Review it privately and move it outside the clone before rewriting.
+For a custom regex, the scanner takes capture group 1 if defined, otherwise the entire match. A missing or empty capture, an empty match or a value longer than 4,096 bytes stops the scan without a new draft. Built-in assignment rules check the complete value. If several rules find the same value in one object, the first rule in detection order wins across read boundaries.
+
+**If the scan stops at the size limit**, no new draft is written. The default is 128 MiB per blob, commit or annotated tag. Commit and tag headers count toward that limit. In the current source build, set `FRRS_DETECT_MAX_OBJECT_SIZE` to a positive byte count or use a `K`, `M` or `G` suffix. Custom patterns or data without safe split points may require buffering the entire object. If memory permits, retry with the same patterns and a larger limit.
+
+```sh
+# Retry the built-in scan with a 256 MiB limit for this command only
+FRRS_DETECT_MAX_OBJECT_SIZE=256M filter-repo-rs --detect-secrets --dry-run
+```
+
+The draft may contain live secrets. Review it privately, keep the generated header so overlapping matches are removed together, and move it outside the clone. After reviewing both file and message rules, run the rewrite separately.
+
+```sh
 filter-repo-rs --replace-text ../detected-secrets.txt \
   --replace-message ../detected-secrets.txt --sensitive --write-report
 ```
@@ -147,16 +166,25 @@ Note: `--mailmap` takes precedence. If `--mailmap` is provided, `--author-rewrit
 
 ### Reliability changes in the current checkout
 
-These changes are unreleased. Build from this checkout to use them.
+These changes are unreleased. [Build from this checkout](#build-from-source) to use them. The published 1.1.0 binaries predate these changes.
 
 - The CLI and `filter_repo_rs::run(&Options)` reject `--no-data` with `--replace-text`, including during preview. Leave out `--no-data` when replacing file contents.
 - A failed safety check or unreadable rule file stops the run before backup, fetch or ref migration. A relative `--backup-path` is resolved from the source repository.
 - In Rust, setting `Options.refs` to specific revisions implies partial mode. The default `["--all"]` selects a full rewrite. Set `partial = true` to reproduce an explicit CLI `--refs --all`. Partial rewrites stay local even with `--sensitive`. Only a full sensitive rewrite fetches into an isolated repository, unless `--no-fetch` is set. A conflict with a local tag or a divergent branch stops the rewrite.
-- A rename preserves separate roots, ordered merge parents and existing empty commits under automatic pruning. Ambiguous path and ref destinations, untracked or ignored checkout collisions and incomplete imports stop publication, including with `--force`. Forced resets can still discard tracked edits.
+- A rename preserves separate roots, ordered merge parents and existing empty commits under automatic pruning. Before updating refs, the tool checks whether checkout would overwrite untracked files, ignored files or a new backup bundle. On case-insensitive volumes it also checks equivalent Unicode names. These collisions, ambiguous path or ref destinations and incomplete imports stop the rewrite even with `--force`. A forced reset can still discard tracked edits.
 - Size and ID filters also remove selected tags that point directly or indirectly to a removed blob. Review the warning and `summary.blob_tags_removed` in JSON when present. A text replacement redirects blob tags to the new content. A path selector alone cannot identify a path for a directly tagged blob. Selected tree tags are rejected.
-- In-place path and metadata rewrites reuse existing blob IDs automatically when payloads are unnecessary. Reports and stream dumps retain their original export behavior. Large blobs can be copied, discarded or rewritten using ordered literal rules without buffering the entire file. Regex and glob replacements require a buffered object of at most 500 MiB.
-- Detection scans reachable blob bytes and commit and annotated-tag messages. It creates a private draft once, including in dry-run mode. A pre-existing draft, a tracked output path, incomplete history, an unrepresentable rule or a scanned object over 128 MiB stops the scan. Draft limits are 100,000 distinct values, 4,096 bytes per value and 32 MiB of matches. Keep the draft private and review both rule types before use.
-- Rewrites can strip commit and tag signatures. Check stderr, preserve the original signed history separately and arrange any required re-signing after verification.
+- [Secret detection](#detect-potential-secrets-automatically) stops on incomplete history, an unrepresentable rule or a size limit violation. Draft limits are 100,000 distinct values, 4,096 bytes per value and 32 MiB of matches.
+- Use a separate file for ordered custom replacements. File and message rules accept LF and CRLF. Sensitive mode recognizes a leading UTF-8 BOM and rejects UTF-16 and UTF-32 BOMs.
+- Range rewrites apply path rules to inherited files at the boundary. Excluded parents keep their history. A size check includes inherited originals even with text replacements. The tool preserves valid Unix names, including tabs and newlines, unless a rule changes them. On Windows the path report includes inherited entries skipped or sanitized. In sensitive mode, a selected tag that still exposes removed content stops the rewrite. Review that tag and use an ID or content rule where appropriate.
+- Rewrites can strip commit and tag signatures and embedded merge tags. Check stderr, preserve the original signed history separately and arrange any required re-signing after verification.
+
+### Large repositories
+
+In-place path and metadata rewrites reuse existing blob IDs when the contents are unnecessary. Reports and stream dumps retain their original export behavior. The tool streams large blobs and skips literal rules that cannot match the current content. It preserves rule order, including matches introduced by earlier replacements. Regex and glob replacements buffer the entire object and have a separate 500 MiB limit. Raising `FRRS_DETECT_MAX_OBJECT_SIZE` only affects detection.
+
+When repeating a rewrite, allow temporary disk space for a private copy of the previous `commit-map` if it is at least 1 MiB. The tool reads the file before making changes and builds the in-memory index only if a message contains a possible commit reference.
+
+To reduce peak memory, the source build passes temporary defaults to Git. Export, import and garbage collection use `core.packedGitWindowSize=32m` and `core.packedGitLimit=192m` when neither setting is configured. During GC, the defaults are at most four packing threads and `pack.windowMemory=32m` per thread. Explicit Git settings take precedence. These defaults do not change your Git configuration or cap total process memory.
 
 See [the architecture and failure boundaries](docs/rewrite-architecture.md) and [the history verifier](scripts/README_PERF.md) for the checks used on large repositories.
 
@@ -172,7 +200,9 @@ git --version
 filter-repo-rs --version
 ```
 
-To build from a checkout, run the following at the workspace root.
+### Build from source
+
+Run these commands at the workspace root. To try the unreleased changes in a disposable clone, use the absolute path to the resulting binary in place of `filter-repo-rs` in the examples.
 
 ```sh
 cargo build -p filter-repo-rs --release --locked
@@ -351,13 +381,19 @@ git -C restored-repo.git fsck --full
 
 Use an independent, complete clone per job. A normal full in-place rewrite removes `origin` and the CLI expires reflogs and runs GC by default. Explicit `--cleanup=none` skips both cleanup steps. Partial and separate-target rewrites skip automatic cleanup and preserve `origin`. Unselected refs, other clones, remote repositories, backups and retained reflogs can still expose old history. The CLI never pushes automatically.
 
-Real rewrites retain safety checks. When an old marker requires confirmation, redirected or closed stdin fails promptly. Python git-filter-repo's marker format requires a fresh clone or investigation. A failed required step returns nonzero and can leave refs or the worktree partially updated. Stop the job and inspect the clone before continuing. There is no automatic rollback.
+Real rewrites retain safety checks. When an old marker requires confirmation, redirected or closed stdin fails promptly. Python git-filter-repo's marker format requires a fresh clone or investigation.
+
+The tool rechecks refs and HEAD after checkout, before cleanup and before reporting success. It also checks the published history for required object exclusions. If another process changes refs, the tool stops and leaves the recovery record for inspection. An aborted ref transaction restores the previous `already_ran` timestamp only after verifying the original state.
+
+**Stop on any failure.** If checkout fails, the tool attempts to restore refs and HEAD only while they still match the proposed rewrite. With safety checks enabled it can recreate missing tracked files from the original index. Later failures, such as a failed GC, can leave partial results. If `recovery.json` exists, confirm that no rewrite is running, inspect `git status`, `git show-ref --head` and the record, and retry in an independent clone. Even `--force` cannot overwrite a pending record.
 
 Real runs use `.git/filter-repo/`. Filter previews write optional reports under `.git/filter-repo/preview/` and leave existing rewrite files untouched.
 
 - `commit-map` — old → new commit mapping. A pruned commit maps to an all-zero ID of the same width in the current checkout.
 - `ref-map` — old → new reference mapping
 - `already_ran` — marker written after a successful rewrite
+- `recovery.json` — private record of the original and proposed refs and HEAD. The tool creates it before updating refs, records the failed stage when possible and removes it on success. It contains no object bodies and cannot replace a backup.
+- `previous-*/` — private archive of optional reports and `ref-map` from earlier runs when the current rewrite no longer produces them
 - `report.txt` or `report.json` — optional summary with sample paths
 - `windows-path-report.txt` — Windows path compatibility details (written automatically when paths are sanitized/skipped)
 
@@ -365,6 +401,10 @@ Real runs use `.git/filter-repo/`. Filter previews write optional reports under 
 
 ## Limitations
 
+- Selected Git Notes, NUL-containing messages and unsupported object headers stop the rewrite before ref updates. Excluding Notes with `--ref` leaves them associated with the original IDs. Migrate those associations separately. With Git tag marks enabled, the tool preserves one `change-id` line after the committer on each surviving commit. The value must contain 1–245 printable ASCII bytes without spaces. Debug exports precede this correction.
+- Real rewrites update references to previously exported commits in commit and annotated tag messages from the first run. The tool also consults the preceding commit map. Use full IDs for reliability. Short IDs need at least seven hex digits and an unambiguous match. Plain decimal counters stay unchanged unless the text identifies a commit or pairs the number with its full ID. Forward references and IDs outside the available mappings can remain unchanged.
+- Keep gitlinks and `.gitmodules` at their original paths or exclude both. An unsafe submodule move stops the rewrite. Review any text edits to `.gitmodules` and run `git submodule status` after rewriting.
+- With `--replace-text`, the tool checks unchanged inherited files that move. With `--sensitive`, it checks every retained inherited file, even under its original name. If a rule matches, include the parent history and retry. A partial rewrite cannot remove content from excluded ancestors.
 - Merge simplification still being optimized for complex topologies
 - No incremental processing (`--state-branch`) yet
 - `--path-compat-policy` currently applies only when running on Windows hosts

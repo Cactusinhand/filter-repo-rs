@@ -11,9 +11,9 @@ Layout
 - `backup.rs` — bundle scope, source and target separation, and failures before migration (see Windows note)
 - `blobs.rs` — core max-blob-size checks
 - `blobs_more.rs` — object size limits, partial inventory, fallback, malformed responses and child exit status
-- `detect_secrets.rs` — draft output, custom rules, concurrent pipe handling and interrupted scans
+- `detect_secrets.rs` — draft output, complete assignment values, empty or missing captures, concurrent pipe handling and interrupted scans
 - `errors.rs` — invalid inputs and graceful error handling
-- `finalize_failures.rs` — Git and artifact failures, worktree state and skipped cleanup
+- `finalize_failures.rs` — Git and artifact failures, restoration of prior confirmation markers, post-checkout ref drift and skipped cleanup
 - `history_integrity.rs` — independent roots, empty commits, incomplete streams, concurrent edits and ref transaction failures
 - `large_payload.rs` — streamed replacements, discarded payload framing and packed-object reuse
 - `keep_latest_data.rs` — isolated POSIX snapshot script and tree verification
@@ -21,6 +21,7 @@ Layout
 - `maps.rs` — commit-map and ref-map content
 - `memory.rs` — memory-related stress and repeated operations
 - `messages.rs` — commit/tag message rewriting and short-hash remapping
+- `metadata_integrity.rs` — omitted headers, ordered parent edges, identical intermediate objects, custom refs, ambiguous short IDs and repeated rewrites
 - `merge.rs` — merge/parent deduplication when branches are pruned
 - `multi_feature.rs` — combined flags (paths/renames/size/invert) interactions
 - `nested_tags.rs` — annotated tag chains, aliases, original names and direct object targets
@@ -28,6 +29,7 @@ Layout
 - `object_format.rs` — SHA-1 and SHA-256 detection, filters, maps, messages and format mismatches
 - `object_reachability.rs` — direct blob tags, unselected history and post-filter reachability
 - `path_safety.rs` — path ownership across branches, checkout and backup collisions
+- `range_paths.rs` — inherited paths and replacement checks, raw Unix names, Windows policy counts and pinned blob tags
 - `ref_safety.rs` — destination conflicts, staged fetches and preserving unrelated refs
 - `signature_policy.rs` — signature warnings in previews and real rewrites
 - `paths.rs` — path selection, globs, regex, quoting behavior
