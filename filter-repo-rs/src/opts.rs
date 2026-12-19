@@ -248,6 +248,29 @@ fn validate_options(opts: &Options) -> Result<(), FilterRepoError> {
     Ok(())
 }
 
+fn normalize_library_path(path: &[u8], allow_empty: bool) -> Result<Vec<u8>, &'static str> {
+    if path.is_empty() {
+        return allow_empty.then(Vec::new).ok_or("path cannot be empty");
+    }
+    if path.starts_with(b"/")
+        || path.starts_with(b"\\\\")
+        || (path.len() >= 2 && path[1] == b':' && path[0].is_ascii_alphabetic())
+    {
+        return Err("absolute paths are not allowed");
+    }
+    let normalized = path
+        .iter()
+        .map(|&byte| if byte == b'\\' { b'/' } else { byte })
+        .collect::<Vec<_>>();
+    if normalized
+        .split(|&byte| byte == b'/')
+        .any(|part| part == b"." || part == b"..")
+    {
+        return Err("'.' and '..' path segments are not allowed");
+    }
+    Ok(normalized)
+}
+
 impl Options {
     // Direct library callers can select revisions without going through
     // the CLI parser. Only the default all-refs scope may be full.
@@ -345,6 +368,39 @@ impl Options {
         }
     }
 
+    fn normalized_path_policy(&self) -> Result<PathPolicy, FilterRepoError> {
+        let normalize = |value: &[u8], allow_empty: bool, flag: &str| {
+            normalize_library_path(value, allow_empty).map_err(|reason| {
+                FilterRepoError::invalid_options(format!(
+                    "invalid {flag} path '{}': {reason}",
+                    String::from_utf8_lossy(value)
+                ))
+            })
+        };
+        let mut policy = self.path_policy();
+        policy.paths = self
+            .paths
+            .iter()
+            .map(|path| normalize(path, false, "--path"))
+            .collect::<Result<_, _>>()?;
+        policy.path_globs = self
+            .path_globs
+            .iter()
+            .map(|path| normalize(path, false, "--path-glob"))
+            .collect::<Result<_, _>>()?;
+        policy.path_renames = self
+            .path_renames
+            .iter()
+            .map(|(old, new)| {
+                Ok((
+                    normalize(old, true, "--path-rename")?,
+                    normalize(new, true, "--path-rename")?,
+                ))
+            })
+            .collect::<Result<_, FilterRepoError>>()?;
+        Ok(policy)
+    }
+
     pub(crate) fn safety_policy(&self) -> SafetyPolicy {
         SafetyPolicy {
             force: self.force,
@@ -392,7 +448,7 @@ impl Options {
                 sensitive: self.sensitive,
                 no_fetch: self.no_fetch,
             },
-            path_policy: self.path_policy(),
+            path_policy: self.normalized_path_policy()?,
             safety_policy: self.safety_policy(),
             output_policy: OutputPolicy {
                 quiet: self.quiet,
@@ -525,6 +581,29 @@ mod tests {
         );
         assert!(plan.safety_policy.dry_run);
         assert!(plan.safety_policy.force);
+    }
+
+    #[test]
+    fn library_paths_use_the_same_repository_relative_contract_as_cli() {
+        for path in [
+            b"./keep".as_slice(),
+            b"/keep".as_slice(),
+            b"dir/../keep".as_slice(),
+        ] {
+            let opts = Options {
+                paths: vec![path.to_vec()],
+                ..Default::default()
+            };
+            assert!(opts.to_rewrite_plan().is_err(), "{path:?}");
+        }
+        let opts = Options {
+            paths: vec![b"dir\\second".to_vec()],
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.to_rewrite_plan().unwrap().path_policy.paths,
+            vec![b"dir/second".to_vec()]
+        );
     }
 
     #[test]

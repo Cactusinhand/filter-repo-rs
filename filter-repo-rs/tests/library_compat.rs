@@ -1,4 +1,6 @@
 //! Public calls that must keep working when the engine lives in another crate.
+mod common;
+
 use filter_repo_rs::commit::{self, AuthorRewriter, MailmapRewriter};
 use filter_repo_rs::filechange::{handle_file_change_line, HandleFileChangeOutcome};
 use filter_repo_rs::message::{blob_regex, msg_regex, MessageReplacer, ShortHashMapper};
@@ -25,6 +27,41 @@ fn compatibility_entry_points_accept_original_types() {
         false,
         &opts
     ));
+}
+
+#[test]
+fn library_run_rejects_non_repository_relative_paths_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    assert_eq!(common::run_git(repo, &["init", "-q"]).0, 0);
+    assert_eq!(common::run_git(repo, &["config", "user.name", "Test"]).0, 0);
+    assert_eq!(
+        common::run_git(repo, &["config", "user.email", "test@example.invalid"]).0,
+        0
+    );
+    std::fs::write(repo.join("keep"), "content\n").unwrap();
+    assert_eq!(common::run_git(repo, &["add", "."]).0, 0);
+    assert_eq!(common::run_git(repo, &["commit", "-qm", "seed"]).0, 0);
+    let before = common::run_git(repo, &["show-ref", "--head"]).1;
+    for path in [
+        b"./keep".as_slice(),
+        b"/keep".as_slice(),
+        b"dir/../keep".as_slice(),
+    ] {
+        let opts = Options {
+            source: repo.to_path_buf(),
+            target: repo.to_path_buf(),
+            paths: vec![path.to_vec()],
+            quiet: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            filter_repo_rs::run(&opts),
+            Err(filter_repo_rs::FilterRepoError::InvalidOptions(_))
+        ));
+        assert_eq!(common::run_git(repo, &["show-ref", "--head"]).1, before);
+        assert!(!repo.join(".git/filter-repo/already_ran").exists());
+    }
 }
 
 #[test]
