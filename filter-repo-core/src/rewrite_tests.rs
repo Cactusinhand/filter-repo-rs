@@ -6,7 +6,7 @@ use std::rc::Rc;
 use crate::application::execute;
 use crate::plan::{
     CleanupPolicy, CommitMap, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewritePlan,
-    RewriteResult, TargetMarks,
+    RewriteResult, RewriteWarning, TargetMarks,
 };
 use crate::ports::*;
 use crate::refs::DomainError;
@@ -954,7 +954,7 @@ fn sensitive_fetch_requires_full_scope_origin_and_fetch_enabled() {
         plan.scope.partial = partial;
         plan.output_policy.quiet = true;
         plan.safety_policy.backup = true;
-        run_with_repository(&memory, plan).unwrap();
+        let result = run_with_repository(&memory, plan).unwrap();
         let mut calls = memory.stages.take();
         if partial {
             assert_eq!(calls.remove(1), "partial_notice");
@@ -964,6 +964,12 @@ fn sensitive_fetch_requires_full_scope_origin_and_fetch_enabled() {
         assert_eq!(&calls[3..prepare], expected);
         assert!(!calls.contains(&"origin"));
         assert!(calls.ends_with(&["report", "gc", "marker"]));
+        if partial {
+            assert!(result.warnings.contains(&RewriteWarning::PartialSensitive));
+        }
+        if missing_origin {
+            assert!(result.warnings.contains(&RewriteWarning::MissingOrigin));
+        }
     }
 }
 

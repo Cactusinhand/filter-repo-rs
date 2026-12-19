@@ -4,7 +4,8 @@
 use std::io;
 
 use crate::plan::{
-    CleanupPolicy, RefChanges, RefSnapshot, RefUpdates, RewritePlan, RewriteResult, TargetMarks,
+    CleanupPolicy, RefChanges, RefSnapshot, RefUpdates, RewritePlan, RewriteResult, RewriteWarning,
+    TargetMarks,
 };
 use crate::ports::{RefStore, RewritePorts};
 use crate::refs::{reset_target, ResetTarget};
@@ -17,6 +18,9 @@ pub(crate) fn publish(
     mut result: RewriteResult,
 ) -> Result<RewriteResult, ApplicationError> {
     if result.summary.blob_tags_removed > 0 {
+        result.warnings.push(RewriteWarning::DroppedBlobTags(
+            result.summary.blob_tags_removed,
+        ));
         (ports.events)(crate::ports::RewriteEvent::DroppedBlobTags(
             result.summary.blob_tags_removed,
         ));

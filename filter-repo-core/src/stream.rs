@@ -11,7 +11,7 @@ use crate::message::{MessagePolicy, ShortHashMapper};
 use crate::object_id::ObjectFormat;
 use crate::plan::{
     PathCompatStats, PathPolicy, Preview, RefChanges, RewritePlan, RewriteResult,
-    RewriteStatistics, StreamSummary,
+    RewriteStatistics, RewriteWarning, StreamSummary,
 };
 use crate::ports::{BlobSizes, PreviousMap, RewriteStreams, StreamDumps, StripIds};
 use crate::stream_io::{write_data, StreamInput, StreamOutput};
@@ -1042,6 +1042,7 @@ pub(crate) fn process(
     let summary = context.blobs.finish();
     let mut excluded_blobs = context.blobs.by_id.ids;
     excluded_blobs.extend(context.blobs.by_size.ids);
+    let mut warnings = Vec::new();
     if !context.blobs.removed_tagged.is_empty() {
         if plan.scope.sensitive {
             if !plan.blob_policy.has_replacements() {
@@ -1052,6 +1053,7 @@ pub(crate) fn process(
             excluded_blobs.extend(context.blobs.removed_tagged);
         } else {
             (ports.events)(crate::ports::RewriteEvent::PathBlobTags);
+            warnings.push(RewriteWarning::PathBlobTags);
         }
     }
     Ok(StreamOutcome {
@@ -1059,6 +1061,7 @@ pub(crate) fn process(
             preview: context.preview,
             statistics,
             summary,
+            warnings,
             ..RewriteResult::default()
         },
         changes: RefChanges {

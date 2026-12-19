@@ -145,6 +145,16 @@ pub struct RewriteStatistics {
     pub refs_rewritten: usize,
 }
 
+/// Warnings produced by the rewrite use case. Adapters may render these as
+/// text, while library callers can inspect the stable structured values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteWarning {
+    PartialSensitive,
+    MissingOrigin,
+    PathBlobTags,
+    DroppedBlobTags(usize),
+}
+
 /// One contiguous record per validated mark. The numeric mark is never
 /// used to size the index: a sparse file containing u32::MAX is still small.
 #[derive(Debug, Clone)]
@@ -257,7 +267,7 @@ pub struct RewriteResult {
     pub statistics: RewriteStatistics,
     pub summary: StreamSummary,
     pub preview: Option<Preview>,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<RewriteWarning>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

@@ -1,4 +1,6 @@
 //! Run the stream once, then publish its results only after the importer succeeds.
+use std::cell::Cell;
+
 use crate::plan::{RewritePlan, RewriteResult};
 use crate::ports::{EventSink, PreviousMap, RewriteEvent, RewritePorts, RewriteRepository};
 use crate::rewrite_error::{ApplicationError, AtStage, Stage};
@@ -19,7 +21,13 @@ pub fn run(
         events(RewriteEvent::PartialSensitive);
     }
     if plan.safety_policy.dry_run {
-        return rewrite(plan, events);
+        let mut result = rewrite(plan, events)?;
+        if plan.scope.partial && plan.scope.sensitive {
+            result
+                .warnings
+                .push(crate::plan::RewriteWarning::PartialSensitive);
+        }
+        return Ok(result);
     }
     if plan.safety_policy.backup {
         let bundle = repository.backup(&plan.scope.refs).at(Stage::Backup)?;
@@ -28,12 +36,14 @@ pub fn run(
 
     // The source can change as soon as fetch or migration starts. Preserve
     // the partial-write warning on all later failures, including marker I/O.
+    let missing_origin = Cell::new(false);
     let write = || {
         if plan.scope.sensitive && !plan.scope.partial && !plan.scope.no_fetch {
             if repository.has_origin().at(Stage::Fetch)? {
                 events(RewriteEvent::FetchingOrigin);
                 repository.fetch_origin().at(Stage::Fetch)?;
             } else {
+                missing_origin.set(true);
                 events(RewriteEvent::MissingOrigin);
             }
         }
@@ -44,7 +54,17 @@ pub fn run(
         repository.mark_success().at(Stage::MarkSuccess)?;
         Ok(result)
     };
-    let result = write().map_err(ApplicationError::partial)?;
+    let mut result = write().map_err(ApplicationError::partial)?;
+    if plan.scope.partial && plan.scope.sensitive {
+        result
+            .warnings
+            .push(crate::plan::RewriteWarning::PartialSensitive);
+    }
+    if missing_origin.get() {
+        result
+            .warnings
+            .push(crate::plan::RewriteWarning::MissingOrigin);
+    }
     if !plan.output_policy.quiet {
         events(RewriteEvent::Completed);
     }
