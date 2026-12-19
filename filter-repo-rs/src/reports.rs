@@ -10,6 +10,7 @@ use filter_repo_core::ports::{EventSink, ReportSink, RewriteEvent};
 
 pub(crate) struct Reports<'a>(pub &'a Path);
 
+pub(crate) const REPORT_SCHEMA_VERSION: u8 = 1;
 const WINDOWS: &str = "windows-path-report.txt";
 const TEXT: &str = "report.txt";
 const JSON: &str = "report.json";
@@ -139,6 +140,7 @@ struct Metadata {
 
 #[derive(Serialize)]
 struct ReportData {
+    schema_version: u8,
     summary: Summary,
     statistics: Statistics,
     samples: Samples,
@@ -157,6 +159,7 @@ fn build_report(result: &RewriteResult) -> ReportData {
             .collect()
     };
     ReportData {
+        schema_version: REPORT_SCHEMA_VERSION,
         summary: Summary {
             blobs_stripped_by_size: summary.stripped_by_size,
             blobs_stripped_by_sha: summary.stripped_by_sha,
@@ -367,11 +370,13 @@ bad? -> bad_
         );
         let bytes = fs::read(target.join("report.json")).unwrap();
         let report: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["schema_version"], 1);
         let timestamp = report["metadata"]["timestamp"].as_str().unwrap();
         assert!(timestamp.parse::<u64>().is_ok());
         assert_eq!(
             report,
             json!({
+                "schema_version": 1,
                 "summary": {"blobs_stripped_by_size": 2, "blobs_stripped_by_sha": 1, "blobs_modified": 3},
                 "statistics": {"commits_processed": 10, "blobs_processed": 20, "refs_rewritten": 5},
                 "samples": {"by_size": ["size.bin"], "modified": ["new\u{fffd}"]},

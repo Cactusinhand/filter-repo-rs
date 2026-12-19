@@ -25,6 +25,9 @@ façade continues to accept `Options` and exposes no plan execution API.
   read-only use cases. They return structured reports. The `run` functions
   remain presentation façades for progress, text/JSON reports and the reviewed
   secret-redaction draft.
+- `report.json` has top-level `schema_version: 1`. Its `statistics.refs_rewritten`
+  field counts entries in `ref-map`, meaning reference-name mappings. A HEAD
+  retarget caused only by path or commit changes is not a reference rename.
 - `rewrite.rs` assembles the real repository, preflight checks, rule files,
   and stream adapters. `application::run` sequences repository operations
   through `RewriteRepository`. It invokes the stream callback once, after

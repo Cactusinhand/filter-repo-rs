@@ -77,6 +77,11 @@ Detection scans file contents, commit messages and annotated tag messages across
 
 Choose **one** scan. Even with `--dry-run`, a successful scan creates a private `detected-secrets.txt` file in the source repository. The tool refuses to overwrite a draft or write to a tracked path.
 
+Library callers that need structured findings can use
+`filter_repo_rs::detect::generate_report(&Options)`. It scans without creating
+the draft or printing progress. The existing `filter_repo_rs::run(&Options)`
+keeps the CLI-compatible draft and presentation behavior.
+
 ```sh
 # Use the built-in patterns
 filter-repo-rs --detect-secrets --dry-run
@@ -395,6 +400,8 @@ Real runs use `.git/filter-repo/`. Filter previews write optional reports under 
 - `recovery.json` — private record of the original and proposed refs and HEAD. The tool creates it before updating refs, records the failed stage when possible and removes it on success. It contains no object bodies and cannot replace a backup.
 - `previous-*/` — private archive of optional reports and `ref-map` from earlier runs when the current rewrite no longer produces them
 - `report.txt` or `report.json` — optional summary with sample paths
+- `report.json` uses top-level `schema_version: 1`. `statistics.refs_rewritten`
+  counts reference-name mappings in `ref-map`.
 - `windows-path-report.txt` — Windows path compatibility details (written automatically when paths are sanitized/skipped)
 
 **Keep these files private.** Only `--dump-streams` enables `debug/fast-export.original` and `debug/fast-export.filtered` under the corresponding directory. Both can contain secrets, including removed content. Backups, older exports and detection drafts may also contain original data. Git garbage collection does not remove them. Review individual files before sharing.

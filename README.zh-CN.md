@@ -77,6 +77,9 @@ filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 
 以下两种扫描方式**任选一种**。即使带上 `--dry-run`，扫描成功后也会在源仓库创建私有草稿 `detected-secrets.txt`。工具会拒绝覆盖已有草稿或写入 Git 已跟踪的路径。
 
+需要结构化结果的库调用可以使用
+`filter_repo_rs::detect::generate_report(&Options)`。它只扫描，不创建草稿也不输出进度。现有的 `filter_repo_rs::run(&Options)` 继续保持 CLI 兼容的草稿和展示行为。
+
 ```sh
 # 使用内置规则
 filter-repo-rs --detect-secrets --dry-run
@@ -395,6 +398,8 @@ git -C restored-repo.git fsck --full
 - `recovery.json` — 更新引用前创建的私有记录，保存原始和预期的引用及 HEAD，失败时尽可能记录失败阶段，成功后删除。该文件只含元数据，恢复原始内容仍需备份。
 - `previous-*/` — 私有归档目录，保存之前生成、本次改写不再生成的可选报告和 `ref-map`
 - `report.txt` 或 `report.json` — 可选摘要及路径样本
+- `report.json` 顶层包含 `schema_version: 1`。`statistics.refs_rewritten`
+  表示 `ref-map` 中的引用名称映射数量。
 - `windows-path-report.txt` — Windows 路径兼容详情（当发生 sanitize/skip 时自动生成）
 
 **请妥善保管这些文件。** 只有显式传入 `--dump-streams` 才会在相应目录下写入 `debug/fast-export.original` 和 `debug/fast-export.filtered`。两者都可能含密钥及被删除的内容。备份、旧版本导出和检测草稿也可能保留原始数据，Git 垃圾回收不会删除它们。分享前请逐个检查文件。
