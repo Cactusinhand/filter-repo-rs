@@ -382,7 +382,7 @@ git -C restored-repo.git fsck --full
 
 ## 产物
 
-每个任务请用独立完整克隆。普通同仓全量改写会移除 `origin`，CLI 默认清理 reflog 并执行 GC。显式指定 `--cleanup=none` 会跳过这两项清理。部分改写和跨仓库改写默认保留 `origin` 并跳过自动清理。未选中的引用、其他副本、远端、备份及保留的 reflog 仍可能访问原始数据。CLI 不会自动推送。
+每个任务请用独立完整克隆。普通同仓全量改写会移除 `origin`，CLI 默认清理 reflog 并执行 GC。显式指定 `--cleanup=none` 会跳过这两项清理。部分改写和跨仓库改写默认保留 `origin` 并跳过自动清理。直接使用 `Options::default()` 的库调用会保持清理关闭，只有显式设置 `cleanup` 后才会执行。未选中的引用、其他副本、远端、备份及保留的 reflog 仍可能访问原始数据。CLI 不会自动推送。
 
 正式改写保留安全检查。旧标记需要人工确认时，关闭或重定向 stdin 会快速失败。遇到 Python git-filter-repo 的标记格式，请检查上次改写或使用新克隆。
 

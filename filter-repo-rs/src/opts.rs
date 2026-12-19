@@ -692,4 +692,19 @@ mod tests {
         };
         assert!(detect.to_rewrite_plan().is_err());
     }
+
+    #[test]
+    fn library_defaults_keep_cleanup_explicit() {
+        let default = Options::default().to_rewrite_plan().unwrap();
+        assert_eq!(default.safety_policy.cleanup, CleanupPolicy::None);
+
+        let explicit = Options {
+            cleanup: CleanupMode::Standard,
+            ..Options::default()
+        };
+        assert_eq!(
+            explicit.to_rewrite_plan().unwrap().safety_policy.cleanup,
+            CleanupPolicy::Standard
+        );
+    }
 }

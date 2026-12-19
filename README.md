@@ -384,7 +384,7 @@ git -C restored-repo.git fsck --full
 
 ## Artifacts
 
-Use an independent, complete clone per job. A normal full in-place rewrite removes `origin` and the CLI expires reflogs and runs GC by default. Explicit `--cleanup=none` skips both cleanup steps. Partial and separate-target rewrites skip automatic cleanup and preserve `origin`. Unselected refs, other clones, remote repositories, backups and retained reflogs can still expose old history. The CLI never pushes automatically.
+Use an independent, complete clone per job. A normal full in-place rewrite removes `origin` and the CLI expires reflogs and runs GC by default. Explicit `--cleanup=none` skips both cleanup steps. Partial and separate-target rewrites skip automatic cleanup and preserve `origin`. Direct library calls created with `Options::default()` keep cleanup disabled until `cleanup` is set explicitly. Unselected refs, other clones, remote repositories, backups and retained reflogs can still expose old history. The CLI never pushes automatically.
 
 Real rewrites retain safety checks. When an old marker requires confirmation, redirected or closed stdin fails promptly. Python git-filter-repo's marker format requires a fresh clone or investigation.
 

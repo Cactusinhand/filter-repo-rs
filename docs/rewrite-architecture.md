@@ -28,6 +28,10 @@ façade continues to accept `Options` and exposes no plan execution API.
 - `report.json` has top-level `schema_version: 1`. Its `statistics.refs_rewritten`
   field counts entries in `ref-map`, meaning reference-name mappings. A HEAD
   retarget caused only by path or commit changes is not a reference rename.
+- The CLI resolver selects standard cleanup for a full in-place rewrite when no
+  cleanup flag is supplied. Direct library construction with
+  `Options::default()` keeps cleanup disabled until the caller sets
+  `cleanup` explicitly, avoiding an implicit reflog expiration or GC.
 - `rewrite.rs` assembles the real repository, preflight checks, rule files,
   and stream adapters. `application::run` sequences repository operations
   through `RewriteRepository`. It invokes the stream callback once, after
