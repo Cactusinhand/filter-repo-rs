@@ -2,9 +2,11 @@
 use crate::error::{FilterRepoError, Result as FilterRepoResult};
 use crate::git_reader::GitReader;
 use crate::Options;
-use filter_repo_core::scanner::{self, DetectPlan, DetectionReport, PatternError, ScanError};
+use filter_repo_core::scanner::{self, DetectPlan, PatternError, ScanError};
 
-pub use filter_repo_core::scanner::{collect_blob_detections, Detection, SecretPattern};
+pub use filter_repo_core::scanner::{
+    collect_blob_detections, Detection, DetectionKind, DetectionReport, SecretPattern,
+};
 
 const MAX_OBJECT_SIZE: &str = "FRRS_DETECT_MAX_OBJECT_SIZE";
 
@@ -14,7 +16,12 @@ pub fn run(opts: &Options) -> FilterRepoResult<()> {
         .map_err(|e| FilterRepoError::detect("failed to write detection draft", e))
 }
 
-pub(crate) fn generate_report(opts: &Options) -> FilterRepoResult<DetectionReport> {
+/// Scan the selected repository and return structured findings without
+/// writing `detected-secrets.txt`, printing progress, or mutating Git state.
+///
+/// Callers that want the existing draft-and-present behavior should use
+/// [`run`] instead.
+pub fn generate_report(opts: &Options) -> FilterRepoResult<DetectionReport> {
     opts.validate_detection()?;
     opts.validate_detection_target(false)?;
     crate::gitutil::require_repository_environment()

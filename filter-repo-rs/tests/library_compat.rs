@@ -2,6 +2,7 @@
 mod common;
 
 use filter_repo_rs::commit::{self, AuthorRewriter, MailmapRewriter};
+use filter_repo_rs::detect::{DetectionKind, DetectionReport};
 use filter_repo_rs::filechange::{handle_file_change_line, HandleFileChangeOutcome};
 use filter_repo_rs::message::{blob_regex, msg_regex, MessageReplacer, ShortHashMapper};
 use filter_repo_rs::{FilterRepoResult, Options};
@@ -11,6 +12,15 @@ use std::fs;
 fn compatibility_entry_points_accept_original_types() {
     let _: fn(&Options) -> FilterRepoResult<()> = filter_repo_rs::run;
     let _: fn(&Options) -> FilterRepoResult<()> = filter_repo_rs::sanity::preflight;
+    let _: fn(&Options) -> FilterRepoResult<DetectionReport> =
+        filter_repo_rs::detect::generate_report;
+    let _: fn(&DetectionReport) -> usize = |report| {
+        report
+            .detections
+            .iter()
+            .filter(|detection| detection.kind() == DetectionKind::Blob)
+            .count()
+    };
     let opts = Options {
         path_renames: vec![(b"old".to_vec(), b"new".to_vec())],
         ..Default::default()

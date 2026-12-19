@@ -1,7 +1,9 @@
 # Filter, Analyze and Detect boundaries
 
 The public entry point is still `filter_repo_rs::run(&Options)`. Filter has a
-single execution path. Analyze and Detect use read-only inputs. The workspace
+single execution path. Analyze and Detect use read-only inputs. Both modes
+also expose structured report generation that does not render output or write
+files. The workspace
 has two packages with a one-way dependency from `filter-repo-rs` to
 `filter-repo-core`.
 
@@ -19,6 +21,10 @@ façade continues to accept `Options` and exposes no plan execution API.
 - The public façade dispatches the command. For Filter it builds a validated
   `RewritePlan` and borrows the paths and Git capabilities as `RewriteInputs`.
   Only the compatibility layer reads `Options` during this conversion.
+- `analysis::generate_report` and `detect::generate_report` are library-safe
+  read-only use cases. They return structured reports. The `run` functions
+  remain presentation façades for progress, text/JSON reports and the reviewed
+  secret-redaction draft.
 - `rewrite.rs` assembles the real repository, preflight checks, rule files,
   and stream adapters. `application::run` sequences repository operations
   through `RewriteRepository`. It invokes the stream callback once, after
