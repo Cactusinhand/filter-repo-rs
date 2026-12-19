@@ -13,7 +13,7 @@ use crate::pipes::{self, GitHistory, GitSettings};
 use crate::rules::RuleFiles;
 use crate::{backup, migrate, rewrite_output, sanity, FilterRepoResult};
 use filter_repo_core::application;
-use filter_repo_core::plan::RewritePlan;
+use filter_repo_core::plan::{RewritePlan, ValidatedRewritePlan};
 use filter_repo_core::ports::{RewritePorts, RewriteRepository};
 use filter_repo_core::rewrite_error::{AtStage, Stage};
 
@@ -23,7 +23,8 @@ pub(crate) struct RewriteInputs<'a> {
     pub rules: RuleFiles<'a>,
 }
 
-pub(crate) fn run(mut plan: RewritePlan, inputs: RewriteInputs<'_>) -> FilterRepoResult<()> {
+pub(crate) fn run(plan: ValidatedRewritePlan, inputs: RewriteInputs<'_>) -> FilterRepoResult<()> {
+    let mut plan: RewritePlan = plan.into_inner();
     crate::gitutil::require_repository_environment()?;
     let git = inputs.git;
     sanity::check(

@@ -5,6 +5,8 @@
 //! policy code does not need to know about argument parsing or Git processes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use regex::bytes::Regex;
@@ -136,6 +138,66 @@ pub struct RewritePlan {
     pub export: ExportPolicy,
     pub safety_policy: SafetyPolicy,
     pub output_policy: OutputPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanValidationError {
+    EmptyRefs,
+    EmptyRefName,
+    PreviewRequiresDryRun,
+}
+
+impl fmt::Display for PlanValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::EmptyRefs => "rewrite plan requires at least one ref",
+            Self::EmptyRefName => "rewrite plan contains an empty ref",
+            Self::PreviewRequiresDryRun => "selector preview requires dry-run filter mode",
+        })
+    }
+}
+
+impl std::error::Error for PlanValidationError {}
+
+/// A plan that has passed domain-level invariants and can cross the
+/// compatibility façade into the application layer.
+pub struct ValidatedRewritePlan(RewritePlan);
+
+impl ValidatedRewritePlan {
+    pub fn new(plan: RewritePlan) -> Result<Self, PlanValidationError> {
+        if plan.scope.refs.is_empty() {
+            return Err(PlanValidationError::EmptyRefs);
+        }
+        if plan.scope.refs.iter().any(String::is_empty) {
+            return Err(PlanValidationError::EmptyRefName);
+        }
+        if plan.output_policy.preview_json && !plan.safety_policy.dry_run {
+            return Err(PlanValidationError::PreviewRequiresDryRun);
+        }
+        Ok(Self(plan))
+    }
+
+    pub fn as_plan(&self) -> &RewritePlan {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> RewritePlan {
+        self.0
+    }
+}
+
+impl AsRef<RewritePlan> for ValidatedRewritePlan {
+    fn as_ref(&self) -> &RewritePlan {
+        self.as_plan()
+    }
+}
+
+impl Deref for ValidatedRewritePlan {
+    type Target = RewritePlan;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_plan()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -424,5 +486,22 @@ mod tests {
         assert!(plan.scope.partial);
         assert!(plan.safety_policy.dry_run);
         assert!(plan.safety_policy.force);
+    }
+
+    #[test]
+    fn validated_plan_rejects_empty_refs_and_preview_without_dry_run() {
+        let mut plan = RewritePlan::for_test();
+        plan.scope.refs.clear();
+        assert!(matches!(
+            ValidatedRewritePlan::new(plan),
+            Err(PlanValidationError::EmptyRefs)
+        ));
+
+        let mut plan = RewritePlan::for_test();
+        plan.output_policy.preview_json = true;
+        assert!(matches!(
+            ValidatedRewritePlan::new(plan),
+            Err(PlanValidationError::PreviewRequiresDryRun)
+        ));
     }
 }

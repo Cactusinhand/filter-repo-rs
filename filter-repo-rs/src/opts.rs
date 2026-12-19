@@ -18,7 +18,7 @@ use crate::gitutil::GitCapabilities;
 use crate::pathutil::PathCompatPolicy;
 use filter_repo_core::plan::{
     CleanupPolicy, CommitPolicy, DatePolicy, ExportPolicy, OutputPolicy, PathPolicy, RefPolicy,
-    RefScope, RewritePlan, SafetyPolicy,
+    RefScope, SafetyPolicy, ValidatedRewritePlan,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,7 +412,7 @@ impl Options {
         }
     }
 
-    pub(crate) fn to_rewrite_plan(&self) -> Result<RewritePlan, FilterRepoError> {
+    pub(crate) fn to_rewrite_plan(&self) -> Result<ValidatedRewritePlan, FilterRepoError> {
         if self.mode != Mode::Filter || self.detect_secrets {
             return Err(FilterRepoError::invalid_options(
                 "rewrite plan requires filter mode without secret detection",
@@ -425,7 +425,7 @@ impl Options {
                 "selector preview requires dry-run filter mode",
             ));
         }
-        Ok(RewritePlan {
+        ValidatedRewritePlan::new(filter_repo_core::plan::RewritePlan {
             ref_policy: self.ref_policy(),
             commit_policy: self.commit_policy(),
             date_policy: self.date_policy(),
@@ -459,6 +459,7 @@ impl Options {
                 debug_mode: self.debug_mode,
             },
         })
+        .map_err(|err| FilterRepoError::invalid_options(err.to_string()))
     }
 
     pub fn apply_git_capabilities(&mut self, caps: GitCapabilities) -> Result<(), FilterRepoError> {

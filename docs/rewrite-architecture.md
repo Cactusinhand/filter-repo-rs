@@ -19,8 +19,9 @@ façade continues to accept `Options` and exposes no plan execution API.
 ## Who owns what
 
 - The public façade dispatches the command. For Filter it builds a validated
-  `RewritePlan` and borrows the paths and Git capabilities as `RewriteInputs`.
-  Only the compatibility layer reads `Options` during this conversion.
+  `ValidatedRewritePlan` and borrows the paths and Git capabilities as
+  `RewriteInputs`. Only the compatibility layer reads `Options` during this
+  conversion.
 - `analysis::generate_report` and `detect::generate_report` are library-safe
   read-only use cases. They return structured reports. The `run` functions
   remain presentation façades for progress, text/JSON reports and the reviewed
