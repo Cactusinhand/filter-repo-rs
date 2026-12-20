@@ -64,6 +64,7 @@ pub use compat::{
     benchmark_rewrite_timestamp_line,
 };
 pub use filter_repo_core::pathutil;
+pub use filter_repo_core::plan::ValidatedRewritePlan;
 pub use filter_repo_core::rewrite_error::Stage;
 pub use opts::{AnalyzeConfig, AnalyzeThresholds, Mode, Options};
 pub use pathutil::dequote_c_style_bytes;

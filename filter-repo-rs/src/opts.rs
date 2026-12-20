@@ -462,6 +462,12 @@ impl Options {
         .map_err(|err| FilterRepoError::invalid_options(err.to_string()))
     }
 
+    /// Build the validated execution intent without starting Git or writing
+    /// repository artifacts. Execution remains behind [`crate::run`].
+    pub fn validated_rewrite_plan(&self) -> Result<ValidatedRewritePlan, FilterRepoError> {
+        self.to_rewrite_plan()
+    }
+
     pub fn apply_git_capabilities(&mut self, caps: GitCapabilities) -> Result<(), FilterRepoError> {
         self.git_caps = caps;
 
