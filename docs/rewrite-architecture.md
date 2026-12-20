@@ -29,6 +29,9 @@ façade continues to accept `Options` and exposes no plan execution API.
 - `report.json` has top-level `schema_version: 1`. Its `statistics.refs_rewritten`
   field counts entries in `ref-map`, meaning reference-name mappings. A HEAD
   retarget caused only by path or commit changes is not a reference rename.
+- Non-sensitive application warnings are exposed in `RewriteResult.warnings`
+  and serialized as stable warning codes in `report.json`. Warning payloads do
+  not contain matched content, paths or Git command diagnostics.
 - The CLI resolver selects standard cleanup for a full in-place rewrite when no
   cleanup flag is supplied. Direct library construction with
   `Options::default()` keeps cleanup disabled until the caller sets

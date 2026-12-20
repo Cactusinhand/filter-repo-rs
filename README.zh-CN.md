@@ -400,6 +400,9 @@ git -C restored-repo.git fsck --full
 - `report.txt` 或 `report.json` — 可选摘要及路径样本
 - `report.json` 顶层包含 `schema_version: 1`。`statistics.refs_rewritten`
   表示 `ref-map` 中的引用名称映射数量。
+- `report.json` 可能包含 `warnings` 数组，使用
+  `partial_sensitive`、`missing_origin`、`dropped_blob_tags` 等稳定代码，
+  不包含匹配内容或命令诊断信息。
 - `windows-path-report.txt` — Windows 路径兼容详情（当发生 sanitize/skip 时自动生成）
 
 **请妥善保管这些文件。** 只有显式传入 `--dump-streams` 才会在相应目录下写入 `debug/fast-export.original` 和 `debug/fast-export.filtered`。两者都可能含密钥及被删除的内容。备份、旧版本导出和检测草稿也可能保留原始数据，Git 垃圾回收不会删除它们。分享前请逐个检查文件。

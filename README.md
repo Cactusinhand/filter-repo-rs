@@ -402,6 +402,9 @@ Real runs use `.git/filter-repo/`. Filter previews write optional reports under 
 - `report.txt` or `report.json` — optional summary with sample paths
 - `report.json` uses top-level `schema_version: 1`. `statistics.refs_rewritten`
   counts reference-name mappings in `ref-map`.
+- `report.json` may include a `warnings` array with stable codes such as
+  `partial_sensitive`, `missing_origin`, and `dropped_blob_tags`. It excludes
+  matched content and command diagnostics.
 - `windows-path-report.txt` — Windows path compatibility details (written automatically when paths are sanitized/skipped)
 
 **Keep these files private.** Only `--dump-streams` enables `debug/fast-export.original` and `debug/fast-export.filtered` under the corresponding directory. Both can contain secrets, including removed content. Backups, older exports and detection drafts may also contain original data. Git garbage collection does not remove them. Review individual files before sharing.

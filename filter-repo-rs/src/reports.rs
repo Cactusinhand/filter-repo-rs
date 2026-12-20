@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::artifacts::create_file;
-use filter_repo_core::plan::{OutputPolicy, RewriteResult};
+use filter_repo_core::plan::{OutputPolicy, RewriteResult, RewriteWarning};
 use filter_repo_core::ports::{EventSink, ReportSink, RewriteEvent};
 
 pub(crate) struct Reports<'a>(pub &'a Path);
@@ -126,6 +126,26 @@ struct WindowsPathSamples {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+enum ReportWarning {
+    PartialSensitive,
+    MissingOrigin,
+    PathBlobTags,
+    DroppedBlobTags { count: usize },
+}
+
+impl From<&RewriteWarning> for ReportWarning {
+    fn from(warning: &RewriteWarning) -> Self {
+        match warning {
+            RewriteWarning::PartialSensitive => Self::PartialSensitive,
+            RewriteWarning::MissingOrigin => Self::MissingOrigin,
+            RewriteWarning::PathBlobTags => Self::PathBlobTags,
+            RewriteWarning::DroppedBlobTags(count) => Self::DroppedBlobTags { count: *count },
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct WindowsPathReport {
     summary: WindowsPathSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,6 +164,8 @@ struct ReportData {
     summary: Summary,
     statistics: Statistics,
     samples: Samples,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<ReportWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     windows_path: Option<WindowsPathReport>,
     metadata: Metadata,
@@ -176,6 +198,7 @@ fn build_report(result: &RewriteResult) -> ReportData {
             by_sha: paths(&summary.sha_samples),
             modified: paths(&summary.modified_samples),
         },
+        warnings: result.warnings.iter().map(ReportWarning::from).collect(),
         windows_path: if path_compat_stats.sanitized != 0 || path_compat_stats.skipped != 0 {
             Some(WindowsPathReport {
                 summary: WindowsPathSummary {
@@ -386,6 +409,34 @@ bad? -> bad_
                 },
                 "metadata": {"version": env!("CARGO_PKG_VERSION"), "timestamp": timestamp},
             })
+        );
+    }
+
+    #[test]
+    fn structured_warnings_are_written_as_stable_codes_without_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("filter-repo");
+        let mut result = RewriteResult::default();
+        result.warnings = vec![
+            RewriteWarning::PartialSensitive,
+            RewriteWarning::MissingOrigin,
+            RewriteWarning::PathBlobTags,
+            RewriteWarning::DroppedBlobTags(3),
+        ];
+
+        Reports(&target)
+            .write_reports(&output(false, true), false, &result, &|_| {})
+            .unwrap();
+        let report: Value =
+            serde_json::from_slice(&fs::read(target.join("report.json")).unwrap()).unwrap();
+        assert_eq!(
+            report["warnings"],
+            json!([
+                {"code": "partial_sensitive"},
+                {"code": "missing_origin"},
+                {"code": "path_blob_tags"},
+                {"code": "dropped_blob_tags", "count": 3},
+            ])
         );
     }
 
