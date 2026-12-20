@@ -654,6 +654,9 @@ mod tests {
 
     #[test]
     fn rewrite_plan_leaves_automatic_reuse_to_the_repository_adapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("rules");
+        std::fs::write(&rules, b"fixture==>redacted\n").unwrap();
         let mut opts = Options {
             max_blob_size: Some(1024),
             ..Options::default()
@@ -662,7 +665,7 @@ mod tests {
         assert_eq!(plan.blob_policy.max_size, Some(1024));
         assert!(!plan.export.no_data);
 
-        opts.replace_text_file = Some("rules".into());
+        opts.replace_text_file = Some(rules);
         assert!(!opts.to_rewrite_plan().unwrap().export.no_data);
         opts.replace_text_file = None;
         opts.target = "other".into();
