@@ -29,7 +29,22 @@ impl RuleFiles<'_> {
         plan: &mut RewritePlan,
         debug_dir: &Path,
         format: ObjectFormat,
+        policies_prepared: bool,
     ) -> io::Result<(PreviousMap, StripShaLookup)> {
+        if !policies_prepared {
+            self.load_policies(plan)?;
+        }
+        let previous_map = snapshot_previous_map(debug_dir)?;
+        let strip_ids = match self.strip_ids {
+            Some(path) => StripShaLookup::from_path(path, format).map_err(|e| {
+                io::Error::other(format!("failed to load --strip-blobs-with-ids: {e}"))
+            })?,
+            None => StripShaLookup::empty(),
+        };
+        Ok((previous_map, strip_ids))
+    }
+
+    pub(crate) fn load_policies(&self, plan: &mut RewritePlan) -> io::Result<()> {
         let sensitive = plan.scope.sensitive;
         if let Some(path) = self.message {
             plan.message_policy = load_rules(
@@ -39,7 +54,6 @@ impl RuleFiles<'_> {
                 MessagePolicy::from_bytes,
             )?;
         }
-        let previous_map = snapshot_previous_map(debug_dir)?;
         if let Some(path) = self.text {
             plan.blob_policy = load_rules(path, "--replace-text", sensitive, |bytes| {
                 BlobPolicy::from_bytes(plan.blob_policy.max_size, bytes)
@@ -58,13 +72,7 @@ impl RuleFiles<'_> {
                 .map(|path| load_mailmap(path).map_err(|e| rule_error("--mailmap", e)))
                 .transpose()?,
         };
-        let strip_ids = match self.strip_ids {
-            Some(path) => StripShaLookup::from_path(path, format).map_err(|e| {
-                io::Error::other(format!("failed to load --strip-blobs-with-ids: {e}"))
-            })?,
-            None => StripShaLookup::empty(),
-        };
-        Ok((previous_map, strip_ids))
+        Ok(())
     }
 }
 

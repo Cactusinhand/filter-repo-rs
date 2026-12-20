@@ -24,6 +24,7 @@ pub(crate) struct RewriteInputs<'a> {
 }
 
 pub(crate) fn run(plan: ValidatedRewritePlan, inputs: RewriteInputs<'_>) -> FilterRepoResult<()> {
+    let policies_prepared = plan.policies_prepared();
     let mut plan: RewritePlan = plan.into_inner();
     crate::gitutil::require_repository_environment()?;
     let git = inputs.git;
@@ -60,7 +61,10 @@ pub(crate) fn run(plan: ValidatedRewritePlan, inputs: RewriteInputs<'_>) -> Filt
 
     // A failed input or capability check must not create a backup, fetch
     // into the current branch or migrate the source's remote-tracking refs.
-    let (previous_map, strip_ids) = inputs.rules.load(&mut plan, &debug_dir, format)?;
+    let (previous_map, strip_ids) =
+        inputs
+            .rules
+            .load(&mut plan, &debug_dir, format, policies_prepared)?;
     let history = GitHistory::prepare(git, &plan.export, &plan.scope.refs, &plan.output_policy)?
         .with_pack_defaults(same_repo);
     let original = if plan.safety_policy.dry_run {

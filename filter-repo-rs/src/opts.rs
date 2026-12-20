@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use crate::error::FilterRepoError;
 use crate::gitutil::GitCapabilities;
 use crate::pathutil::PathCompatPolicy;
+use crate::rules::RuleFiles;
 use filter_repo_core::plan::{
     CleanupPolicy, CommitPolicy, DatePolicy, ExportPolicy, OutputPolicy, PathPolicy, RefPolicy,
     RefScope, SafetyPolicy, ValidatedRewritePlan,
@@ -425,7 +426,7 @@ impl Options {
                 "selector preview requires dry-run filter mode",
             ));
         }
-        ValidatedRewritePlan::new(filter_repo_core::plan::RewritePlan {
+        let mut plan = filter_repo_core::plan::RewritePlan {
             ref_policy: self.ref_policy(),
             commit_policy: self.commit_policy(),
             date_policy: self.date_policy(),
@@ -458,8 +459,20 @@ impl Options {
                 preview_json: self.preview_json,
                 debug_mode: self.debug_mode,
             },
-        })
-        .map_err(|err| FilterRepoError::invalid_options(err.to_string()))
+        };
+        RuleFiles {
+            message: self.replace_message_file.as_deref(),
+            text: self.replace_text_file.as_deref(),
+            author: self.author_rewrite_file.as_deref(),
+            committer: self.committer_rewrite_file.as_deref(),
+            email: self.email_rewrite_file.as_deref(),
+            mailmap: self.mailmap_file.as_deref(),
+            strip_ids: self.strip_blobs_with_ids.as_deref(),
+        }
+        .load_policies(&mut plan)
+        .map_err(|err| FilterRepoError::invalid_options(err.to_string()))?;
+        ValidatedRewritePlan::new_with_policies_prepared(plan)
+            .map_err(|err| FilterRepoError::invalid_options(err.to_string()))
     }
 
     /// Build the validated execution intent without starting Git or writing
@@ -713,5 +726,21 @@ mod tests {
             explicit.to_rewrite_plan().unwrap().safety_policy.cleanup,
             CleanupPolicy::Standard
         );
+    }
+
+    #[test]
+    fn validated_plan_compiles_rule_files_before_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("message-rules");
+        std::fs::write(&rules, b"regex:[==>broken\n").unwrap();
+        let options = Options {
+            replace_message_file: Some(rules),
+            ..Options::default()
+        };
+
+        assert!(matches!(
+            options.validated_rewrite_plan(),
+            Err(FilterRepoError::InvalidOptions(_))
+        ));
     }
 }

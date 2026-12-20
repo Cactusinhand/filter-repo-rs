@@ -24,8 +24,9 @@ façade continues to accept `Options` and exposes no plan execution API.
   conversion.
 - `Options::validated_rewrite_plan()` is a read-only library entry point. It
   normalizes and validates intent without starting Git or writing artifacts.
-  Execution remains behind `filter_repo_rs::run(&Options)` while the adapter
-  boundary is stabilized.
+  Replacement message, blob and identity files are compiled into the plan at
+  this boundary. Execution remains behind `filter_repo_rs::run(&Options)` while
+  the adapter boundary is stabilized.
 - `analysis::generate_report` and `detect::generate_report` are library-safe
   read-only use cases. They return structured reports. The `run` functions
   remain presentation façades for progress, text/JSON reports and the reviewed

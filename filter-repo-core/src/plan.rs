@@ -161,10 +161,21 @@ impl std::error::Error for PlanValidationError {}
 
 /// A plan that has passed domain-level invariants and can cross the
 /// compatibility façade into the application layer.
-pub struct ValidatedRewritePlan(RewritePlan);
+pub struct ValidatedRewritePlan(RewritePlan, bool);
 
 impl ValidatedRewritePlan {
     pub fn new(plan: RewritePlan) -> Result<Self, PlanValidationError> {
+        Self::new_with_policy_state(plan, false)
+    }
+
+    pub fn new_with_policies_prepared(plan: RewritePlan) -> Result<Self, PlanValidationError> {
+        Self::new_with_policy_state(plan, true)
+    }
+
+    fn new_with_policy_state(
+        plan: RewritePlan,
+        policies_prepared: bool,
+    ) -> Result<Self, PlanValidationError> {
         if plan.scope.refs.is_empty() {
             return Err(PlanValidationError::EmptyRefs);
         }
@@ -174,7 +185,7 @@ impl ValidatedRewritePlan {
         if plan.output_policy.preview_json && !plan.safety_policy.dry_run {
             return Err(PlanValidationError::PreviewRequiresDryRun);
         }
-        Ok(Self(plan))
+        Ok(Self(plan, policies_prepared))
     }
 
     pub fn as_plan(&self) -> &RewritePlan {
@@ -183,6 +194,10 @@ impl ValidatedRewritePlan {
 
     pub fn into_inner(self) -> RewritePlan {
         self.0
+    }
+
+    pub fn policies_prepared(&self) -> bool {
+        self.1
     }
 }
 
