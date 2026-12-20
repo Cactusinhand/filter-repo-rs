@@ -345,6 +345,20 @@ mod tests {
             .to_string()
             .starts_with("failed to spawn git fast-import:"));
         // A stranded child would still hold the other end (WouldBlock).
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match peer.read(&mut [0]) {
+                Ok(0) => break,
+                Ok(_) => panic!("unexpected data on the closed exporter input"),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "exporter input was not closed"
+                    )
+                }
+                Err(error) => panic!("reading exporter input failed: {error}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

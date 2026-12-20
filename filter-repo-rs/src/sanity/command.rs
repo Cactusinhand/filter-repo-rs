@@ -286,7 +286,18 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match peer.read(&mut [0]) {
+                Ok(0) => break,
+                Ok(_) => panic!("unexpected data on the closed child input"),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "child input was not closed")
+                }
+                Err(error) => panic!("reading child input failed: {error}"),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
