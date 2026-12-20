@@ -416,13 +416,15 @@ bad? -> bad_
     fn structured_warnings_are_written_as_stable_codes_without_payloads() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("filter-repo");
-        let mut result = RewriteResult::default();
-        result.warnings = vec![
-            RewriteWarning::PartialSensitive,
-            RewriteWarning::MissingOrigin,
-            RewriteWarning::PathBlobTags,
-            RewriteWarning::DroppedBlobTags(3),
-        ];
+        let result = RewriteResult {
+            warnings: vec![
+                RewriteWarning::PartialSensitive,
+                RewriteWarning::MissingOrigin,
+                RewriteWarning::PathBlobTags,
+                RewriteWarning::DroppedBlobTags(3),
+            ],
+            ..RewriteResult::default()
+        };
 
         Reports(&target)
             .write_reports(&output(false, true), false, &result, &|_| {})
