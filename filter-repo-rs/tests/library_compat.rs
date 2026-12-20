@@ -41,6 +41,22 @@ fn compatibility_entry_points_accept_original_types() {
 }
 
 #[test]
+fn validated_plan_compiles_rule_files_before_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("message-rules");
+    std::fs::write(&rules, b"regex:[==>broken\n").unwrap();
+    let options = Options {
+        replace_message_file: Some(rules),
+        ..Options::default()
+    };
+
+    assert!(matches!(
+        options.validated_rewrite_plan(),
+        Err(filter_repo_rs::FilterRepoError::InvalidOptions(_))
+    ));
+}
+
+#[test]
 fn library_run_rejects_non_repository_relative_paths_before_writing() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path();

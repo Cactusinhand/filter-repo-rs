@@ -730,20 +730,4 @@ mod tests {
             CleanupPolicy::Standard
         );
     }
-
-    #[test]
-    fn validated_plan_compiles_rule_files_before_execution() {
-        let dir = tempfile::tempdir().unwrap();
-        let rules = dir.path().join("message-rules");
-        std::fs::write(&rules, b"regex:[==>broken\n").unwrap();
-        let options = Options {
-            replace_message_file: Some(rules),
-            ..Options::default()
-        };
-
-        assert!(matches!(
-            options.validated_rewrite_plan(),
-            Err(FilterRepoError::InvalidOptions(_))
-        ));
-    }
 }

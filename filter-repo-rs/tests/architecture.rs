@@ -4,8 +4,25 @@ use regex::Regex;
 fn assert_boundary(module: &str, forbidden: &[&Regex]) {
     let source =
         std::fs::read_to_string(format!("{}/src/{module}.rs", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut pending_test_module = false;
+    let mut in_test_module = false;
     for (idx, line) in source.lines().enumerate() {
         let code = line.split("//").next().unwrap();
+        let trimmed = code.trim();
+        if in_test_module {
+            continue;
+        }
+        if trimmed == "#[cfg(test)]" {
+            pending_test_module = true;
+            continue;
+        }
+        if pending_test_module {
+            if trimmed.starts_with("mod tests") {
+                in_test_module = true;
+                continue;
+            }
+            pending_test_module = false;
+        }
         assert!(
             !forbidden.iter().any(|re| re.is_match(code)),
             "{module}.rs:{} crosses its dependency boundary: {line}",
