@@ -546,3 +546,29 @@ fn cli_path_rejects_absolute_and_dot_segments() {
     let (out3, _inv3) = run_cli_with_git_spy(&repo, &["--path", "C:\\foo"]);
     assert_eq!(out3.status.code(), Some(2));
 }
+
+#[test]
+fn cli_and_library_reject_the_same_non_relative_paths() {
+    for raw in [
+        b"/abs/file".as_slice(),
+        b"src/../file".as_slice(),
+        b"C:\\foo",
+    ] {
+        let cli_repo = init_repo();
+        let (cli, _) =
+            run_cli_with_git_spy(&cli_repo, &["--path", std::str::from_utf8(raw).unwrap()]);
+        assert_eq!(cli.status.code(), Some(2), "CLI accepted {raw:?}");
+
+        let library_repo = init_repo();
+        let before = run_git(&library_repo, &["show-ref", "--head"]).1;
+        let result = run_tool(&library_repo, |options| {
+            options.paths.push(raw.to_vec());
+        });
+        assert!(
+            matches!(&result, Err(fr::FilterRepoError::InvalidOptions(_))),
+            "Library accepted {raw:?}: {result:?}"
+        );
+        assert_eq!(run_git(&library_repo, &["show-ref", "--head"]).1, before);
+        assert!(!library_repo.join(".git/filter-repo/already_ran").exists());
+    }
+}
