@@ -3,7 +3,21 @@ use std::fmt;
 use std::io;
 
 use crate::preflight_error::SanityCheckError;
-use filter_repo_core::rewrite_error::ApplicationError;
+use filter_repo_core::rewrite_error::{ApplicationError, Stage};
+
+#[derive(Debug)]
+struct ApplicationDiagnostic {
+    stage: Stage,
+    message: String,
+}
+
+impl fmt::Display for ApplicationDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl StdError for ApplicationDiagnostic {}
 
 /// Top-level error type for filter-repo-rs operations.
 ///
@@ -50,7 +64,18 @@ impl StdError for FilterRepoError {
 
 impl From<ApplicationError> for FilterRepoError {
     fn from(err: ApplicationError) -> Self {
-        Self::Io(err.into_compat_io())
+        let stage = err.compatibility_stage();
+        let compatible = err.into_compat_io();
+        match stage {
+            Some(stage) => Self::Io(io::Error::new(
+                compatible.kind(),
+                ApplicationDiagnostic {
+                    stage,
+                    message: compatible.to_string(),
+                },
+            )),
+            None => Self::Io(compatible),
+        }
     }
 }
 
@@ -91,6 +116,16 @@ impl FilterRepoError {
     pub fn exit(code: i32) -> Self {
         FilterRepoError::Exit(code)
     }
+
+    pub fn application_stage(&self) -> Option<Stage> {
+        let FilterRepoError::Io(error) = self else {
+            return None;
+        };
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<ApplicationDiagnostic>())
+            .map(|diagnostic| diagnostic.stage)
+    }
 }
 
 /// Convenience result alias using [`FilterRepoError`].
@@ -111,19 +146,21 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         let public = FilterRepoError::from(err);
-        let FilterRepoError::Io(inner) = public else {
+        let FilterRepoError::Io(ref inner) = public else {
             panic!("expected public I/O failure")
         };
         assert_eq!(inner.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(inner.to_string(), "writing rewrite maps failed: denied");
         assert!(inner.source().is_none());
+        assert_eq!(public.application_stage(), Some(Stage::WriteMaps));
 
         let os_error = io::Error::from_raw_os_error(2);
         let err = Err::<(), _>(os_error).at(Stage::OpenSession).unwrap_err();
         let public = FilterRepoError::from(err);
-        let FilterRepoError::Io(inner) = public else {
+        let FilterRepoError::Io(ref inner) = public else {
             panic!("expected transparent I/O failure")
         };
         assert_eq!(inner.raw_os_error(), Some(2));
+        assert_eq!(public.application_stage(), None);
     }
 }

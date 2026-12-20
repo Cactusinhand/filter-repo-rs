@@ -32,6 +32,9 @@ façade continues to accept `Options` and exposes no plan execution API.
 - Non-sensitive application warnings are exposed in `RewriteResult.warnings`
   and serialized as stable warning codes in `report.json`. Warning payloads do
   not contain matched content, paths or Git command diagnostics.
+- Contextual application failures retain their stage through
+  `FilterRepoError::application_stage()`. Raw OS errors keep their original
+  error code and compatibility behavior.
 - The CLI resolver selects standard cleanup for a full in-place rewrite when no
   cleanup flag is supplied. Direct library construction with
   `Options::default()` keeps cleanup disabled until the caller sets

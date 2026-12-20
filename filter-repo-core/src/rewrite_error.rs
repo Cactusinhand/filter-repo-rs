@@ -62,6 +62,10 @@ impl Stage {
             | Self::Cleanup => None,
         }
     }
+
+    pub fn has_context(self) -> bool {
+        self.context().is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -113,6 +117,14 @@ impl ApplicationError {
             Self::Partial(_) | Self::Domain(_) => io::ErrorKind::Other,
             Self::Stream(err) => err.kind(),
             Self::Adapter(err) => err.source.kind(),
+        }
+    }
+
+    pub fn compatibility_stage(&self) -> Option<Stage> {
+        match self {
+            Self::Partial(error) => error.compatibility_stage(),
+            Self::Adapter(error) if error.stage.has_context() => Some(error.stage),
+            _ => None,
         }
     }
 }
