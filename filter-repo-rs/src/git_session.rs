@@ -347,14 +347,18 @@ mod tests {
             .args(["hash-object", "--stdin"])
             .stdin(Stdio::from(OwnedFd::from(input)))
             .stdout(Stdio::piped());
-        let repo = tempfile::tempdir().unwrap();
-        let import = Command::new(repo.path().join("does-not-exist"));
+        // Some emulators report a missing executable as a child exiting
+        // with status 127. A NUL makes spawn itself fail on every host.
+        let mut import = Command::new("git");
+        import.arg("fast-import\0");
         let err = GitRewriteSession::open(export, Some(import), Default::default())
             .err()
             .unwrap();
-        assert!(err
-            .to_string()
-            .starts_with("failed to spawn git fast-import:"));
+        assert!(
+            err.to_string()
+                .starts_with("failed to spawn git fast-import:"),
+            "{err}"
+        );
         // A stranded child would still hold the other end (WouldBlock).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
