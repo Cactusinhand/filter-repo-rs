@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use crate::error::FilterRepoError;
 use crate::gitutil::GitCapabilities;
-use crate::pathutil::PathCompatPolicy;
+use crate::pathutil::{normalize_path_bytes, PathCompatPolicy};
 use crate::rules::RuleFiles;
 use filter_repo_core::plan::{
     CleanupPolicy, CommitPolicy, DatePolicy, ExportPolicy, OutputPolicy, PathPolicy, RefPolicy,
@@ -234,11 +234,6 @@ fn validate_options(opts: &Options) -> Result<(), FilterRepoError> {
     }
 
     for (old, new_) in &opts.path_renames {
-        if old == new_ {
-            return Err(FilterRepoError::invalid_options(
-                "path rename source and destination must differ",
-            ));
-        }
         if old.len() > MAX_PATH_BYTES || new_.len() > MAX_PATH_BYTES {
             return Err(FilterRepoError::invalid_options(
                 "path rename entries exceed supported length",
@@ -247,29 +242,6 @@ fn validate_options(opts: &Options) -> Result<(), FilterRepoError> {
     }
 
     Ok(())
-}
-
-fn normalize_library_path(path: &[u8], allow_empty: bool) -> Result<Vec<u8>, &'static str> {
-    if path.is_empty() {
-        return allow_empty.then(Vec::new).ok_or("path cannot be empty");
-    }
-    if path.starts_with(b"/")
-        || path.starts_with(b"\\\\")
-        || (path.len() >= 2 && path[1] == b':' && path[0].is_ascii_alphabetic())
-    {
-        return Err("absolute paths are not allowed");
-    }
-    let normalized = path
-        .iter()
-        .map(|&byte| if byte == b'\\' { b'/' } else { byte })
-        .collect::<Vec<_>>();
-    if normalized
-        .split(|&byte| byte == b'/')
-        .any(|part| part == b"." || part == b"..")
-    {
-        return Err("'.' and '..' path segments are not allowed");
-    }
-    Ok(normalized)
 }
 
 impl Options {
@@ -358,48 +330,42 @@ impl Options {
         }
     }
 
-    pub(crate) fn path_policy(&self) -> PathPolicy {
-        PathPolicy {
-            paths: self.paths.clone(),
-            path_globs: self.path_globs.clone(),
-            path_regexes: self.path_regexes.clone(),
-            invert_paths: self.invert_paths,
-            path_renames: self.path_renames.clone(),
-            path_compat_policy: self.path_compat_policy,
-        }
-    }
-
-    fn normalized_path_policy(&self) -> Result<PathPolicy, FilterRepoError> {
+    pub(crate) fn normalized_path_policy(&self) -> Result<PathPolicy, FilterRepoError> {
         let normalize = |value: &[u8], allow_empty: bool, flag: &str| {
-            normalize_library_path(value, allow_empty).map_err(|reason| {
+            normalize_path_bytes(value, allow_empty).map_err(|reason| {
                 FilterRepoError::invalid_options(format!(
                     "invalid {flag} path '{}': {reason}",
                     String::from_utf8_lossy(value)
                 ))
             })
         };
-        let mut policy = self.path_policy();
-        policy.paths = self
-            .paths
-            .iter()
-            .map(|path| normalize(path, false, "--path"))
-            .collect::<Result<_, _>>()?;
-        policy.path_globs = self
-            .path_globs
-            .iter()
-            .map(|path| normalize(path, false, "--path-glob"))
-            .collect::<Result<_, _>>()?;
-        policy.path_renames = self
-            .path_renames
-            .iter()
-            .map(|(old, new)| {
-                Ok((
-                    normalize(old, true, "--path-rename")?,
-                    normalize(new, true, "--path-rename")?,
-                ))
-            })
-            .collect::<Result<_, FilterRepoError>>()?;
-        Ok(policy)
+        let mut path_renames = Vec::with_capacity(self.path_renames.len());
+        for (old, new) in &self.path_renames {
+            let old = normalize(old, true, "--path-rename")?;
+            let new = normalize(new, true, "--path-rename")?;
+            if old == new {
+                return Err(FilterRepoError::invalid_options(
+                    "path rename source and destination must differ",
+                ));
+            }
+            path_renames.push((old, new));
+        }
+        Ok(PathPolicy {
+            paths: self
+                .paths
+                .iter()
+                .map(|p| normalize(p, false, "--path"))
+                .collect::<Result<_, _>>()?,
+            path_globs: self
+                .path_globs
+                .iter()
+                .map(|p| normalize(p, false, "--path-glob"))
+                .collect::<Result<_, _>>()?,
+            path_regexes: self.path_regexes.clone(),
+            invert_paths: self.invert_paths,
+            path_renames,
+            path_compat_policy: self.path_compat_policy,
+        })
     }
 
     pub(crate) fn safety_policy(&self) -> SafetyPolicy {

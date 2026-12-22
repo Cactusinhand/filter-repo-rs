@@ -39,7 +39,7 @@ filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 - Since 1.2.0, range previews can include the optional top-level `inherited_path_changes` field. It counts inherited entries moved or removed without an exported change for that path. In 1.2.0, a missing field means zero. Even `no_match` can change the selected tree. Preview skips import and final verification.
 - `--path docs/secret.md` uses a byte prefix and also matches `docs/secret.md.bak`. Use the anchored regex above for a single file. Use a trailing slash for a directory.
 
-For example, if 6 of 7 file changes are under `data/`, the command above reports `matched` with `counts.matched = 6` and `counts.selected = 1`. If the directory is absent, inversion selects all 7 changes. Check `status` before starting a rewrite.
+After a successful exit, check `schema_version` and the requested and effective refs. Use `counts.matched > 0` to tell whether the target appeared in exported changes. With `--invert-paths`, if none of 7 changes match, all 7 are selected and the status is `no_match`. If all 7 match, zero are selected and the status is `matched`. Review inherited changes separately before deciding to rewrite.
 
 ### Keep only the latest data snapshot on main
 
@@ -51,6 +51,8 @@ sh filter-repo-rs/examples/keep-latest-data.sh "$PWD/target/release/filter-repo-
 ```
 
 The script creates a full disposable clone, previews and rewrites local `main`, then restores the entire tracked directory in one commit. It verifies the root tree ID and a single remaining `data/` change. Stdout contains the preview. Check the script's final exit status and inspect the clone printed on stderr. Other refs, including `origin/main`, retain the old history. Nothing is pushed.
+
+This checkout's example passes `--config /dev/null` to both calls. It ignores `FILTER_REPO_RS_CONFIG` and any tracked `.filter-repo-rs.toml` while preserving the file in the final tree. Normal CLI configuration lookup is unchanged. The example keeps empty commits so that even a history containing only `data/` can be restored.
 
 ## Quick Examples
 
@@ -403,9 +405,12 @@ Real runs use `.git/filter-repo/`. Filter previews write optional reports under 
 - `report.txt` or `report.json` — optional summary with sample paths
 - `report.json` uses top-level `schema_version: 1`. `statistics.refs_rewritten`
   counts reference-name mappings in `ref-map`.
-- `report.json` may include a `warnings` array with stable codes such as
-  `partial_sensitive`, `missing_origin`, and `dropped_blob_tags`. It excludes
-  matched content and command diagnostics.
+- In this checkout, the optional `warnings` array in a filter's `report.json` uses stable codes.
+  `partial_sensitive` applies to scoped sensitive previews and rewrites.
+  `missing_origin` appears only when a real sensitive rewrite would fetch but has no origin.
+  `path_blob_tags` flags data still reachable through tags after path filtering.
+  `dropped_blob_tags` includes a `count` of tags removed by blob filters.
+  Warning entries exclude matched content, paths and command diagnostics.
 - `windows-path-report.txt` — Windows path compatibility details (written automatically when paths are sanitized/skipped)
 
 **Keep these files private.** Only `--dump-streams` enables `debug/fast-export.original` and `debug/fast-export.filtered` under the corresponding directory. Both can contain secrets, including removed content. Backups, older exports and detection drafts may also contain original data. Git garbage collection does not remove them. Review individual files before sharing.

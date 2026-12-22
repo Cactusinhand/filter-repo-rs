@@ -17,7 +17,7 @@ case "$tool" in
     *) fail "The binary path must be absolute." ;;
 esac
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
-unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE FRRS_DEBUG
+unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE FRRS_DEBUG FILTER_REPO_RS_CONFIG
 export GIT_TERMINAL_PROMPT=0
 git --version >&2
 version=$("$tool" --version)
@@ -34,8 +34,9 @@ original=$(git rev-parse "$ref")
 tree=$(git rev-parse "$original^{tree}")
 [ "$(git cat-file -t "$original:data")" = tree ] || fail "Expected a tracked data/ directory."
 
-# Keeping empty commits also handles histories consisting entirely of data/ changes.
-set -- --refs "$ref" --path data/ --invert-paths --prune-empty never
+# Use the same empty TOML input for both calls, even if the clone tracks a config.
+# Keep empty commits so a data-only history still has a branch to restore onto.
+set -- --config /dev/null --refs "$ref" --path data/ --invert-paths --prune-empty never
 "$tool" --preview-json "$@"
 "$tool" "$@" >&2
 [ "$(git symbolic-ref HEAD)" = "$ref" ] || fail "Unexpected branch after rewrite."

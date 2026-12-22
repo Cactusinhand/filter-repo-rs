@@ -58,6 +58,7 @@ struct Memory {
     live_queries: Rc<RefCell<Vec<u32>>>,
     stages: Rc<RefCell<Vec<&'static str>>>,
     maps: RefCell<Option<(CommitMap, RefMap)>>,
+    reported_warnings: RefCell<Vec<RewriteWarning>>,
     updates: RefCell<Option<RefUpdates>>,
     head: RefCell<Option<String>>,
 }
@@ -304,6 +305,7 @@ impl ReportSink for Memory {
         result: &RewriteResult,
         _: EventSink<'_>,
     ) -> io::Result<()> {
+        self.reported_warnings.replace(result.warnings.clone());
         if dry_run {
             assert_eq!(result.statistics.refs_rewritten, 0);
             assert!(result.commit_map.is_empty() && result.ref_map.is_empty());
@@ -896,13 +898,13 @@ fn run_with_repository(
             RewriteEvent::Completed => "completed",
         });
     };
-    crate::application::run(&plan, memory, &events, |plan, events| {
+    crate::application::run_with_context(&plan, memory, &events, |context, events| {
         memory.record("prepare").at(Stage::Prepare)?;
         let ports = RewritePorts {
             events,
             ..memory.ports()
         };
-        execute(plan, ports, None)
+        context.execute(ports, None)
     })
 }
 
@@ -955,6 +957,7 @@ fn sensitive_fetch_requires_full_scope_origin_and_fetch_enabled() {
         plan.output_policy.quiet = true;
         plan.safety_policy.backup = true;
         let result = run_with_repository(&memory, plan).unwrap();
+        assert_eq!(memory.reported_warnings.take(), result.warnings);
         let mut calls = memory.stages.take();
         if partial {
             assert_eq!(calls.remove(1), "partial_notice");

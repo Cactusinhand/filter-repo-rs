@@ -102,6 +102,10 @@ Download `SHA256SUMS` and your archive from the [same release](https://github.co
 
 从同一发布页下载校验清单和对应压缩包，保存到同一目录。核对文件名和完整的 SHA-256 值，若不一致请停止安装。
 
+Use an empty directory for the v1.2.0 checks below. Since v1.1.0 the archive filenames have stayed the same, but the executable inside no longer has a target suffix. Update extraction commands written for v1.0.5.
+
+以下步骤在空目录中验收 v1.2.0。从 v1.1.0 起，压缩包文件名保持不变，包内可执行文件名去掉了平台后缀。沿用 v1.0.5 的脚本时，请同步修改解包命令。
+
 | Platform | Archive | Executable |
 | --- | --- | --- |
 | Linux x64 GNU | `filter-repo-rs-x86_64-unknown-linux-gnu.tar.gz` | `filter-repo-rs` |
@@ -116,9 +120,11 @@ archive=filter-repo-rs-aarch64-apple-darwin.tar.gz
 expected=$(awk -v name="$archive" '$2 == name {print $1}' SHA256SUMS)
 actual=$(shasum -a 256 "$archive" | awk '{print $1}')
 [ -n "$expected" ] && [ "$actual" = "$expected" ] || exit 1
-tar -xzf "$archive" filter-repo-rs
-git --version
-./filter-repo-rs --version
+tar -xzf "$archive" filter-repo-rs || exit 1
+git --version || exit 1
+version=$(./filter-repo-rs --version) || exit 1
+[ "$version" = "filter-repo-rs 1.2.0" ] || exit 1
+printf '%s\n' "$version"
 ```
 
 On Linux, use `sha256sum "$archive"` in place of `shasum -a 256 "$archive"` if needed.
@@ -132,9 +138,13 @@ $expected = Get-Content SHA256SUMS | ForEach-Object {
     if ($name -eq $archive) { $hash }
 }
 if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $expected) { throw 'Checksum mismatch' }
-Expand-Archive -LiteralPath $archive -DestinationPath .\bin
-git --version
-.\bin\filter-repo-rs.exe --version
+Expand-Archive -LiteralPath $archive -DestinationPath .\bin -ErrorAction Stop
+$git = Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+& $git.Source --version
+if ($LASTEXITCODE -ne 0) { throw 'Git version check failed' }
+$version = .\bin\filter-repo-rs.exe --version
+if ($LASTEXITCODE -ne 0 -or $version -cne 'filter-repo-rs 1.2.0') { throw 'CLI version check failed' }
+$version
 ```
 
 ## CI 构建与发布

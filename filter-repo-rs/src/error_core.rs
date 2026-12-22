@@ -8,16 +8,20 @@ use filter_repo_core::rewrite_error::{ApplicationError, Stage};
 #[derive(Debug)]
 struct ApplicationDiagnostic {
     stage: Stage,
-    message: String,
+    error: io::Error,
 }
 
 impl fmt::Display for ApplicationDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        self.error.fmt(f)
     }
 }
 
-impl StdError for ApplicationDiagnostic {}
+impl StdError for ApplicationDiagnostic {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.error.source()
+    }
+}
 
 /// Top-level error type for filter-repo-rs operations.
 ///
@@ -64,18 +68,7 @@ impl StdError for FilterRepoError {
 
 impl From<ApplicationError> for FilterRepoError {
     fn from(err: ApplicationError) -> Self {
-        let stage = err.compatibility_stage();
-        let compatible = err.into_compat_io();
-        match stage {
-            Some(stage) => Self::Io(io::Error::new(
-                compatible.kind(),
-                ApplicationDiagnostic {
-                    stage,
-                    message: compatible.to_string(),
-                },
-            )),
-            None => Self::Io(compatible),
-        }
+        Self::from_application(err, ApplicationError::into_compat_io)
     }
 }
 
@@ -117,6 +110,25 @@ impl FilterRepoError {
         FilterRepoError::Exit(code)
     }
 
+    // A recovery notice may add text to the diagnostic. Capture the stage
+    // before that conversion consumes the original error.
+    pub(crate) fn from_application(
+        err: ApplicationError,
+        diagnostic: impl FnOnce(ApplicationError) -> io::Error,
+    ) -> Self {
+        let stage = err.compatibility_stage();
+        let error = diagnostic(err);
+        match stage {
+            Some(stage) => Self::Io(io::Error::new(
+                error.kind(),
+                ApplicationDiagnostic { stage, error },
+            )),
+            None => Self::Io(error),
+        }
+    }
+
+    /// The failing rewrite operation, when available. Transparent raw OS
+    /// errors keep their numeric code instead of gaining a wrapper.
     pub fn application_stage(&self) -> Option<Stage> {
         let FilterRepoError::Io(error) = self else {
             return None;
@@ -162,5 +174,18 @@ mod tests {
         };
         assert_eq!(inner.raw_os_error(), Some(2));
         assert_eq!(public.application_stage(), None);
+    }
+
+    #[test]
+    fn partial_failure_retains_its_stage_when_recovery_adds_a_notice() {
+        let os_error = io::Error::from_raw_os_error(2);
+        let cause = Err::<(), _>(os_error).at(Stage::Cleanup).unwrap_err();
+        let failure = ApplicationError::Partial(Box::new(cause));
+        let public = FilterRepoError::from_application(failure, |error| {
+            io::Error::new(error.kind(), format!("{error}\nInspect recovery.json"))
+        });
+        assert_eq!(public.application_stage(), Some(Stage::Cleanup));
+        assert!(public.to_string().ends_with("Inspect recovery.json"));
+        assert_eq!(public.to_string().matches("partially rewritten").count(), 1);
     }
 }

@@ -16,7 +16,7 @@ Layout
 - `finalize_failures.rs` — Git and artifact failures, restoration of prior confirmation markers, post-checkout ref drift and skipped cleanup
 - `history_integrity.rs` — independent roots, empty commits, incomplete streams, concurrent edits and ref transaction failures
 - `large_payload.rs` — streamed replacements, discarded payload framing and packed-object reuse
-- `keep_latest_data.rs` — isolated POSIX snapshot script and tree verification
+- `keep_latest_data.rs` — POSIX snapshot restoration, data-only histories, configuration isolation, tree identity and remote-tracking refs
 - `library_compat.rs` — public paths, helper signatures, file constructors and replacement fields
 - `maps.rs` — commit-map and ref-map content
 - `memory.rs` — memory-related stress and repeated operations
@@ -35,7 +35,7 @@ Layout
 - `paths.rs` — path selection, globs, regex, quoting behavior
 - `performance.rs` — larger data set timings and scaling smoke checks
 - `platform.rs` — cross‑platform path, Unicode, line endings, permissions
-- `preview.rs` — CLI selector counts, ref scope, artifact isolation and safe diagnostics
+- `preview.rs` — inverted and inherited changes, ref scope, artifact isolation, CLI and library report warnings and failure stages
 - `rename.rs` — branch and tag renames (HEAD tracking)
 - `replace.rs` — replace-text content filters
 - `reports.rs` — human report counters and samples

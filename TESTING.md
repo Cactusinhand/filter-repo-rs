@@ -55,6 +55,12 @@ cargo test -p filter-repo-rs --locked --lib
 # Focused integration area
 cargo test -p filter-repo-rs --test stream
 
+# CLI and Rust library preview contracts on Linux, macOS and Windows
+cargo test --locked -p filter-repo-rs --test preview --test library_compat -- --test-threads=1
+
+# POSIX example on Linux and macOS
+cargo test --locked -p filter-repo-rs --test keep_latest_data -- --test-threads=1
+
 # Memory/stress suite (stable mode)
 cargo test -p filter-repo-rs --test memory -- --test-threads=1
 
@@ -62,6 +68,7 @@ cargo test -p filter-repo-rs --test memory -- --test-threads=1
 cargo package --workspace --locked
 
 # CI-parity full regression (integration suites isolated)
+set -euo pipefail
 cargo test --workspace --locked --lib --bins -- --test-threads=1
 for test_file in filter-repo-core/tests/*.rs filter-repo-rs/tests/*.rs; do
   package="${test_file%%/*}"
@@ -69,6 +76,12 @@ for test_file in filter-repo-core/tests/*.rs filter-repo-rs/tests/*.rs; do
   cargo test --locked -p "$package" --test "$suite" -- --test-threads=1
 done
 ```
+
+If offline package verification resolves an older registry copy of the same
+core version, retry `cargo package --workspace --locked` with an isolated
+`CARGO_HOME` and registry access. Verify the core archive against the checksum
+in the packaged CLI lockfile. Give a changed core a fresh version before
+publishing and update the CLI's exact dependency.
 
 ## Flaky Test Policy
 
@@ -106,20 +119,16 @@ same pattern in multiple test files.
 
 ### Examples
 
-```rust
-// BAD: full secret-like literal appears in the source blob
-let slack = b"xoxb-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx";
+Use placeholders such as `<synthetic-token>` and `<example-webhook>` in
+documentation. Construct test inputs at runtime, including in examples
+that explain what to avoid.
 
-// GOOD: split at the fixed prefix, then reassemble at runtime
+```rust
 let slack: Vec<u8> =
     [b"xoxb" as &[u8], b"-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx"].concat();
 ```
 
 ```rust
-// BAD
-let url = "https://hooks.slack.com/services/T12345678/B12345678/abcdefghij";
-
-// GOOD
 let domain = ["hooks", "slack", "com"].join(".");
 let url = format!("https://{}/services/T12345678/B12345678/abcdefghij", domain);
 ```

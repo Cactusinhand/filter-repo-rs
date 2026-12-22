@@ -59,6 +59,10 @@ Version 1.2.0 adds a configurable detection limit and a recovery record. Check `
 - 检出后、清理前和报告成功前都会复核引用与 HEAD。引用事务中止后，只有确认原状态已恢复，才会还原旧的 `already_ran` 标记。
 - 失败后请停止后续任务。检出失败时，仅当引用和 HEAD 仍与预期结果相符，工具才尝试恢复。后续步骤仍可能留下部分结果。请检查 Git 目录下的 `filter-repo/recovery.json`，在独立克隆中重试。旧的可选报告和引用映射会在不再生成时归档到 `previous-*/`。
 
+The [current POSIX snapshot example](https://github.com/Cactusinhand/filter-repo-rs/blob/main/filter-repo-rs/examples/keep-latest-data.sh) uses an empty configuration for both preview and rewrite. It preserves tracked configuration files and supports histories containing only `data/`.
+
+当前源码中的 POSIX 快照示例在预演和正式改写时使用同一份空配置，保留受跟踪的配置文件，也支持历史中只有 `data/` 的仓库。
+
 [Source guide](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.md) · [源码版中文指南](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.zh-CN.md)
 
 ## Version 1.2.0

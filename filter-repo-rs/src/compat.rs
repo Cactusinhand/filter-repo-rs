@@ -116,7 +116,10 @@ pub fn handle_file_change_line(
     line: &[u8],
     opts: &Options,
 ) -> Result<engine::HandleFileChangeOutcome, String> {
-    engine::handle_file_change_with_policy(line, &opts.path_policy())
+    let policy = opts
+        .normalized_path_policy()
+        .map_err(|err| err.to_string())?;
+    engine::handle_file_change_with_policy(line, &policy)
 }
 
 #[doc(hidden)]

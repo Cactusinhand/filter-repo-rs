@@ -138,14 +138,9 @@ impl<'a> Publication<'a> {
             return error.into_compat_io();
         }
         // Never copy a command, path or error message into the journal.
-        let phase = match &error {
-            ApplicationError::Partial(cause) => cause.as_ref(),
-            other => other,
-        };
-        let stage = match phase {
-            ApplicationError::Adapter(adapter) => format!("{:?}", adapter.stage),
-            _ => "Publication".to_owned(),
-        };
+        let stage = error
+            .stage()
+            .map_or_else(|| "Publication".to_owned(), |stage| format!("{stage:?}"));
         let save = || -> io::Result<()> {
             validate_directory(self.dir)?;
             let path = self.dir.join(RECORD);

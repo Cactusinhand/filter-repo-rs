@@ -242,6 +242,23 @@ fn blocked_report_preserves_refs_maps_and_checkout() {
     assert!(find_git_command(&commands, "reset").is_none());
     assert!(find_git_command(&commands, "rm").is_none());
     assert!(repo.join("drop").exists());
+
+    let before = git(repo, &["show-ref", "--head"]);
+    let error = run_tool(repo, |options| {
+        options.paths.push(b"drop".to_vec());
+        options.invert_paths = true;
+        options.write_report_json = true;
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.application_stage(),
+        Some(filter_repo_rs::Stage::PreparePublication)
+    );
+    assert!(error.to_string().contains("partially rewritten"));
+    assert_eq!(git(repo, &["show-ref", "--head"]), before);
+    assert!(repo.join("drop").exists());
+    assert!(!meta.join("already_ran").exists());
+    assert!(!meta.join("recovery.json").exists());
 }
 
 #[test]

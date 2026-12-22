@@ -120,12 +120,24 @@ impl ApplicationError {
         }
     }
 
-    pub fn compatibility_stage(&self) -> Option<Stage> {
+    /// The operation recorded by the adapter, including after a partial write.
+    pub fn stage(&self) -> Option<Stage> {
         match self {
-            Self::Partial(error) => error.compatibility_stage(),
-            Self::Adapter(error) if error.stage.has_context() => Some(error.stage),
+            Self::Partial(inner) => inner.stage(),
+            Self::Adapter(error) => Some(error.stage),
             _ => None,
         }
+    }
+
+    /// Preserve raw OS codes for transparent adapters. Contextual and partial
+    /// errors already have a diagnostic wrapper that can carry the stage.
+    pub fn compatibility_stage(&self) -> Option<Stage> {
+        if let Self::Adapter(error) = self {
+            if !error.stage.has_context() && error.source.raw_os_error().is_some() {
+                return None;
+            }
+        }
+        self.stage()
     }
 }
 

@@ -202,7 +202,7 @@ fn raw_streams_require_separate_explicit_permission() {
 }
 
 fn preview(repo: &Path, args: &[&str]) -> Value {
-    let mut flags = vec!["--preview-json", "--debug-mode"];
+    let mut flags = vec!["--preview-json"];
     flags.extend_from_slice(args);
     let out = cli(repo, &flags, 0);
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -210,6 +210,45 @@ fn preview(repo: &Path, args: &[&str]) -> Value {
     assert_eq!(report["count_unit"], "file_change");
     assert!(!String::from_utf8_lossy(&out.stdout).contains("fixture-private"));
     report
+}
+
+#[test]
+fn inverted_preview_status_tracks_matches_even_when_selection_is_empty() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    let before = snapshot(&repo);
+    let main = "refs/heads/main";
+    let topic = "refs/remotes/origin/topic";
+    for (pattern, status, matched, selected) in [
+        ("^absent/", "no_match", 0, 7),
+        ("^docs/", "matched", 4, 3),
+        (".*", "matched", 7, 0),
+    ] {
+        let report = preview(
+            &repo,
+            &[
+                "--ref",
+                main,
+                "--ref",
+                topic,
+                "--path-regex",
+                pattern,
+                "--invert-paths",
+            ],
+        );
+        assert_eq!(report["scope"]["refs"], json!([main, topic]));
+        assert_eq!(report["scope"]["effective_refs"], json!([main, topic]));
+        assert_eq!(report["scope"]["partial"], true);
+        assert_eq!(report["scope"]["local_only"], true);
+        assert_eq!(report["status"], status);
+        assert_eq!(
+            report["counts"],
+            json!({"total": 7, "matched": matched, "selected": selected})
+        );
+        assert!(report.get("inherited_path_changes").is_none());
+        assert_eq!(snapshot(&repo), before);
+        assert!(!repo.join(".git/filter-repo").exists());
+    }
 }
 
 #[test]
@@ -225,6 +264,13 @@ fn a_range_preview_distinguishes_inherited_edits_from_exported_matches() {
         json!({"total":1,"matched":0,"selected":1})
     );
     assert_eq!(report["inherited_path_changes"], 1);
+    assert_eq!(report["scope"]["refs"], json!(["HEAD^..HEAD"]));
+    assert_eq!(
+        report["scope"]["effective_refs"],
+        json!(["refs/heads/main"])
+    );
+    assert_eq!(snapshot(&repo), before);
+    assert!(!repo.join(".git/filter-repo").exists());
     let rename = preview(
         &repo,
         &["--ref", "HEAD^..HEAD", "--path-rename", "docs/:dst/"],
@@ -251,7 +297,8 @@ fn path_matches_are_scoped_to_exported_history_before_inversion_and_renames() {
     let before = snapshot(&repo);
     let main = "refs/heads/main";
     let topic = "refs/remotes/origin/topic";
-    let all = preview(&repo, &["--path", "topic only"]);
+    // Debug diagnostics must still leave stdout as a single JSON object.
+    let all = preview(&repo, &["--debug-mode", "--path", "topic only"]);
     assert_eq!(all["status"], "matched");
     assert_eq!(all["scope"]["refs"], json!(["--all"]));
     assert_eq!(all["scope"]["partial"], false);
@@ -397,6 +444,130 @@ fn library_revision_selection_preserves_the_same_refs_and_origin_as_the_cli() {
 }
 
 #[test]
+fn sensitive_scope_warnings_reach_the_cli_and_library_reports_before_publication() {
+    for (partial, dry_run, warning) in [
+        (true, true, Some("partial_sensitive")),
+        (true, false, Some("partial_sensitive")),
+        (false, true, None),
+        (false, false, Some("missing_origin")),
+    ] {
+        let root = fixture();
+        let cli_repo = root.path().join("clone");
+        let library_repo = root.path().join("library");
+        git(
+            root.path(),
+            &["clone", "--no-local", "-q", "seed", "library"],
+        );
+        // No real remote is contacted. Full previews skip the origin lookup.
+        if !partial {
+            for repo in [&cli_repo, &library_repo] {
+                git(repo, &["remote", "remove", "origin"]);
+            }
+        }
+        let before = dry_run.then(|| (snapshot(&cli_repo), snapshot(&library_repo)));
+        let mut args = vec!["--sensitive", "--force", "--quiet", "--write-report-json"];
+        if partial {
+            args.extend(["--ref", "refs/heads/main"]);
+        }
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let out = cli(&cli_repo, &args, 0);
+        let opts = filter_repo_rs::Options {
+            source: library_repo.clone(),
+            target: library_repo.clone(),
+            refs: vec![if partial { "refs/heads/main" } else { "--all" }.into()],
+            sensitive: true,
+            force: true,
+            quiet: true,
+            dry_run,
+            write_report_json: true,
+            cleanup: if partial || dry_run {
+                filter_repo_rs::opts::CleanupMode::None
+            } else {
+                filter_repo_rs::opts::CleanupMode::Standard
+            },
+            ..Default::default()
+        };
+        filter_repo_rs::run(&opts).unwrap();
+        let expected = warning.map(|code| json!([{"code": code}]));
+        let report = |repo: &Path| {
+            let meta = repo.join(".git/filter-repo");
+            let file = if dry_run {
+                "preview/report.json"
+            } else {
+                "report.json"
+            };
+            let mut report: Value =
+                serde_json::from_slice(&fs::read(meta.join(file)).unwrap()).unwrap();
+            assert_eq!(report.get("warnings"), expected.as_ref(), "{args:?}");
+            assert_eq!(meta.join("already_ran").exists(), !dry_run);
+            assert_eq!(meta.join("commit-map").exists(), !dry_run);
+            report["metadata"]
+                .as_object_mut()
+                .unwrap()
+                .remove("timestamp");
+            report
+        };
+        assert_eq!(report(&cli_repo), report(&library_repo));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr
+                .matches("limited to the selected local revisions")
+                .count(),
+            usize::from(partial)
+        );
+        assert_eq!(
+            stderr.matches("no 'origin' remote found").count(),
+            usize::from(!partial && !dry_run)
+        );
+        if let Some((cli_before, library_before)) = before {
+            assert_eq!(snapshot(&cli_repo), cli_before);
+            assert_eq!(snapshot(&library_repo), library_before);
+        } else {
+            assert_eq!(
+                git(&cli_repo, &["show-ref", "--head"]),
+                git(&library_repo, &["show-ref", "--head"])
+            );
+            let map = ".git/filter-repo/commit-map";
+            assert_eq!(
+                fs::read(cli_repo.join(map)).unwrap(),
+                fs::read(library_repo.join(map)).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn library_preview_preserves_the_report_failure_stage_without_touching_history() {
+    let root = fixture();
+    let repo = root.path().join("clone");
+    let before = snapshot(&repo);
+    fs::create_dir_all(repo.join(".git/filter-repo/preview/report.json")).unwrap();
+    let out = cli(&repo, &["--preview-json", "--write-report-json"], 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({"schema_version":1,"status":"error","stage":"preview"})
+    );
+    let error = filter_repo_rs::run(&filter_repo_rs::Options {
+        source: repo.clone(),
+        target: repo.clone(),
+        dry_run: true,
+        preview_json: true,
+        write_report_json: true,
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.application_stage(),
+        Some(filter_repo_rs::Stage::Preview)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&error.to_string()));
+    assert_eq!(snapshot(&repo), before);
+    assert!(files(&repo.join(".git/filter-repo")).is_empty());
+}
+
+#[test]
 fn malformed_scope_is_an_error_never_a_fallback_or_a_miss() {
     let root = fixture();
     let repo = root.path().join("clone");
@@ -425,6 +596,19 @@ fn malformed_scope_is_an_error_never_a_fallback_or_a_miss() {
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(report["status"], "error");
         assert_eq!(report["stage"], "preview");
+        let error = filter_repo_rs::run(&filter_repo_rs::Options {
+            source: repo.clone(),
+            target: repo.clone(),
+            refs: vec![arg.into()],
+            dry_run: true,
+            preview_json: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.application_stage(),
+            Some(filter_repo_rs::Stage::ValidateRefs)
+        );
     }
     cli(&repo, &["--refs", "--preview-json"], 2);
     cli(&repo, &["--path", "--dry-run"], 2);

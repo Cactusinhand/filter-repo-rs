@@ -58,37 +58,57 @@ fn validated_plan_compiles_rule_files_before_execution() {
 
 #[test]
 fn library_run_rejects_non_repository_relative_paths_before_writing() {
-    let temp = tempfile::tempdir().unwrap();
-    let repo = temp.path();
-    assert_eq!(common::run_git(repo, &["init", "-q"]).0, 0);
-    assert_eq!(common::run_git(repo, &["config", "user.name", "Test"]).0, 0);
-    assert_eq!(
-        common::run_git(repo, &["config", "user.email", "test@example.invalid"]).0,
-        0
-    );
-    std::fs::write(repo.join("keep"), "content\n").unwrap();
-    assert_eq!(common::run_git(repo, &["add", "."]).0, 0);
-    assert_eq!(common::run_git(repo, &["commit", "-qm", "seed"]).0, 0);
+    let repo = &common::init_repo();
     let before = common::run_git(repo, &["show-ref", "--head"]).1;
+    assert!(!before.is_empty());
     for path in [
-        b"./keep".as_slice(),
-        b"/keep".as_slice(),
-        b"dir/../keep".as_slice(),
+        "./keep",
+        "/keep",
+        "dir/../keep",
+        r"\keep",
+        r"\\host\share",
+        "dir\0file",
     ] {
         let opts = Options {
             source: repo.to_path_buf(),
             target: repo.to_path_buf(),
-            paths: vec![path.to_vec()],
+            paths: vec![path.as_bytes().to_vec()],
             quiet: true,
             ..Default::default()
         };
+        assert!(opts.validated_rewrite_plan().is_err(), "accepted {path:?}");
         assert!(matches!(
             filter_repo_rs::run(&opts),
             Err(filter_repo_rs::FilterRepoError::InvalidOptions(_))
         ));
         assert_eq!(common::run_git(repo, &["show-ref", "--head"]).1, before);
-        assert!(!repo.join(".git/filter-repo/already_ran").exists());
+        assert!(!repo.join(".git/filter-repo").exists());
     }
+}
+
+#[test]
+fn library_validates_globs_and_both_rename_prefixes_after_normalization() {
+    let mut opts = Options {
+        path_globs: vec![br"\docs\*".to_vec()],
+        ..Default::default()
+    };
+    assert!(opts.validated_rewrite_plan().is_err());
+    opts.path_globs.clear();
+    for (old, new) in [(r"\docs", "dst"), ("src", r"\dst"), (r"src\", "src/")] {
+        opts.path_renames = vec![(old.as_bytes().to_vec(), new.as_bytes().to_vec())];
+        assert!(opts.validated_rewrite_plan().is_err(), "{old:?} -> {new:?}");
+    }
+    opts.paths = vec![b"src\\\xff".to_vec()];
+    opts.path_renames = vec![(br"src\".to_vec(), Vec::new())];
+    let plan = opts.validated_rewrite_plan().unwrap();
+    assert!(plan.path_policy.matches(b"src/\xff.txt"));
+    assert_eq!(
+        plan.path_policy.rewrite(b"src/\xff.txt".to_vec()),
+        b"\xff.txt"
+    );
+    opts.paths.clear();
+    let change = handle_file_change_line(b"D src/file\n", &opts).unwrap();
+    assert_eq!(change.line.unwrap(), b"D file\n");
 }
 
 #[test]

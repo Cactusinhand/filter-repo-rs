@@ -39,7 +39,7 @@ filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 - 从 1.2.0 起，按范围预演时还要检查可选的顶层字段 `inherited_path_changes`。它统计导出流中没有对应变更、但会被移动或删除的继承条目。在 1.2.0 中，字段缺失表示零。即使状态是 `no_match`，选中提交的文件树也可能改变。预演跳过导入和最终校验。
 - `--path docs/secret.md` 按字节前缀匹配，也会选中 `docs/secret.md.bak`。精确选择单文件请用上表中的首尾锚定正则，选择目录请带上结尾的斜杠。
 
-例如，某仓库有 7 条文件变更，其中 6 条位于 `data/`。上面的命令返回 `matched`，`counts.matched` 为 6，反选后的 `counts.selected` 为 1。若目标路径不存在，反选仍会选中全部 7 条，脚本应先检查 `status` 再决定是否执行。
+进程成功退出后，先核对 `schema_version`、请求的引用和实际导出的引用，再用 `counts.matched > 0` 判断导出记录是否命中目标。启用 `--invert-paths` 时，若 7 条变更全部未命中，反选会选中 7 条，状态为 `no_match`。若 7 条全部命中，反选会选中 0 条，状态为 `matched`。决定是否改写前还要单独核对继承路径的影响。
 
 ### 在 main 上只保留最新的数据快照
 
@@ -51,6 +51,8 @@ sh filter-repo-rs/examples/keep-latest-data.sh "$PWD/target/release/filter-repo-
 ```
 
 脚本创建一次性完整克隆，预演并改写本地 `main`，再通过一次提交恢复整个受跟踪目录。它会检查根文件树哈希是否一致，以及 `data/` 是否只剩一次变更。stdout 给出预演结果，最终成败以脚本退出码为准。克隆路径在 stderr 中，可供检查。包括 `origin/main` 在内的其他引用仍保留旧历史。脚本不会推送。
+
+当前源码中的示例在预演和正式改写时都用 `--config /dev/null` 指定空配置，忽略 `FILTER_REPO_RS_CONFIG` 和仓库中的 `.filter-repo-rs.toml`，受跟踪的配置文件仍原样保留。普通 CLI 的配置查找方式不变。脚本会保留空提交，因此历史中只有 `data/` 的仓库也能恢复最新快照。
 
 ## 快速示例
 
@@ -401,9 +403,12 @@ git -C restored-repo.git fsck --full
 - `report.txt` 或 `report.json` — 可选摘要及路径样本
 - `report.json` 顶层包含 `schema_version: 1`。`statistics.refs_rewritten`
   表示 `ref-map` 中的引用名称映射数量。
-- `report.json` 可能包含 `warnings` 数组，使用
-  `partial_sensitive`、`missing_origin`、`dropped_blob_tags` 等稳定代码，
-  不包含匹配内容或命令诊断信息。
+- 当前源码版的过滤报告 `report.json` 中，可选的 `warnings` 数组使用稳定代码。
+  部分范围的敏感预演和正式改写都会记录 `partial_sensitive`。
+  只有正式敏感改写需要拉取远端却找不到 origin 时，才会记录 `missing_origin`。
+  `path_blob_tags` 提示按路径过滤后仍可通过标签访问原始数据。
+  `dropped_blob_tags` 的 `count` 表示文件对象过滤规则移除的标签数。
+  警告条目不包含匹配内容、路径或命令诊断信息。
 - `windows-path-report.txt` — Windows 路径兼容详情（当发生 sanitize/skip 时自动生成）
 
 **请妥善保管这些文件。** 只有显式传入 `--dump-streams` 才会在相应目录下写入 `debug/fast-export.original` 和 `debug/fast-export.filtered`。两者都可能含密钥及被删除的内容。备份、旧版本导出和检测草稿也可能保留原始数据，Git 垃圾回收不会删除它们。分享前请逐个检查文件。

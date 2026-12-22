@@ -301,23 +301,25 @@ impl PathLikeKind {
     }
 }
 
-fn normalize_cli_path_like_str(
-    s: &str,
+fn normalize_path_like_bytes(
+    bytes: &[u8],
     allow_empty: bool,
     kind: PathLikeKind,
 ) -> Result<Vec<u8>, String> {
-    if s.is_empty() {
+    if bytes.is_empty() {
         if allow_empty {
             return Ok(Vec::new());
         }
         return Err(kind.empty_error().to_string());
     }
 
-    let bytes = s.as_bytes();
+    if bytes.contains(&0) {
+        return Err("Git paths cannot contain a NUL byte".to_string());
+    }
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return Err(kind.absolute_windows_error().to_string());
     }
-    if s.starts_with("//") || s.starts_with("\\\\") || s.starts_with('/') {
+    if bytes.starts_with(b"/") || bytes.starts_with(b"\\\\") {
         return Err(kind.absolute_prefix_error().to_string());
     }
 
@@ -339,6 +341,12 @@ fn normalize_cli_path_like_str(
     Ok(out)
 }
 
+/// Normalize repository-relative selectors and rename prefixes without
+/// requiring a UTF-8 representation. Leave paths read from Git untouched.
+pub fn normalize_path_bytes(bytes: &[u8], allow_empty: bool) -> Result<Vec<u8>, String> {
+    normalize_path_like_bytes(bytes, allow_empty, PathLikeKind::Path)
+}
+
 /// Normalize CLI-supplied path-like strings to Git's internal style.
 ///
 /// Rules:
@@ -347,7 +355,7 @@ fn normalize_cli_path_like_str(
 /// - Disallow any '.' or '..' segments
 /// - Return normalized bytes on success
 pub fn normalize_cli_path_str(s: &str, allow_empty: bool) -> Result<Vec<u8>, String> {
-    normalize_cli_path_like_str(s, allow_empty, PathLikeKind::Path)
+    normalize_path_bytes(s.as_bytes(), allow_empty)
 }
 
 /// Normalize CLI-supplied glob patterns.
@@ -355,7 +363,11 @@ pub fn normalize_cli_path_str(s: &str, allow_empty: bool) -> Result<Vec<u8>, Str
 /// We convert '\\' to '/' and reject absolute prefixes and '.'/'..' segments
 /// similar to plain paths. Regex-specific escaping is not relevant here.
 pub fn normalize_cli_glob_str(s: &str) -> Result<Vec<u8>, String> {
-    normalize_cli_path_like_str(s, /*allow_empty=*/ false, PathLikeKind::Glob)
+    normalize_path_like_bytes(
+        s.as_bytes(),
+        /*allow_empty=*/ false,
+        PathLikeKind::Glob,
+    )
 }
 
 /// Encode a repository path for git fast-import:

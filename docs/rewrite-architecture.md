@@ -37,21 +37,23 @@ façade continues to accept `Options` and exposes no plan execution API.
 - Non-sensitive application warnings are exposed in `RewriteResult.warnings`
   and serialized as stable warning codes in `report.json`. Warning payloads do
   not contain matched content, paths or Git command diagnostics.
-- Contextual application failures retain their stage through
-  `FilterRepoError::application_stage()`. Raw OS errors keep their original
-  error code and compatibility behavior.
+- `FilterRepoError::application_stage()` retains the operation when a rewrite
+  fails, including when publication adds recovery instructions. A transparent
+  raw OS error keeps its numeric code and returns no stage. The selector
+  preview JSON continues to use the broader `arguments`, `preflight` and
+  `preview` stages.
 - The CLI resolver selects standard cleanup for a full in-place rewrite when no
   cleanup flag is supplied. Direct library construction with
   `Options::default()` keeps cleanup disabled until the caller sets
   `cleanup` explicitly, avoiding an implicit reflog expiration or GC.
-- `rewrite.rs` assembles the real repository, preflight checks, rule files,
-  and stream adapters. `application::run` sequences repository operations
-  through `RewriteRepository`. It invokes the stream callback once, after
-  the applicable checks and source operations succeed.
-- `application::execute` opens optional dumps and a rewrite session, runs the
-  engine, checks completion, then calls `finalize::publish`. The session
-  takes a preview flag. The Git adapter already holds the selected refs,
-  export policy and transport settings.
+- `rewrite.rs` assembles the repository, preflight checks and stream adapters.
+  `application::run_with_context` sequences repository operations through
+  `RewriteRepository`. It emits notices immediately and passes the plan and
+  scope warnings to the stream callback after preparation succeeds.
+- `RewriteContext::execute` opens optional dumps and a rewrite session, runs the
+  engine, checks completion and merges the warnings before `finalize::publish`
+  stages any reports. The core also retains `application::run` for custom
+  callbacks and `application::execute` for standalone streams.
 - `ports.rs` defines the repository and stream interfaces and the
   `RewriteEvent` callback. `rewrite_output.rs` formats backup, remote,
   dump, blob lookup, tag removal, path compatibility and success messages.
@@ -85,6 +87,10 @@ CLI values in that order. Analysis-only arguments select Analyze mode.
 An analysis section in a configuration file leaves the selected mode intact.
 Git capabilities are resolved after configuration and preview validation.
 Both the CLI and the library reject blob replacement without blob data.
+Selector and rename inputs use the same byte-level path normalization. A
+leading separator, drive prefix, NUL, dot segment or identical normalized
+rename pair fails before any repository writes. Regex syntax and raw tree paths bypass
+selector normalization.
 Specific revisions in `Options.refs` imply partial mode. The default
 `["--all"]` remains a full rewrite unless `partial` is set. The parser records
 an explicit `--refs --all` by setting `partial`.
@@ -304,6 +310,9 @@ marks and success marker untouched. Version 1 counts
 exported path changes only. The optional top-level `inherited_path_changes`
 counts additional inherited entries moved or removed at range boundaries
 and is omitted at zero. A `no_match` result does not guarantee an unchanged tree.
+Check the exit code, schema and scope first. `status` reflects `counts.matched`
+before inversion. A data-only history can match every change and have
+`counts.selected = 0` after inversion.
 
 Real Git exports must end with `done`. Emit pending lightweight commit tag
 resets first. A test stream without the done feature can end at EOF. Flush the

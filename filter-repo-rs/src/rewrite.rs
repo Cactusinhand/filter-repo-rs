@@ -11,7 +11,7 @@ use crate::import::Import;
 use crate::inventory::{Inventory, Target};
 use crate::pipes::{self, GitHistory, GitSettings};
 use crate::rules::RuleFiles;
-use crate::{backup, migrate, rewrite_output, sanity, FilterRepoResult};
+use crate::{backup, migrate, rewrite_output, sanity, FilterRepoError, FilterRepoResult};
 use filter_repo_core::application;
 use filter_repo_core::plan::{RewritePlan, ValidatedRewritePlan};
 use filter_repo_core::ports::{RewritePorts, RewriteRepository};
@@ -81,7 +81,9 @@ pub(crate) fn run(plan: ValidatedRewritePlan, inputs: RewriteInputs<'_>) -> Filt
         target: git.target,
         backup_path: inputs.backup_path,
     };
-    let result = application::run(&plan, &repo, &rewrite_output::event, |plan, events| {
+    let emit = &rewrite_output::event;
+    let result = application::run_with_context(&plan, &repo, emit, |context, events| {
+        let plan = context.plan();
         let artifacts = Artifacts::prepare(
             &debug_dir,
             plan.safety_policy.dry_run,
@@ -140,9 +142,9 @@ pub(crate) fn run(plan: ValidatedRewritePlan, inputs: RewriteInputs<'_>) -> Filt
             },
             strip_ids: &strip_ids,
         };
-        application::execute(plan, ports, previous_map)
+        context.execute(ports, previous_map)
     })
-    .map_err(|err| repo.publication.failure(err))?;
+    .map_err(|err| FilterRepoError::from_application(err, |err| repo.publication.failure(err)))?;
     if plan.safety_policy.dry_run {
         crate::preview::present(&plan, result);
     }
