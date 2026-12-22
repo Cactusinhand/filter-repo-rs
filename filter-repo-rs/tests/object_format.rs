@@ -155,6 +155,56 @@ fn wrong_width_list_fails_before_backup_or_source_changes() {
 }
 
 #[test]
+fn library_plan_owns_the_id_index_and_validates_it_against_the_live_source() {
+    use filter_repo_rs::{run_plan, Options, Stage};
+    for format in ["sha1", "sha256"] {
+        let Some(dir) = fixture(format) else { continue };
+        let repo = dir.path();
+        let old = git(repo, &["rev-parse", "HEAD"]);
+        let oid = git(repo, &["rev-parse", "HEAD:large"]);
+        let ids = repo.join(".git/ids");
+        let options = Options {
+            source: repo.into(),
+            target: repo.into(),
+            backup: true,
+            backup_path: Some("before.bundle".into()),
+            strip_blobs_with_ids: Some(ids.clone()),
+            force: true,
+            ..Options::default()
+        };
+        let other_width = if oid.len() == 40 { 64 } else { 40 };
+        fs::write(&ids, "b".repeat(other_width)).unwrap();
+        let wrong = options.validated_rewrite_plan().unwrap();
+
+        // Cross the spill threshold on both object formats. Only the
+        // original index can still recognize the selected blob.
+        let mut list = format!("# selected\n{}\r\n", oid.to_ascii_uppercase());
+        for n in 1..=10_001 {
+            use std::fmt::Write;
+            writeln!(list, "{n:0width$x}", width = oid.len()).unwrap();
+        }
+        fs::write(&ids, list).unwrap();
+        let correct = options.validated_rewrite_plan().unwrap();
+        fs::remove_file(&ids).unwrap();
+        let err = run_plan(wrong).unwrap_err();
+        assert!(err.to_string().contains("--strip-blobs-with-ids"));
+        assert_eq!(err.application_stage(), Some(Stage::Prepare));
+        assert!(!repo.join("before.bundle").exists());
+        assert!(!repo.join(".git/filter-repo").exists());
+        assert_eq!(git(repo, &["rev-parse", "HEAD"]), old);
+
+        let result = run_plan(correct).unwrap();
+        assert_eq!(git(repo, &["ls-tree", "--name-only", "HEAD"]), "keep");
+        assert_eq!(result.summary.stripped_by_sha, 1);
+        assert_eq!(result.commit_map.len(), 1);
+        let (from, to) = result.commit_map.iter().next().unwrap();
+        assert_eq!(from, old.as_bytes());
+        assert_eq!(to.unwrap(), git(repo, &["rev-parse", "HEAD"]).as_bytes());
+        assert!(result.backup_path.unwrap().is_file());
+    }
+}
+
+#[test]
 fn mixed_repository_formats_are_rejected_before_writing_either_repository() {
     let Some(source) = fixture("sha256") else {
         return;

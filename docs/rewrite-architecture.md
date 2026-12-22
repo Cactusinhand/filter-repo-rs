@@ -1,11 +1,9 @@
 # Filter, Analyze and Detect boundaries
 
-The public entry point is still `filter_repo_rs::run(&Options)`. Filter has a
-single execution path. Analyze and Detect use read-only inputs. Both modes
-also expose structured report generation that does not render output or write
-files. The workspace
-has two packages with a one-way dependency from `filter-repo-rs` to
-`filter-repo-core`.
+The library supports `run(&Options)` and one-shot `run_plan(ValidatedRewritePlan)`.
+Both use the same rewrite engine as the CLI. Analyze and Detect have separate
+read-only report APIs. The workspace has two packages with a one-way
+dependency from `filter-repo-rs` to `filter-repo-core`.
 
 | Package | Responsibilities |
 | --- | --- |
@@ -13,30 +11,51 @@ has two packages with a one-way dependency from `filter-repo-rs` to
 | [filter-repo-rs](../filter-repo-rs/src/lib.rs) | CLI and library compatibility, options, preflight, Git processes, file access, previews and reports |
 
 The core exposes the types needed by the adapters. Stream parsing, intermediate
-ref changes, mark resolution and publication internals are private. The
-façade continues to accept `Options` and exposes no plan execution API.
+ref changes, mark resolution and publication internals are private.
+
+## Executable library contract
+
+1. `Options::validated_rewrite_plan()` accepts filter mode only. It checks
+   options, normalizes selectors, applies the supplied Git capabilities and
+   compiles user rules. It never invokes Git or creates repository artifacts.
+2. The [public plan](../filter-repo-rs/src/plan.rs) owns its validated core
+   intent, preflight policy, Git settings and blob ID index. Source, target
+   and debug stream locations are made absolute. Relative backup destinations
+   resolve from the bound source. The original spelling of `.` determines
+   sensitive-mode eligibility before resolving paths.
+3. `run_plan` consumes that value and accepts no second set of options.
+   Read-only policy access is available through `as_plan()`. Extracting
+   policies with `into_inner()` discards the bindings. A raw core plan cannot
+   be supplied to the Git execution API.
+4. At execution the adapter checks the environment, repository, selected
+   revisions, object formats, HEAD and worktree according to the safety policy.
+   Git history, a debug history override and the repository's prior commit map
+   remain live inputs. Validation does not acquire a repository lock.
+5. On success the façade moves the core maps, statistics, summary, warnings
+   and optional preview into `RewriteResult` and attaches the verified bundle
+   path as a native `PathBuf`. No second map index or history buffer is built.
+   In the API, a pruned commit has no replacement. The on-disk map encodes
+   that value as an all-zero ID of the correct width.
+
+Library calls run silently, including when `debug_mode` is set. A previous-run
+marker requiring confirmation stops a write. The CLI may prompt on a terminal.
+Only the binary selects terminal presentation through `run_cli`. A library
+call can still write requested files and perform a real rewrite, including
+remote and cleanup operations. The compatibility function `run(&Options)`
+constructs a fresh plan per rewrite and discards the result.
 
 ## Who owns what
 
-- The public façade dispatches the command. For Filter it builds a validated
-  `ValidatedRewritePlan` and borrows the paths and Git capabilities as
-  `RewriteInputs`. Only the compatibility layer reads `Options` during this
-  conversion.
-- `Options::validated_rewrite_plan()` is a read-only library entry point. It
-  normalizes and validates intent without starting Git or writing artifacts.
-  Replacement message, blob and identity files are compiled into the plan at
-  this boundary. Execution remains behind `filter_repo_rs::run(&Options)` while
-  the adapter boundary is stabilized.
 - `analysis::generate_report` and `detect::generate_report` are library-safe
-  read-only use cases. They return structured reports. The `run` functions
-  remain presentation façades for progress, text/JSON reports and the reviewed
-  secret-redaction draft.
+  read-only use cases. The `run` functions additionally write requested reports
+  or a private secret-redaction draft.
 - `report.json` has top-level `schema_version: 1`. Its `statistics.refs_rewritten`
   field counts entries in `ref-map`, meaning reference-name mappings. A HEAD
   retarget caused only by path or commit changes is not a reference rename.
-- Non-sensitive application warnings are exposed in `RewriteResult.warnings`
-  and serialized as stable warning codes in `report.json`. Warning payloads do
-  not contain matched content, paths or Git command diagnostics.
+- `RewriteWarning::code()` supplies the stable codes used by both the API and
+  `report.json`. Warnings include scope, blob tags, signature handling, raw
+  dumps, fallback sizing and path compatibility. They exclude matched content,
+  paths and Git command diagnostics. Summary samples can include file names.
 - `FilterRepoError::application_stage()` retains the operation when a rewrite
   fails, including when publication adds recovery instructions. A transparent
   raw OS error keeps its numeric code and returns no stage. The selector
@@ -57,9 +76,10 @@ façade continues to accept `Options` and exposes no plan execution API.
 - `ports.rs` defines the repository and stream interfaces and the
   `RewriteEvent` callback. `rewrite_output.rs` formats backup, remote,
   dump, blob lookup, tag removal, path compatibility and success messages.
-  `signatures.rs` drains the exporter's diagnostics and emits a bounded
-  warning for each affected kind without echoing repository data.
-  `preview.rs` presents dry-run results.
+  `signatures.rs` drains the exporter's diagnostics into a bounded per-run
+  collection. The engine merges these warnings before publication and sends
+  presentation events to the configured sink. `preview.rs` renders the same
+  selector counts returned by the library.
 - `stream::process` parses the export and applies the immutable plan.
   Its output is a `RewriteResult` plus pending `RefChanges`. A commit mark is
   not a final object ID. The importer publishes those IDs on exit.
@@ -119,7 +139,7 @@ in `sanity/checks.rs`, leaving out the path and remote URL.
 
 ## Rewrite order and failure boundary
 
-1. Validate the Git environment, preflight, object formats, local rules and
+1. Validate the Git environment, preflight, object formats, blob ID width and
    export settings. Capture target refs, symbolic aliases and HEAD before
    backup or network access. Reject shallow or grafted history, promisor
    packs and separate worktrees sharing the same repository on writes.
@@ -145,8 +165,14 @@ in `sanity/checks.rs`, leaving out the path and remote URL.
 
 ## Policy inputs and ordering
 
-The [rule loader](../filter-repo-rs/src/rules.rs) reads each replacement file
-once. Keep the previous commit map separate from live marks. For maps of
+The [rule loader](../filter-repo-rs/src/rules.rs) compiles message, blob and
+identity rules at plan construction. The first non-comment blob ID fixes
+the width of the list. Reject malformed or mixed IDs without echoing the
+rule. More than 10,000 distinct IDs use a private temporary index until
+the plan is consumed or dropped. Verify the width against the source
+repository before creating a backup or fetching refs.
+
+Keep the previous commit map separate from live marks. For maps of
 1 MiB or more the adapter reads the entire file into a private temporary
 snapshot before writes. The stream builds the prior index only if a
 candidate survives replacement and decimal-counter filtering. This trades
@@ -298,6 +324,9 @@ Ref and mark validation returns `DomainError`. The application distinguishes
 those errors from stream failures and `AdapterError` values with a typed
 operation stage. The public façade converts `ApplicationError` back to
 `FilterRepoError::Io`, retaining the I/O kind and existing diagnostic.
+Repository preparation uses `Stage::Prepare`, stream processing uses
+`Stage::Stream`, and mark and ref failures identify their corresponding
+publication steps. Transparent raw OS errors retain their numeric code.
 Preflight failures remain `FilterRepoError::Sanity`. Their structured fields
 and error sources live in `preflight_error.rs`. Human-readable guidance and
 color choices live in `preflight_output.rs`.
@@ -341,9 +370,9 @@ session. `inspection.rs` defines their shared read-only contracts.
   in one pass, and returns an `AnalysisReport`. Physical storage and checkout
   counts stay separate from reachable totals. Tied objects use their ID as
   a tie-breaker, and equally ranked paths use lexical order.
-- `analysis::generate_report` neither renders progress nor writes files.
-  `analysis::run` uses `analysis_output.rs` for stderr progress, stdout tables or
-  JSON, and optional reports in the target repository's metadata directory.
+- `analysis::generate_report` reads the repository without rendering progress
+  or writing files. `analysis::run` can write reports in the target repository's
+  metadata directory. The CLI also presents progress, tables or JSON.
 - `scanner::scan` takes an `ObjectReader` and compiled `DetectPlan`. It scans
   blob bytes and commit and tag messages in batches of up to 256 payloads
   or 8 MiB, processing a larger payload on its own. Anonymous files hold
@@ -361,8 +390,8 @@ session. `inspection.rs` defines their shared read-only contracts.
   use the nonempty full match. The internal `DetectionReport` preserves the
   first object per value and the earliest applicable rule within that object,
   even across chunks. Sort results by value.
-  Only `detect::run` invokes `detection_output.rs` to write the draft in the
-  source repository, including in dry-run mode. It refuses existing files,
+  Detection through the CLI or `detect::run` writes a draft in the source
+  repository, including in dry-run mode. It refuses existing files,
   links and tracked output paths, even if the tracked file was deleted locally.
 - `git_reader.rs` accepts full SHA-1 and SHA-256 IDs for both use cases.
   Each batch row must match the requested ID. An explicit `missing` record
@@ -400,7 +429,8 @@ original names.
 cargo test -p filter-repo-rs --lib -- opts:: sanity::preflight_tests preflight_output::tests
 cargo test -p filter-repo-rs --test cli --test config --test config_integration --test already_ran_integration --test sanity_quick -- --test-threads=1
 cargo test --locked -p filter-repo-core
-cargo test --locked -p filter-repo-rs --test library_compat
+cargo test --locked -p filter-repo-rs --test library_compat --test run_plan --test object_format -- --test-threads=1
+cargo test --workspace --locked --doc
 cargo test -p filter-repo-rs --lib -- backup::tests migrate::tests pipes::tests git_objects::tests
 cargo test -p filter-repo-rs --test backup --test sensitive --test paths_refs_integration -- --test-threads=1
 cargo test -p filter-repo-core --lib rewrite_tests

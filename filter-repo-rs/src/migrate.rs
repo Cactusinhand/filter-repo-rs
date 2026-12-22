@@ -119,6 +119,7 @@ pub(crate) fn update_refs(repo: &Path, payload: &[u8]) -> io::Result<()> {
         .arg(repo)
         .args(["update-ref", "--no-deref", "--stdin"])
         .stdin(Stdio::from(input))
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map_err(|e| io::Error::other(format!("failed to run git update-ref: {e}")))?;
@@ -202,7 +203,8 @@ mod tests {
         )
         .success());
 
-        let err = FetchedRefs::from_origin(repo.path()).expect_err("fetch should fail");
+        let err = FetchedRefs::from_origin(repo.path(), crate::Interaction::Silent)
+            .expect_err("fetch should fail");
         assert!(
             err.to_string().contains("non-zero exit status"),
             "unexpected error: {err}"

@@ -92,6 +92,7 @@ impl Cleanup for GitCleanup<'_> {
             .arg("-C")
             .arg(self.target)
             .args(["remote", "rm", "origin"])
+            .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .map_err(|e| io::Error::other(format!("failed to run git remote rm origin: {e}")))?;

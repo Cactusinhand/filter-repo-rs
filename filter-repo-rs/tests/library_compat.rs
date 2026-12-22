@@ -57,6 +57,77 @@ fn validated_plan_compiles_rule_files_before_execution() {
 }
 
 #[test]
+fn invalid_strip_lists_are_rejected_without_probing_a_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ids");
+    let options = Options {
+        source: dir.path().join("no-repository"),
+        strip_blobs_with_ids: Some(path.clone()),
+        ..Options::default()
+    };
+    for invalid in ["private-rule-data".to_owned(), "a".repeat(64)] {
+        fs::write(&path, format!("# ids\n{}\n{invalid}\n", "b".repeat(40))).unwrap();
+        let Err(filter_repo_rs::FilterRepoError::InvalidOptions(reason)) =
+            options.validated_rewrite_plan()
+        else {
+            panic!("invalid strip list passed plan validation");
+        };
+        assert!(reason.contains("--strip-blobs-with-ids") && reason.contains("line 3"));
+        assert!(!reason.contains(&invalid));
+    }
+    fs::write(&path, "b".repeat(64)).unwrap();
+    assert!(options.validated_rewrite_plan().is_ok());
+}
+
+#[test]
+fn validation_resolves_supplied_git_capabilities_without_mutating_options() {
+    use filter_repo_rs::gitutil::GitCapabilities;
+    let caps = GitCapabilities {
+        fast_export_mark_tags: false,
+        fast_export_reencode: false,
+        ..GitCapabilities::default()
+    };
+    let mut direct = Options {
+        git_caps: caps.clone(),
+        ..Options::default()
+    };
+    let mut resolved = Options::default();
+    resolved.apply_git_capabilities(caps).unwrap();
+    let plan = direct.validated_rewrite_plan().unwrap();
+    assert_eq!(plan.export.reencode, resolved.reencode);
+    assert_eq!(plan.export.mark_tags, resolved.mark_tags);
+    assert!(direct.reencode && direct.mark_tags);
+    direct.mark_tags_requested = Some(true);
+    assert!(direct.validated_rewrite_plan().is_err());
+    direct.mark_tags_requested = None;
+    direct.reencode_requested = Some(true);
+    assert!(direct.validated_rewrite_plan().is_err());
+    direct.reencode_requested = None;
+    direct.sensitive = true;
+    direct.git_caps.cat_file_batch_command = false;
+    assert!(direct.validated_rewrite_plan().is_err());
+}
+
+#[test]
+fn a_library_plan_rejects_an_ungated_stream_override_and_invalid_revision_bytes() {
+    for options in [
+        Options {
+            fe_stream_override: Some("raw.stream".into()),
+            ..Options::default()
+        },
+        Options {
+            refs: vec!["refs/heads/main\0".into()],
+            ..Options::default()
+        },
+    ] {
+        assert!(matches!(
+            options.validated_rewrite_plan(),
+            Err(filter_repo_rs::FilterRepoError::InvalidOptions(_))
+        ));
+    }
+}
+
+#[test]
 fn library_run_rejects_non_repository_relative_paths_before_writing() {
     let repo = &common::init_repo();
     let before = common::run_git(repo, &["show-ref", "--head"]).1;

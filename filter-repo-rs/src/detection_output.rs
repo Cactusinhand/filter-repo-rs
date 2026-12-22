@@ -2,13 +2,21 @@
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use crate::Interaction;
 use filter_repo_core::message::{REDACTION, REDACT_OVERLAPS_HEADER};
 use filter_repo_core::scanner::{Detection, DetectionKind, DetectionReport};
 
 const OUTPUT_FILE_NAME: &str = "detected-secrets.txt";
 
-pub(crate) fn present(repo: &Path, report: &DetectionReport) -> io::Result<()> {
+pub(crate) fn present(
+    repo: &Path,
+    report: &DetectionReport,
+    interaction: Interaction,
+) -> io::Result<()> {
     let output_path = write_detection_draft(repo, &report.detections)?;
+    if interaction == Interaction::Silent {
+        return Ok(());
+    }
     println!(
         "Detected {} potential secrets, wrote {}. Scanned {} blobs, {} commit messages, {} tag messages.",
         report.detections.len(),

@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 
-use colored::*;
 use filter_repo_core::object_id::ObjectFormat;
 
 pub(crate) fn stage_error(stage: &str, err: io::Error) -> io::Error {
@@ -260,11 +259,7 @@ fn capture_git_help(args: &[&str]) -> io::Result<String> {
         .output()?;
     let status_code = output.status.code();
     if !output.status.success() && status_code != Some(129) {
-        return Err(io::Error::other(format!(
-            "{} {} failed",
-            "git".cyan().bold(),
-            args.join(" ")
-        )));
+        return Err(io::Error::other(format!("git {} failed", args.join(" "))));
     }
     let mut buf = output.stdout;
     if !output.stderr.is_empty() {
@@ -318,13 +313,11 @@ pub fn git_dir(repo: &Path) -> io::Result<PathBuf> {
         .arg("rev-parse")
         .arg("--git-dir")
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::null())
         .output()?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
-            "{} -C {:?} rev-parse --git-dir failed",
-            "git".cyan().bold(),
-            repo
+            "git -C {repo:?} rev-parse --git-dir failed: not a git repository or Git cannot access it"
         )));
     }
     // Trim only the record terminator. Spaces and non-UTF-8 bytes can be
@@ -496,9 +489,7 @@ pub fn is_bare_repository(repo_path: &Path) -> io::Result<bool> {
 
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "{} -C {:?} rev-parse --is-bare-repository failed",
-            "git".cyan().bold(),
-            repo_path
+            "git -C {repo_path:?} rev-parse --is-bare-repository failed"
         )));
     }
 

@@ -44,6 +44,7 @@ use crate::error_core::Result as FilterRepoResult;
 use crate::git_config::GitConfig;
 use crate::opts::Options;
 pub use crate::preflight_error::{ConflictType, SanityCheckError, UnpushedBranch};
+use crate::Interaction;
 use filter_repo_core::plan::SafetyPolicy;
 
 mod already_ran;
@@ -62,7 +63,8 @@ mod tests;
 pub use already_ran::{AlreadyRanChecker, AlreadyRanState};
 pub use command::{GitCommandError, GitCommandExecutor};
 pub use debug::DebugOutputManager;
-use preflight::{Mode, PreflightPlan};
+use preflight::Mode;
+pub(crate) use preflight::PreflightPlan;
 pub use sensitive::SensitiveModeValidator;
 
 /// Context structure to hold repository state and configuration for sanity checks
@@ -96,7 +98,7 @@ pub struct SanityCheckContext {
 }
 
 impl PreflightPlan {
-    fn new(
+    pub(crate) fn new(
         safety: &SafetyPolicy,
         sensitive: bool,
         source: &Path,
@@ -173,29 +175,26 @@ impl PreflightPlan {
 pub fn preflight(opts: &Options) -> FilterRepoResult<()> {
     // Standalone preflight deliberately accepts callers without a complete
     // or valid rewrite, for example when only the repository is being checked.
-    check(
+    let plan = PreflightPlan::new(
         &opts.safety_policy(),
         opts.sensitive,
         &opts.source,
         &opts.target,
         opts.fe_stream_override.is_some(),
-        opts.debug_mode,
-    )?;
+    );
+    check(&plan, &opts.target, opts.debug_mode, Interaction::Silent)?;
     Ok(())
 }
 
 pub(crate) fn check(
-    safety: &SafetyPolicy,
-    sensitive: bool,
-    source: &Path,
+    plan: &PreflightPlan,
     target: &Path,
-    override_stream: bool,
     debug_mode: bool,
+    interaction: Interaction,
 ) -> Result<(), SanityCheckError> {
-    let plan = PreflightPlan::new(safety, sensitive, source, target, override_stream);
     let start = Instant::now();
-    let debug = DebugOutputManager::new(debug_mode);
-    let repo = repository::GitRepository::new(target, &debug);
+    let debug = DebugOutputManager::new(debug_mode && interaction == Interaction::Terminal);
+    let repo = repository::GitRepository::new(target, &debug, interaction);
     let count = preflight::run(plan, &repo, |event| debug.observe(event))?;
     if count > 0 {
         debug.log_preflight_summary(start.elapsed(), count);
@@ -208,7 +207,7 @@ pub(crate) fn check(
 pub(crate) fn recheck_worktree(target: &Path) -> std::io::Result<()> {
     use preflight::Repository;
     let debug = DebugOutputManager::new(false);
-    let repo = repository::GitRepository::new(target, &debug);
+    let repo = repository::GitRepository::new(target, &debug, Interaction::Silent);
     if !repo.is_bare()? {
         repo.worktree()?.validate().map_err(|_| {
             std::io::Error::other("tracked files or the index changed during rewrite")

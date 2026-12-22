@@ -3,7 +3,7 @@ use std::io;
 
 use crate::analysis_output::{self, ReportFiles};
 use crate::git_reader::GitReader;
-use crate::{Mode, Options};
+use crate::{Interaction, Mode, Options};
 use filter_repo_core::analyze::{self, AnalysisStage, AnalyzePlan};
 
 pub use filter_repo_core::analyze::{
@@ -29,9 +29,17 @@ fn analyze_with(
     analyze::run(&GitReader::analysis(&opts.source, verbose), plan, progress)
 }
 
+/// Analyze silently, writing only the requested report files.
 pub fn run(opts: &Options) -> io::Result<()> {
+    run_with(opts, Interaction::Silent)
+}
+
+pub(crate) fn run_with(opts: &Options, interaction: Interaction) -> io::Result<()> {
     debug_assert_eq!(opts.mode, Mode::Analyze);
-    let report = analyze_with(opts, true, analysis_output::progress)?;
+    let report = match interaction {
+        Interaction::Terminal => analyze_with(opts, true, analysis_output::progress)?,
+        Interaction::Silent => generate_report(opts)?,
+    };
     let directory = if opts.write_report || opts.write_report_json {
         let git_dir = crate::gitutil::git_dir(&opts.target)?;
         Some(crate::artifacts::directory(&git_dir, opts.dry_run))
@@ -43,5 +51,5 @@ pub fn run(opts: &Options) -> io::Result<()> {
         text: opts.write_report,
         json: opts.write_report_json,
     });
-    analysis_output::present(&report, &opts.analyze, files)
+    analysis_output::present(&report, &opts.analyze, files, interaction)
 }

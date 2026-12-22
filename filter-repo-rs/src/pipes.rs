@@ -7,7 +7,7 @@ use crate::git_objects::BlobSizeTracker;
 use crate::git_session::GitRewriteSession;
 use crate::gitutil::GitCapabilities;
 use filter_repo_core::object_id::ObjectFormat;
-use filter_repo_core::plan::{ExportPolicy, OutputPolicy};
+use filter_repo_core::plan::{ExportPolicy, OutputPolicy, SignatureWarning};
 use filter_repo_core::ports::{BlobSizes, EventSink, HistorySource, RewriteSession};
 
 /// fast-export may treat a misspelled revision as a path if a file has that
@@ -53,10 +53,15 @@ pub(crate) struct GitHistory<'a> {
     policy: ExportPolicy,
     refs: &'a [String],
     quiet: bool,
+    warnings: crate::signatures::Warnings,
     inventory: Option<&'a crate::inventory::Inventory>,
 }
 
 impl HistorySource for GitHistory<'_> {
+    fn take_signature_warnings(&self) -> Vec<SignatureWarning> {
+        self.warnings.take()
+    }
+
     fn abbreviations(&self) -> Option<Box<dyn filter_repo_core::ports::AbbreviationLookup>> {
         if self.import_dir.is_none() || self.git.stream_override.is_some() {
             return None;
@@ -85,7 +90,7 @@ impl HistorySource for GitHistory<'_> {
         let reader = crate::git_reader::GitReader::detection(self.git.source);
         let metadata = reader.check_commit_metadata(originals)?;
         if metadata.merge_tag {
-            crate::signatures::warn_mergetag(dry_run);
+            self.warnings.record(SignatureWarning::EmbeddedMergeTags);
         }
         if metadata
             .change_ids
@@ -177,7 +182,7 @@ impl HistorySource for GitHistory<'_> {
                 .ok_or_else(|| io::Error::other("missing import marks path"))?;
             Some(self.fast_import(path))
         };
-        let mut session = GitRewriteSession::open(export, import)?;
+        let mut session = GitRewriteSession::open(export, import, self.warnings.clone())?;
         if let Some(format) = self
             .import_format
             .filter(|_| !self.policy.no_data && self.git.stream_override.is_none())
@@ -205,7 +210,7 @@ impl<'a> GitHistory<'a> {
     // Reject invalid command settings before any debug files are opened.
     pub fn prepare(
         git: GitSettings<'a>,
-        policy: &'a ExportPolicy,
+        policy: &ExportPolicy,
         refs: &'a [String],
         output: &OutputPolicy,
     ) -> io::Result<Self> {
@@ -248,6 +253,7 @@ impl<'a> GitHistory<'a> {
             policy: policy.clone(),
             refs,
             quiet: output.quiet,
+            warnings: Default::default(),
             inventory: None,
         })
     }
@@ -308,11 +314,7 @@ impl<'a> GitHistory<'a> {
             let mut cmd = Command::new("cat");
             cmd.arg(stream_path);
             cmd.stdout(Stdio::piped());
-            cmd.stderr(if self.quiet {
-                Stdio::null()
-            } else {
-                Stdio::inherit()
-            });
+            cmd.stderr(Stdio::null());
             return cmd;
         }
         let mut cmd = Command::new("git");
@@ -343,7 +345,7 @@ impl<'a> GitHistory<'a> {
             cmd.arg("--mark-tags");
         }
         cmd.stdout(Stdio::piped());
-        crate::signatures::configure(&mut cmd);
+        crate::signatures::configure(&mut cmd, &self.warnings);
         cmd
     }
 

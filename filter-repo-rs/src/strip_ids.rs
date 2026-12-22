@@ -31,43 +31,61 @@ impl StripShaLookup {
         Self::Empty
     }
 
-    pub(crate) fn from_path(path: &Path, format: ObjectFormat) -> io::Result<Self> {
-        match format {
-            ObjectFormat::Sha1 => Self::load(path, Self::Sha1),
-            ObjectFormat::Sha256 => Self::load(path, Self::Sha256),
+    /// Infer the width from the first ID. Open the input only once, even
+    /// when the repository will be inspected much later.
+    pub(crate) fn from_path(path: &Path) -> io::Result<Self> {
+        let mut rows = BufReader::new(File::open(path)?)
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                !line
+                    .as_ref()
+                    .is_ok_and(|s| s.trim().is_empty() || s.trim_start().starts_with('#'))
+            });
+        let Some((index, first)) = rows.next() else {
+            return Ok(Self::Empty);
+        };
+        let first = first?;
+        let width = first.trim().len();
+        let rows = std::iter::once((index, Ok(first))).chain(rows);
+        match width {
+            40 => Self::load(rows).map(Self::Sha1),
+            64 => Self::load(rows).map(Self::Sha256),
+            _ => Err(invalid_entry(index, "40 or 64")),
+        }
+    }
+
+    pub(crate) fn validate_format(&self, format: ObjectFormat) -> io::Result<()> {
+        match (self, format) {
+            (Self::Empty, _)
+            | (Self::Sha1(_), ObjectFormat::Sha1)
+            | (Self::Sha256(_), ObjectFormat::Sha256) => Ok(()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--strip-blobs-with-ids: source repository requires {} hex digits per ID",
+                    format.hex_len()
+                ),
+            )),
         }
     }
 
     // Sorting and deduplication still happen in memory before the optional spill.
-    fn load<const N: usize>(path: &Path, wrap: fn(SortedIds<N>) -> Self) -> io::Result<Self> {
-        let reader = BufReader::new(File::open(path)?);
+    fn load<const N: usize>(
+        rows: impl Iterator<Item = (usize, io::Result<String>)>,
+    ) -> io::Result<SortedIds<N>> {
         let mut entries = Vec::<[u8; N]>::new();
-        for (index, line) in reader.lines().enumerate() {
-            let line = line?;
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            entries.push(parse_sha_bytes(line.as_bytes()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "invalid SHA entry in {} at line {}, expected {} hex digits",
-                        path.display(),
-                        index + 1,
-                        N * 2
-                    ),
-                )
-            })?);
-        }
-        if entries.is_empty() {
-            return Ok(Self::Empty);
+        for (index, line) in rows {
+            entries.push(
+                parse_sha_bytes(line?.trim().as_bytes())
+                    .ok_or_else(|| invalid_entry(index, N * 2))?,
+            );
         }
         entries.sort_unstable();
         entries.dedup();
         if entries.len() <= STRIP_SHA_ON_DISK_THRESHOLD {
             entries.shrink_to_fit();
-            return Ok(wrap(SortedIds::InMemory(entries)));
+            return Ok(SortedIds::InMemory(entries));
         }
 
         let mut file = tempfile::Builder::new()
@@ -84,11 +102,21 @@ impl StripShaLookup {
         for i in 1..offsets.len() {
             offsets[i] += offsets[i - 1];
         }
-        Ok(wrap(SortedIds::OnDisk {
+        Ok(SortedIds::OnDisk {
             file: RefCell::new(file),
             offsets: offsets.into_boxed_slice(),
-        }))
+        })
     }
+}
+
+fn invalid_entry(index: usize, width: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "invalid SHA entry at line {}, expected {width} hex digits",
+            index + 1
+        ),
+    )
 }
 
 impl StripIds for StripShaLookup {
@@ -188,7 +216,7 @@ mod tests {
                 format!(" # comment\n\t{id}\r\n{}\n", id.to_uppercase()),
             )
             .unwrap();
-            let lookup = StripShaLookup::from_path(&path, format).unwrap();
+            let lookup = StripShaLookup::from_path(&path).unwrap();
             let count = match &lookup {
                 StripShaLookup::Sha1(SortedIds::InMemory(ids)) => ids.len(),
                 StripShaLookup::Sha256(SortedIds::InMemory(ids)) => ids.len(),
@@ -208,10 +236,11 @@ mod tests {
         let path = dir.path().join("ids");
         for input in ["", "  \n\t # only a comment\r\n"] {
             std::fs::write(&path, input).unwrap();
+            let lookup = StripShaLookup::from_path(&path).unwrap();
+            assert!(matches!(lookup, StripShaLookup::Empty));
+            assert!(!lookup.contains_hex(b"").unwrap());
             for format in FORMATS {
-                let lookup = StripShaLookup::from_path(&path, format).unwrap();
-                assert!(matches!(lookup, StripShaLookup::Empty));
-                assert!(!lookup.contains_hex(b"").unwrap());
+                lookup.validate_format(format).unwrap();
             }
         }
     }
@@ -224,8 +253,9 @@ mod tests {
             let other = FORMATS.into_iter().find(|f| *f != format).unwrap();
             let id = "a".repeat(format.hex_len());
             std::fs::write(&path, &id).unwrap();
-            assert!(StripShaLookup::from_path(&path, other).is_err());
-            let lookup = StripShaLookup::from_path(&path, format).unwrap();
+            let lookup = StripShaLookup::from_path(&path).unwrap();
+            lookup.validate_format(format).unwrap();
+            assert!(lookup.validate_format(other).is_err());
             for invalid in [
                 String::new(),
                 "a".repeat(other.hex_len()),
@@ -252,9 +282,7 @@ mod tests {
                 "b".repeat(other.hex_len()),
             ] {
                 std::fs::write(&path, format!("# comment\n{valid}\n{invalid}\n")).unwrap();
-                let err = StripShaLookup::from_path(&path, format)
-                    .err()
-                    .expect("invalid ID");
+                let err = StripShaLookup::from_path(&path).err().expect("invalid ID");
                 assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
                 assert!(err.to_string().contains("line 3"));
                 assert!(!err.to_string().contains(&invalid));
@@ -274,7 +302,7 @@ mod tests {
             }
             writeln!(writer, "ffff{:0tail$x}", 9).unwrap();
             writer.flush().unwrap();
-            let lookup = StripShaLookup::from_path(&list, format).unwrap();
+            let lookup = StripShaLookup::from_path(&list).unwrap();
             for key in [0, 1, 256, 2317, STRIP_SHA_ON_DISK_THRESHOLD] {
                 assert!(lookup
                     .contains_hex(format!("{key:04x}{key:0tail$X}").as_bytes())
@@ -301,7 +329,7 @@ mod tests {
             }
             writeln!(writer, "{:0width$X}", 127).unwrap();
             writer.flush().unwrap();
-            let lookup = StripShaLookup::from_path(&list, format).unwrap();
+            let lookup = StripShaLookup::from_path(&list).unwrap();
             let file = match &lookup {
                 StripShaLookup::Sha1(SortedIds::OnDisk { file, .. })
                 | StripShaLookup::Sha256(SortedIds::OnDisk { file, .. }) => file,

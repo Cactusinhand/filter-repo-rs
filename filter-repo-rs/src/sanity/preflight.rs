@@ -12,9 +12,9 @@ pub(super) enum Mode {
     Rewrite,
 }
 
-pub(super) struct PreflightPlan {
-    pub mode: Mode,
-    pub sensitive: SensitiveInputs,
+pub(crate) struct PreflightPlan {
+    pub(super) mode: Mode,
+    pub(super) sensitive: SensitiveInputs,
 }
 
 type Outcome = Result<(), SanityCheckError>;
@@ -60,7 +60,7 @@ pub(super) enum Event<'a> {
 }
 
 pub(super) fn run(
-    plan: PreflightPlan,
+    plan: &PreflightPlan,
     repo: &impl Repository,
     observe: impl Fn(Event<'_>),
 ) -> Result<usize, SanityCheckError> {

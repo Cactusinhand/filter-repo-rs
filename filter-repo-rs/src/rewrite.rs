@@ -1,7 +1,7 @@
 //! Composition root for the real repository and external rewrite rules.
 use std::cell::OnceCell;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::artifacts::{self, Artifacts, Publication};
 use crate::git_cleanup::GitCleanup;
@@ -9,33 +9,31 @@ use crate::git_refs::GitRefs;
 use crate::gitutil::{git_dir, object_format};
 use crate::import::Import;
 use crate::inventory::{Inventory, Target};
-use crate::pipes::{self, GitHistory, GitSettings};
-use crate::rules::RuleFiles;
-use crate::{backup, migrate, rewrite_output, sanity, FilterRepoError, FilterRepoResult};
+use crate::pipes::{self, GitHistory};
+use crate::rules::snapshot_previous_map;
+use crate::strip_ids::StripShaLookup;
+use crate::RewriteResult;
+use crate::{
+    backup, migrate, sanity, FilterRepoError, FilterRepoResult, Interaction, ValidatedRewritePlan,
+};
 use filter_repo_core::application;
-use filter_repo_core::plan::{RewritePlan, ValidatedRewritePlan};
-use filter_repo_core::ports::{RewritePorts, RewriteRepository};
+use filter_repo_core::object_id::ObjectFormat;
+use filter_repo_core::plan::RewritePlan;
+use filter_repo_core::ports::{EventSink, PreviousMap, RewritePorts, RewriteRepository};
 use filter_repo_core::rewrite_error::{AtStage, Stage};
 
-pub(crate) struct RewriteInputs<'a> {
-    pub git: GitSettings<'a>,
-    pub backup_path: Option<&'a Path>,
-    pub rules: RuleFiles<'a>,
+/// Repository-owned state is observed at execution, before backup or fetch.
+struct PreparedRewrite<'a> {
+    debug_dir: PathBuf,
+    format: ObjectFormat,
+    same_repo: bool,
+    previous_map: PreviousMap,
+    history: GitHistory<'a>,
+    original: Option<Target>,
 }
 
-pub(crate) fn run(plan: ValidatedRewritePlan, inputs: RewriteInputs<'_>) -> FilterRepoResult<()> {
-    let policies_prepared = plan.policies_prepared();
-    let mut plan: RewritePlan = plan.into_inner();
-    crate::gitutil::require_repository_environment()?;
-    let git = inputs.git;
-    sanity::check(
-        &plan.safety_policy,
-        plan.scope.sensitive,
-        git.source,
-        git.target,
-        git.stream_override.is_some(),
-        plan.output_policy.debug_mode,
-    )?;
+fn prepare(plan: &ValidatedRewritePlan) -> io::Result<PreparedRewrite<'_>> {
+    let git = plan.git();
     let target_git_dir = git_dir(git.target)
         .map_err(|e| io::Error::other(format!("Target {:?} is not a git repo: {e}", git.target)))?;
     let debug_dir = artifacts::directory(&target_git_dir, plan.safety_policy.dry_run);
@@ -45,8 +43,7 @@ pub(crate) fn run(plan: ValidatedRewritePlan, inputs: RewriteInputs<'_>) -> Filt
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "source and target Git object formats must match",
-        )
-        .into());
+        ));
     }
 
     let same_repo = git.source == git.target
@@ -55,34 +52,68 @@ pub(crate) fn run(plan: ValidatedRewritePlan, inputs: RewriteInputs<'_>) -> Filt
     // their historical behavior, including ID-only size and strip filters.
     let output = &plan.output_policy;
     let wants_payloads = output.write_report || output.write_report_json || output.dump_streams;
-    let filters_by_id = plan.blob_policy.max_size.is_some() || inputs.rules.strip_ids.is_some();
-    plan.export.no_data |=
-        same_repo && inputs.rules.text.is_none() && (!wants_payloads || filters_by_id);
+    let filters_by_id = plan.blob_policy.max_size.is_some() || plan.strip_ids.is_some();
+    let mut export = plan.export.clone();
+    export.no_data |= same_repo && !plan.text_requested && (!wants_payloads || filters_by_id);
 
     // A failed input or capability check must not create a backup, fetch
     // into the current branch or migrate the source's remote-tracking refs.
-    let (previous_map, strip_ids) =
-        inputs
-            .rules
-            .load(&mut plan, &debug_dir, format, policies_prepared)?;
-    let history = GitHistory::prepare(git, &plan.export, &plan.scope.refs, &plan.output_policy)?
+    if let Some(ids) = &plan.strip_ids {
+        ids.validate_format(format)?;
+    }
+    let previous_map = snapshot_previous_map(&debug_dir)?;
+    let history = GitHistory::prepare(git, &export, &plan.scope.refs, &plan.output_policy)?
         .with_pack_defaults(same_repo);
     let original = if plan.safety_policy.dry_run {
         None
     } else {
         Some(Target::read(git.target)?)
     };
+    Ok(PreparedRewrite {
+        debug_dir,
+        format,
+        same_repo,
+        previous_map,
+        history,
+        original,
+    })
+}
+
+pub(crate) fn run(
+    plan: &ValidatedRewritePlan,
+    interaction: Interaction,
+    emit: EventSink<'_>,
+) -> FilterRepoResult<RewriteResult> {
+    crate::gitutil::require_repository_environment().at(Stage::Prepare)?;
+    let git = plan.git();
+    sanity::check(
+        &plan.preflight,
+        git.target,
+        plan.output_policy.debug_mode,
+        interaction,
+    )?;
+    let PreparedRewrite {
+        debug_dir,
+        format,
+        same_repo,
+        previous_map,
+        history,
+        original,
+    } = prepare(plan).at(Stage::Prepare)?;
+    let empty = StripShaLookup::empty();
+    let strip_ids = plan.strip_ids.as_ref().unwrap_or(&empty);
     let repo = Repository {
         publication: Publication::new(&debug_dir),
-        plan: &plan,
+        plan,
         staged: OnceCell::new(),
         same_repo,
         source: git.source,
         target: git.target,
-        backup_path: inputs.backup_path,
+        backup_path: plan.backup_path.as_deref(),
+        saved_backup: OnceCell::new(),
+        interaction,
     };
-    let emit = &rewrite_output::event;
-    let result = application::run_with_context(&plan, &repo, emit, |context, events| {
+    let result = application::run_with_context(plan, &repo, emit, |context, events| {
         let plan = context.plan();
         let artifacts = Artifacts::prepare(
             &debug_dir,
@@ -140,15 +171,20 @@ pub(crate) fn run(plan: ValidatedRewritePlan, inputs: RewriteInputs<'_>) -> Filt
                 target: git.target,
                 same_repo,
             },
-            strip_ids: &strip_ids,
+            strip_ids,
         };
         context.execute(ports, previous_map)
     })
     .map_err(|err| FilterRepoError::from_application(err, |err| repo.publication.failure(err)))?;
-    if plan.safety_policy.dry_run {
-        crate::preview::present(&plan, result);
-    }
-    Ok(())
+    Ok(RewriteResult {
+        commit_map: result.commit_map,
+        ref_map: result.ref_map,
+        statistics: result.statistics,
+        summary: result.summary,
+        preview: result.preview,
+        warnings: result.warnings,
+        backup_path: repo.saved_backup.into_inner(),
+    })
 }
 
 struct Repository<'a> {
@@ -159,6 +195,8 @@ struct Repository<'a> {
     source: &'a Path,
     target: &'a Path,
     backup_path: Option<&'a Path>,
+    saved_backup: OnceCell<PathBuf>,
+    interaction: Interaction,
 }
 
 impl Repository<'_> {
@@ -193,7 +231,11 @@ impl RewriteRepository for Repository<'_> {
 
     fn backup(&self, refs: &[String]) -> io::Result<String> {
         let path = backup::create_backup(self.source, self.target, refs, self.backup_path)?;
-        Ok(path.display().to_string())
+        let display = path.display().to_string();
+        self.saved_backup
+            .set(path)
+            .map_err(|_| io::Error::other("backup already saved"))?;
+        Ok(display)
     }
 
     fn has_origin(&self) -> io::Result<bool> {
@@ -201,7 +243,7 @@ impl RewriteRepository for Repository<'_> {
     }
 
     fn fetch_origin(&self) -> io::Result<()> {
-        let staged = migrate::FetchedRefs::from_origin(self.source)?;
+        let staged = migrate::FetchedRefs::from_origin(self.source, self.interaction)?;
         self.stage(staged)
     }
 

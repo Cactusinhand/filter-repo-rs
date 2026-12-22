@@ -1,9 +1,7 @@
 //! Compatibility entry points for existing library clients and benchmarks.
 //! Production stream processing uses the policy-based functions directly.
 use crate::message::{msg_regex, MessageReplacer, ShortHashMapper};
-use crate::pipes::GitSettings;
-use crate::rewrite::RewriteInputs;
-use crate::rules::{self, RuleFiles};
+use crate::rules;
 use crate::Options;
 use filter_repo_core::compat as engine;
 use filter_repo_core::identity::{self, rewrite_commit_identity_line, rewrite_timestamp_line};
@@ -13,31 +11,6 @@ use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::ChildStdout;
-
-// Borrow external locations once at the compatibility boundary. Behavior
-// and the selected refs come exclusively from the validated plan.
-impl<'a> From<&'a Options> for RewriteInputs<'a> {
-    fn from(opts: &'a Options) -> Self {
-        Self {
-            git: GitSettings {
-                source: &opts.source,
-                target: &opts.target,
-                caps: &opts.git_caps,
-                stream_override: opts.fe_stream_override.as_deref(),
-            },
-            backup_path: opts.backup_path.as_deref(),
-            rules: RuleFiles {
-                message: opts.replace_message_file.as_deref(),
-                text: opts.replace_text_file.as_deref(),
-                author: opts.author_rewrite_file.as_deref(),
-                committer: opts.committer_rewrite_file.as_deref(),
-                email: opts.email_rewrite_file.as_deref(),
-                mailmap: opts.mailmap_file.as_deref(),
-                strip_ids: opts.strip_blobs_with_ids.as_deref(),
-            },
-        }
-    }
-}
 
 pub fn rename_commit_header_ref(
     line: &[u8],

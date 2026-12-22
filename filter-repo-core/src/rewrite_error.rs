@@ -15,6 +15,7 @@ pub enum Stage {
     MarkSuccess,
     OpenDumps,
     OpenSession,
+    Stream,
     FlushOriginal,
     FinishSession,
     FlushFiltered,
@@ -55,6 +56,7 @@ impl Stage {
             | Self::Prepare
             | Self::OpenDumps
             | Self::OpenSession
+            | Self::Stream
             | Self::FlushOriginal
             | Self::FinishSession
             | Self::Reset
@@ -120,24 +122,29 @@ impl ApplicationError {
         }
     }
 
-    /// The operation recorded by the adapter, including after a partial write.
+    /// The failing operation, including after a partial write.
     pub fn stage(&self) -> Option<Stage> {
         match self {
             Self::Partial(inner) => inner.stage(),
             Self::Adapter(error) => Some(error.stage),
-            _ => None,
+            Self::Stream(_) => Some(Stage::Stream),
+            Self::Domain(DomainError::MissingCommitMark) => Some(Stage::ReadMarks),
+            Self::Domain(_) => Some(Stage::UpdateRefs),
         }
     }
 
     /// Preserve raw OS codes for transparent adapters. Contextual and partial
     /// errors already have a diagnostic wrapper that can carry the stage.
     pub fn compatibility_stage(&self) -> Option<Stage> {
-        if let Self::Adapter(error) = self {
-            if !error.stage.has_context() && error.source.raw_os_error().is_some() {
-                return None;
+        match self {
+            Self::Adapter(error)
+                if !error.stage.has_context() && error.source.raw_os_error().is_some() =>
+            {
+                None
             }
+            Self::Stream(error) if error.raw_os_error().is_some() => None,
+            _ => self.stage(),
         }
-        self.stage()
     }
 }
 

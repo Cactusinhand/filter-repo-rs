@@ -55,8 +55,8 @@ cargo test -p filter-repo-rs --locked --lib
 # Focused integration area
 cargo test -p filter-repo-rs --test stream
 
-# CLI and Rust library preview contracts on Linux, macOS and Windows
-cargo test --locked -p filter-repo-rs --test preview --test library_compat -- --test-threads=1
+# CLI and Rust library contracts on Linux, macOS and Windows
+cargo test --locked -p filter-repo-rs --test preview --test library_compat --test run_plan --test object_format --test signature_policy -- --test-threads=1
 
 # POSIX example on Linux and macOS
 cargo test --locked -p filter-repo-rs --test keep_latest_data -- --test-threads=1
@@ -69,13 +69,24 @@ cargo package --workspace --locked
 
 # CI-parity full regression (integration suites isolated)
 set -euo pipefail
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked --lib --bins -- --test-threads=1
+cargo test --workspace --locked --doc
 for test_file in filter-repo-core/tests/*.rs filter-repo-rs/tests/*.rs; do
   package="${test_file%%/*}"
   suite="$(basename "$test_file" .rs)"
   cargo test --locked -p "$package" --test "$suite" -- --test-threads=1
 done
+git diff --check
 ```
+
+For changes to plan execution, exercise the public API from an integration
+test. Change or delete rules after validation, then check the actual rewritten
+history. Compare independent clones for HEAD, refs, backup scope, both maps
+and reports. Test stdout, stderr and changes of working directory in a child
+process. Keep all rewrite fixtures in disposable repositories. The doc tests
+also check that callers cannot mutate or reuse a validated plan.
 
 If offline package verification resolves an older registry copy of the same
 core version, retry `cargo package --workspace --locked` with an isolated

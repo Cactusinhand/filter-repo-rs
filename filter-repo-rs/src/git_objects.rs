@@ -103,6 +103,7 @@ pub(crate) struct BlobSizeTracker<'a> {
     source: PathBuf,
     max_blob_size: Option<usize>,
     inventory: Option<SizeIndex>,
+    prefetch_failed: bool,
     oversize: HashMap<Box<[u8]>, bool>,
     batch: Option<BatchCat>,
 }
@@ -119,12 +120,14 @@ impl<'a> BlobSizeTracker<'a> {
             source: source.to_path_buf(),
             max_blob_size,
             inventory: None,
+            prefetch_failed: false,
             oversize: HashMap::new(),
             batch: None,
         };
         if let Some(max) = max_blob_size {
             if let Err(e) = tracker.prefetch_oversize(max) {
                 tracker.inventory = None;
+                tracker.prefetch_failed = true;
                 if !quiet {
                     events(RewriteEvent::BlobSizeFallback(e.to_string()));
                 }
@@ -200,6 +203,11 @@ impl<'a> BlobSizeTracker<'a> {
 }
 
 impl BlobSizes for BlobSizeTracker<'_> {
+    fn used_fallback(&self) -> bool {
+        // A successful batch on an empty repository also has no index.
+        self.prefetch_failed
+    }
+
     fn is_oversize(&mut self, sha: &[u8]) -> io::Result<bool> {
         let max = match self.max_blob_size {
             Some(m) => m,
@@ -602,6 +610,7 @@ mod tests {
             let mut tracker =
                 BlobSizeTracker::new(&dir.path().join("missing"), Some(100), quiet, &record);
             assert!(tracker.inventory.is_none());
+            assert!(tracker.used_fallback());
             assert!(tracker
                 .is_oversize(b"0000000000000000000000000000000000000000")
                 .is_err());

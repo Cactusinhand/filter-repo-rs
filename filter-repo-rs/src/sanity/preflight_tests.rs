@@ -115,7 +115,7 @@ fn bypass_has_no_observations_or_events() {
         safety.force = force;
         safety.enforce_sanity = enforce_sanity;
         let plan = PreflightPlan::new(&safety, true, Path::new("src"), Path::new("dst"), true);
-        let count = preflight::run(plan, &repo, |_| panic!("unexpected event")).unwrap();
+        let count = preflight::run(&plan, &repo, |_| panic!("unexpected event")).unwrap();
         assert_eq!(count, 0);
     }
     assert!(repo.calls.borrow().is_empty());
@@ -135,9 +135,9 @@ fn preview_checks_marker_and_sensitive_flags_without_a_full_scan() {
             false,
         )
     };
-    assert_eq!(preflight::run(plan(false), &repo, |_| {}).unwrap(), 3);
+    assert_eq!(preflight::run(&plan(false), &repo, |_| {}).unwrap(), 3);
     assert_eq!(repo.calls.take(), ["preview_marker", "repository"]);
-    let result = preflight::run(plan(true), &repo, |_| {});
+    let result = preflight::run(&plan(true), &repo, |_| {});
     assert!(
         matches!(result, Err(SanityCheckError::SensitiveDataIncompatible {option, ..}) if option == "--source source")
     );
@@ -152,7 +152,7 @@ fn dirty_worktree_stops_before_heavy_reads_or_after_a_concurrent_change() {
             ..Default::default()
         };
         let failed = Cell::new(None);
-        let result = preflight::run(rewrite(), &repo, |event| {
+        let result = preflight::run(&rewrite(), &repo, |event| {
             if let Event::Checked(stage, Err(_)) = event {
                 failed.set(Some(stage));
             }
@@ -179,7 +179,7 @@ fn rewrite_reads_refs_once_and_skips_worktree_checks_in_bare_repositories() {
             bare,
             ..Default::default()
         };
-        assert_eq!(preflight::run(rewrite(), &repo, |_| {}).unwrap(), 14);
+        assert_eq!(preflight::run(&rewrite(), &repo, |_| {}).unwrap(), 14);
         let calls = repo.calls.take();
         let count = |name| calls.iter().filter(|&&call| call == name).count();
         assert_eq!(count("snapshot"), 1);
@@ -195,7 +195,7 @@ fn read_failure_preserves_io_kind_and_stops_the_sequence() {
         packing_error: true,
         ..Default::default()
     };
-    let result = preflight::run(rewrite(), &repo, |_| {});
+    let result = preflight::run(&rewrite(), &repo, |_| {});
     assert!(
         matches!(result, Err(SanityCheckError::IoError(e)) if e.kind() == io::ErrorKind::PermissionDenied)
     );
@@ -221,7 +221,7 @@ fn a_failed_initial_bare_probe_stops_before_worktree_queries() {
         bare_error: true,
         ..Default::default()
     };
-    let result = preflight::run(rewrite(), &repo, |_| {});
+    let result = preflight::run(&rewrite(), &repo, |_| {});
     assert!(
         matches!(result, Err(SanityCheckError::IoError(e)) if e.kind() == io::ErrorKind::PermissionDenied)
     );

@@ -539,6 +539,7 @@ fn tag_data_block_rejects_oversized_header_without_panicking() {
     })
     .expect_err("oversized tag data should return an error");
 
+    assert_eq!(err.application_stage(), Some(filter_repo_rs::Stage::Stream));
     let msg = format!("{err}");
     assert!(
         msg.contains("exceeds maximum allowed size"),
@@ -569,6 +570,7 @@ fn commit_message_data_rejects_oversized_header_without_panicking() {
     })
     .expect_err("oversized commit data should return an error");
 
+    assert_eq!(err.application_stage(), Some(filter_repo_rs::Stage::Stream));
     let msg = format!("{err}");
     assert!(
         msg.contains("exceeds maximum allowed size"),

@@ -186,6 +186,34 @@ fn max_blob_size_empty_repository() {
 }
 
 #[test]
+fn a_successful_empty_size_inventory_does_not_report_a_fallback() {
+    use filter_repo_rs::{run_plan, Options, RewriteWarning};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    assert_eq!(run_git(repo, &["init", "--quiet"]).0, 0);
+    let result = run_plan(
+        Options {
+            source: repo.into(),
+            target: repo.into(),
+            dry_run: true,
+            quiet: true,
+            max_blob_size: Some(1000),
+            dump_streams: true,
+            write_report_json: true,
+            ..Options::default()
+        }
+        .validated_rewrite_plan()
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(result.warnings.contains(&RewriteWarning::DumpStreams));
+    assert!(!result.warnings.contains(&RewriteWarning::BlobSizeFallback));
+    let report =
+        std::fs::read_to_string(repo.join(".git/filter-repo/preview/report.json")).unwrap();
+    assert!(report.contains("dump_streams") && !report.contains("blob_size_fallback"));
+}
+
+#[test]
 fn max_blob_size_mixed_blob_types() {
     let repo = init_repo();
     write_file(&repo, "text.txt", &"a".repeat(1500));
@@ -291,6 +319,7 @@ fn max_blob_size_prefetch_drains_cat_file_stderr_before_fallback() {
         .arg("--max-blob-size")
         .arg("1024")
         .arg("--dry-run")
+        .arg("--write-report-json")
         .arg("--force")
         .current_dir(&repo)
         .env("FRRS_REAL_GIT", find_git_on_path())
@@ -310,6 +339,10 @@ fn max_blob_size_prefetch_drains_cat_file_stderr_before_fallback() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("falling back to on-demand sizing"));
     assert!(!stderr.contains("batch-all stderr flood"));
+    let report =
+        std::fs::read_to_string(repo.join(".git/filter-repo/preview/report.json")).unwrap();
+    assert!(report.contains("blob_size_fallback"));
+    assert!(!report.contains("batch-all stderr flood"));
 }
 
 #[test]

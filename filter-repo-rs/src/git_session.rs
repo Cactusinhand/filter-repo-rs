@@ -30,14 +30,17 @@ impl GitRewriteSession {
         }
     }
 
-    pub(crate) fn open(mut export: Command, import: Option<Command>) -> io::Result<Self> {
+    pub(crate) fn open(
+        mut export: Command,
+        import: Option<Command>,
+        notices: crate::signatures::Warnings,
+    ) -> io::Result<Self> {
         let mut exporter = ChildGuard::new(
             export
                 .spawn()
                 .map_err(|e| io::Error::other(format!("failed to spawn git fast-export: {e}")))?,
         );
-        let warnings =
-            crate::signatures::drain(exporter.child_mut().stderr.take(), import.is_none())?;
+        let warnings = crate::signatures::drain(exporter.child_mut().stderr.take(), notices)?;
         let stdout = exporter
             .child_mut()
             .stdout
@@ -275,7 +278,8 @@ mod tests {
         let export = git(&["fast-export", "--all", "--use-done-feature"]);
         let mut import = git(&["fast-import", "--quiet"]);
         import.stdin(Stdio::piped());
-        let mut session = GitRewriteSession::open(export, Some(import)).unwrap();
+        let mut session =
+            GitRewriteSession::open(export, Some(import), Default::default()).unwrap();
         session.reuse_packed_objects(ObjectFormat::Sha1);
         let streams = session.split();
         let mut stream = String::new();
@@ -293,7 +297,8 @@ mod tests {
 
     #[test]
     fn preview_only_waits_for_export_and_reports_its_failure() {
-        let mut session = GitRewriteSession::open(check_ref("invalid"), None).unwrap();
+        let mut session =
+            GitRewriteSession::open(check_ref("invalid"), None, Default::default()).unwrap();
         assert!(session.split().import.is_none());
         let err = Box::new(session).finish(false).unwrap_err();
         assert!(err.to_string().starts_with("fast-export failed:"));
@@ -301,9 +306,12 @@ mod tests {
 
     #[test]
     fn broken_import_reports_its_own_failure_not_the_stopped_exporter() {
-        let session =
-            GitRewriteSession::open(check_ref("refs/heads/main"), Some(check_ref("invalid")))
-                .unwrap();
+        let session = GitRewriteSession::open(
+            check_ref("refs/heads/main"),
+            Some(check_ref("invalid")),
+            Default::default(),
+        )
+        .unwrap();
         let err = Box::new(session).finish(true).unwrap_err();
         assert!(err.to_string().starts_with("fast-import failed:"));
         assert!(!err.to_string().contains("broken pipe"));
@@ -314,6 +322,7 @@ mod tests {
         let mut session = GitRewriteSession::open(
             check_ref("refs/heads/main"),
             Some(check_ref("refs/heads/main")),
+            Default::default(),
         )
         .unwrap();
         // Force the reader to exit successfully before the buffered write.
@@ -340,7 +349,9 @@ mod tests {
             .stdout(Stdio::piped());
         let repo = tempfile::tempdir().unwrap();
         let import = Command::new(repo.path().join("does-not-exist"));
-        let err = GitRewriteSession::open(export, Some(import)).err().unwrap();
+        let err = GitRewriteSession::open(export, Some(import), Default::default())
+            .err()
+            .unwrap();
         assert!(err
             .to_string()
             .starts_with("failed to spawn git fast-import:"));

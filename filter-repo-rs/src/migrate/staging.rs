@@ -11,7 +11,7 @@ use filter_repo_core::plan::RefSnapshot;
 use tempfile::TempDir;
 
 use super::{update_refs, TRACKING};
-use crate::gitutil;
+use crate::{gitutil, Interaction};
 
 #[derive(Debug)]
 pub(crate) struct FetchedRefs {
@@ -50,14 +50,14 @@ impl FetchedRefs {
     }
 
     pub(crate) fn local(source: &Path) -> io::Result<Self> {
-        Self::prepare(source, false)
+        Self::prepare(source, None)
     }
 
-    pub(crate) fn from_origin(source: &Path) -> io::Result<Self> {
-        Self::prepare(source, true)
+    pub(crate) fn from_origin(source: &Path, interaction: Interaction) -> io::Result<Self> {
+        Self::prepare(source, Some(interaction))
     }
 
-    fn prepare(source: &Path, remote: bool) -> io::Result<Self> {
+    fn prepare(source: &Path, remote: Option<Interaction>) -> io::Result<Self> {
         let mut temp = tempfile::Builder::new();
         temp.prefix("filter-repo-export-");
         #[cfg(unix)]
@@ -70,8 +70,8 @@ impl FetchedRefs {
         let common = common_directory(source)?;
         super::check_graph(&common)?;
         initialize_alternate(path, &common, gitutil::object_format(source)?)?;
-        if remote {
-            fetch(source, path, &common)?;
+        if let Some(interaction) = remote {
+            fetch(source, path, &common, interaction)?;
             super::check_graph(path)?;
         }
         let mut local = RefSnapshot::new();
@@ -134,7 +134,7 @@ impl FetchedRefs {
         Ok(Self {
             temp,
             tracking,
-            fetched: remote,
+            fetched: remote.is_some(),
         })
     }
 }
@@ -185,7 +185,7 @@ pub(crate) fn common_directory(source: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn fetch(source: &Path, scratch: &Path, common: &Path) -> io::Result<()> {
+fn fetch(source: &Path, scratch: &Path, common: &Path, interaction: Interaction) -> io::Result<()> {
     // Keep the original working directory so relative remote URLs resolve
     // identically. Include the local transport settings without copying them
     // (or a potentially credential-bearing URL) into the scratch repo.
@@ -213,7 +213,11 @@ fn fetch(source: &Path, scratch: &Path, common: &Path) -> io::Result<()> {
             "origin",
             "+refs/*:refs/*",
         ]);
-    if !io::stdin().is_terminal() {
+    if interaction == Interaction::Silent {
+        // A library call must not launch a caller's interactive askpass UI.
+        fetch.env("GIT_ASKPASS", "").env("SSH_ASKPASS", "");
+    }
+    if interaction == Interaction::Silent || !io::stdin().is_terminal() {
         fetch
             .stdin(Stdio::null())
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -328,7 +332,7 @@ mod tests {
         let base = repos();
         let src = base.path().join("checkout");
         let before = get_all_refs(&src).unwrap();
-        let staged = FetchedRefs::from_origin(&src).unwrap();
+        let staged = FetchedRefs::from_origin(&src, crate::Interaction::Silent).unwrap();
         let tmp = staged.path().to_owned();
         let after = get_all_refs(&tmp).unwrap();
         assert_eq!(before, get_all_refs(&src).unwrap());
@@ -384,7 +388,7 @@ mod tests {
             ],
         );
         let before = get_all_refs(&src).unwrap();
-        let err = FetchedRefs::from_origin(&src).unwrap_err();
+        let err = FetchedRefs::from_origin(&src, crate::Interaction::Silent).unwrap_err();
         assert!(err.to_string().contains("ref conflict"), "{err}");
         assert_eq!(before, get_all_refs(&src).unwrap());
     }
@@ -454,7 +458,7 @@ mod tests {
             &["update-ref", "refs/remotes/origin/unrelated", "HEAD"],
         );
         let before = get_all_refs(&src).unwrap();
-        assert!(FetchedRefs::from_origin(&src)
+        assert!(FetchedRefs::from_origin(&src, crate::Interaction::Silent)
             .unwrap_err()
             .to_string()
             .contains("conflict"));

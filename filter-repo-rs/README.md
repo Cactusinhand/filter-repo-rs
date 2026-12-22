@@ -24,6 +24,36 @@ Read the exit status first. On success, stdout contains one JSON object with `st
 
 Repeat `--refs` for each revision. Omitting the flag selects all refs. Path matching uses byte prefixes. For an exact file use `--path-regex '^docs/secret\.md$'`.
 
+## Rust library from source
+
+This checkout adds `run_plan` for Rust callers. The published 1.2.0 package predates this API. A local preview can return selector counts without writing to stdout.
+
+```rust
+use filter_repo_rs::{run_plan, FilterRepoResult, Options};
+
+fn main() -> FilterRepoResult<()> {
+    let options = Options {
+        paths: vec![b"src/".to_vec()],
+        dry_run: true,
+        preview_json: true,
+        ..Options::default()
+    };
+    let plan = options.validated_rewrite_plan()?;
+    let result = run_plan(plan)?;
+    if let Some(counts) = result.preview {
+        println!("matched={}, selected={}", counts.matched, counts.selected);
+    }
+    for warning in result.warnings {
+        eprintln!("{}", warning.code());
+    }
+    Ok(())
+}
+```
+
+The plan binds repository locations, replacement and identity rules, mailmaps and blob ID lists. Each plan runs once against the repository as it exists at execution. The result includes maps, statistics, a summary, warnings and the actual backup path when present. A pruned commit maps to `None`. Preview maps are empty.
+
+`run(&Options)` prepares a fresh plan for each rewrite. Both library entry points run silently and refuse operations that require confirmation. Requested reports and drafts are still written. Library cleanup defaults to off. Use `analysis::generate_report` and `detect::generate_report` to retrieve reports without creating files.
+
 ## Rewrite safely
 
 Version 1.2.0 adds a configurable detection limit and a recovery record. Check `filter-repo-rs --version` before running an existing script in a disposable clone.
@@ -45,6 +75,10 @@ Version 1.2.0 adds a configurable detection limit and a recovery record. Check `
 - Stop on any failure. After a failed checkout, the tool attempts recovery only if refs and HEAD still match the proposed rewrite. Later steps can leave partial state. Inspect `filter-repo/recovery.json` in the Git directory and retry in a fresh clone. A completed rewrite archives obsolete optional reports and ref maps under `previous-*/`. The CLI never pushes automatically.
 
 ## 中文使用说明
+
+上面的 Rust 示例使用当前源码新增的 `run_plan`，已发布的 1.2.0 尚不包含此接口。`Options::validated_rewrite_plan()` 固定仓库路径，读取替换、身份、mailmap 和文件对象 ID 规则。每份计划只能执行一次，执行时重新检查仓库现状。返回结果包括映射、统计、摘要、警告和实际备份路径。被裁剪的提交对应 `None`，预演时映射为空。
+
+`run(&Options)` 每次改写都会重新建计划。两个库入口都保持静默，遇到需要确认的操作会停止，显式请求的报告和草稿仍会写入文件。库默认关闭清理。只读查询可使用 `analysis::generate_report` 和 `detect::generate_report`。
 
 1.2.0 新增了可配置的检测上限和恢复记录。请先运行 `filter-repo-rs --version` 核对版本，再在独立完整克隆中运行已有脚本。
 

@@ -4,7 +4,7 @@ use std::io::{self, BufRead, Write};
 use crate::message::ShortHashMapper;
 use crate::plan::{
     CommitMap, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewritePlan, RewriteResult,
-    TargetMarks,
+    SignatureWarning, TargetMarks,
 };
 
 /// Repository operations around the stream. The caller owns all decisions
@@ -36,6 +36,10 @@ pub enum RewriteEvent {
     PartialSensitive,
     DroppedBlobTags(usize),
     PathBlobTags,
+    Signature {
+        warning: SignatureWarning,
+        preview: bool,
+    },
     RemovingOrigin,
     Completed,
 }
@@ -90,6 +94,11 @@ pub trait AbbreviationLookup {
 }
 
 pub trait HistorySource {
+    /// Drained after the exporter exits and metadata checks have completed.
+    fn take_signature_warnings(&self) -> Vec<SignatureWarning> {
+        Vec::new()
+    }
+
     fn abbreviations(&self) -> Option<Box<dyn AbbreviationLookup>> {
         None
     }
@@ -168,6 +177,11 @@ pub trait HistorySource {
 }
 
 pub trait BlobSizes {
+    /// Whether the batch inventory failed and sizing fell back to live queries.
+    fn used_fallback(&self) -> bool {
+        false
+    }
+
     /// A required size that cannot be determined must abort the rewrite.
     fn is_oversize(&mut self, sha: &[u8]) -> io::Result<bool>;
 

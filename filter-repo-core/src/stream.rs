@@ -1056,6 +1056,14 @@ pub(crate) fn process(
             warnings.push(RewriteWarning::PathBlobTags);
         }
     }
+    if let Some(preview) = &mut context.preview {
+        let policy = &plan.path_policy;
+        preview.matched = if policy.invert_paths && policy.has_selectors() {
+            preview.total - preview.selected
+        } else {
+            preview.selected
+        };
+    }
     Ok(StreamOutcome {
         result: RewriteResult {
             preview: context.preview,

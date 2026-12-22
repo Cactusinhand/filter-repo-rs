@@ -1,22 +1,31 @@
 //! Report only the presence of signatures removed by fast-export. Neither
 //! signature material, object IDs nor arbitrary Git diagnostics are forwarded.
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read};
 use std::process::{ChildStderr, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use filter_repo_core::object_id::ObjectFormat;
+use filter_repo_core::plan::SignatureWarning;
 
 static COMMIT_WARNINGS: OnceLock<bool> = OnceLock::new();
 
-/// An embedded tag authenticates the original merge parent. Git discards
-/// this header independently of its signed-commit and signed-tag notices.
-pub(crate) fn warn_mergetag(preview: bool) {
-    let action = if preview { "would strip" } else { "strips" };
-    let _ = writeln!(
-        io::stderr(),
-        "WARNING: this rewrite {action} embedded merge tags (mergetag headers). Keep the original history to verify the merged tags."
-    );
+/// One bounded collection per export. Only the pipe reader and the main
+/// thread contribute, and only recognized kinds cross the adapter boundary.
+#[derive(Clone, Default)]
+pub(crate) struct Warnings(Arc<Mutex<Vec<SignatureWarning>>>);
+
+impl Warnings {
+    pub(crate) fn record(&self, warning: SignatureWarning) {
+        let mut warnings = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+
+    pub(crate) fn take(&self) -> Vec<SignatureWarning> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 pub(crate) fn remember(help: &str) {
@@ -27,7 +36,7 @@ fn supports_commit_warnings(help: &str) -> bool {
     help.contains("--signed-commits") || help.contains("--[no-]signed-commits")
 }
 
-pub(crate) fn configure(export: &mut Command) {
+pub(crate) fn configure(export: &mut Command, warnings: &Warnings) {
     // The CLI already captured fast-export help. Library callers can
     // supply GitCapabilities directly, so probe once in that case.
     let commits = *COMMIT_WARNINGS.get_or_init(|| {
@@ -48,10 +57,7 @@ pub(crate) fn configure(export: &mut Command) {
     if commits {
         export.arg("--signed-commits=warn-strip");
     } else {
-        let _ = writeln!(
-            io::stderr(),
-            "WARNING: this Git cannot report signed commits. A rewrite may strip commit signatures."
-        );
+        warnings.record(SignatureWarning::CommitCheckUnavailable);
     }
 }
 
@@ -59,24 +65,21 @@ pub(crate) fn configure(export: &mut Command) {
 /// Never join a reader before the exporter exits or from a drop path.
 pub(crate) fn drain(
     stderr: Option<ChildStderr>,
-    preview: bool,
+    warnings: Warnings,
 ) -> io::Result<Option<JoinHandle<io::Result<()>>>> {
     let Some(stderr) = stderr else {
         return Ok(None);
     };
-    let action = if preview { "would strip" } else { "strips" };
     thread::Builder::new()
         .name("signature-notices".into())
-        .spawn(move||{
-            read_warnings(BufReader::new(stderr), |kind|{
-                let _=writeln!(io::stderr(),
-                    "WARNING: this rewrite {action} {kind} signatures. Re-sign published objects after verification."
-                );
-            })
-        }).map(Some)
+        .spawn(move || read_warnings(BufReader::new(stderr), |kind| warnings.record(kind)))
+        .map(Some)
 }
 
-fn read_warnings(mut reader: impl BufRead, mut warn: impl FnMut(&'static str)) -> io::Result<()> {
+fn read_warnings(
+    mut reader: impl BufRead,
+    mut warn: impl FnMut(SignatureWarning),
+) -> io::Result<()> {
     let mut commit = false;
     let mut tag = false;
     let mut line = Vec::with_capacity(192);
@@ -99,7 +102,10 @@ fn read_warnings(mut reader: impl BufRead, mut warn: impl FnMut(&'static str)) -
         let Some(body) = msg.strip_prefix(b" from ") else {
             continue;
         };
-        for (kind, seen) in [("tag", &mut tag), ("commit", &mut commit)] {
+        for (kind, warning, seen) in [
+            ("tag", SignatureWarning::Tags, &mut tag),
+            ("commit", SignatureWarning::Commits, &mut commit),
+        ] {
             if !*seen
                 && body
                     .strip_prefix(kind.as_bytes())
@@ -108,7 +114,7 @@ fn read_warnings(mut reader: impl BufRead, mut warn: impl FnMut(&'static str)) -
                     .is_some()
             {
                 *seen = true;
-                warn(kind);
+                warn(warning);
             }
         }
     }
@@ -139,6 +145,6 @@ mod tests {
         );
         let text = format!("{noise}{commit}{commit}{tag}{tag}");
         read_warnings(text.as_bytes(), |kind| seen.push(kind)).unwrap();
-        assert_eq!(seen, ["commit", "tag"]);
+        assert_eq!(seen, [SignatureWarning::Commits, SignatureWarning::Tags]);
     }
 }

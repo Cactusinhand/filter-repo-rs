@@ -573,6 +573,23 @@ fn embedded_merge_tags_warn_without_echoing_the_envelope() {
     let right = git(p, &["commit-tree", &tree, "-m", "right"]);
     let body = format!("tree {tree}\nparent {left}\nparent {right}\nauthor {ACTOR}\ncommitter {ACTOR}\nmergetag object {right}\n type commit\n tag release\n tagger {ACTOR}\n \n private-envelope\n\nmerge\n");
     raw(p, "commit", &body, "refs/heads/main");
+    let plan = filter_repo_rs::Options {
+        source: p.into(),
+        target: p.into(),
+        dry_run: true,
+        ..Default::default()
+    }
+    .validated_rewrite_plan()
+    .unwrap();
+    let result = filter_repo_rs::run_plan(plan).unwrap();
+    assert_eq!(
+        result
+            .warnings
+            .iter()
+            .filter(|w| w.code() == "embedded_merge_tags")
+            .count(),
+        1
+    );
     for flags in [&["--dry-run"][..], &["--path-rename", "old:new"]] {
         let out = run(p, flags);
         let msg = String::from_utf8_lossy(&out.stderr);

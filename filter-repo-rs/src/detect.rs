@@ -1,7 +1,7 @@
 //! Compatibility entry points for secret detection and its benchmarks.
 use crate::error::{FilterRepoError, Result as FilterRepoResult};
 use crate::git_reader::GitReader;
-use crate::Options;
+use crate::{Interaction, Options};
 use filter_repo_core::scanner::{self, DetectPlan, PatternError, ScanError};
 
 pub use filter_repo_core::scanner::{
@@ -10,17 +10,21 @@ pub use filter_repo_core::scanner::{
 
 const MAX_OBJECT_SIZE: &str = "FRRS_DETECT_MAX_OBJECT_SIZE";
 
+/// Scan and write a private detection draft without terminal output.
 pub fn run(opts: &Options) -> FilterRepoResult<()> {
+    run_with(opts, Interaction::Silent)
+}
+
+pub(crate) fn run_with(opts: &Options, interaction: Interaction) -> FilterRepoResult<()> {
     let report = generate_report(opts)?;
-    crate::detection_output::present(&opts.source, &report)
+    crate::detection_output::present(&opts.source, &report, interaction)
         .map_err(|e| FilterRepoError::detect("failed to write detection draft", e))
 }
 
 /// Scan the selected repository and return structured findings without
 /// writing `detected-secrets.txt`, printing progress, or mutating Git state.
 ///
-/// Callers that want the existing draft-and-present behavior should use
-/// [`run`] instead.
+/// Use [`run`] to also write the draft.
 pub fn generate_report(opts: &Options) -> FilterRepoResult<DetectionReport> {
     opts.validate_detection()?;
     opts.validate_detection_target(false)?;

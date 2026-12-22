@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rust callers can execute a single validated plan with `run_plan` and inspect commit and ref maps, statistics, preview counts, warnings and the actual backup path.
+- Rewrite warnings expose stable codes in Rust and JSON, including signature handling, stream dumps, blob sizing fallback and path compatibility.
+
+### Changed
+
+- Library calls no longer print progress, previews or Git warnings, or request confirmation. Explicit reports and detection drafts are still written. CLI output and interactive confirmation remain available in the binary.
+- Plan validation reads replacement and identity rules and blob ID lists once. Execution checks the live repository and object format before backup or ref changes.
+
 ## [1.2.0] - 2026-12-18
 
 This release protects inherited files, merge parents and tag targets during history rewrites. It also checks the published repository before reporting success and stops incomplete secret scans.

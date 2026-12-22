@@ -80,7 +80,7 @@ filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 以下两种扫描方式**任选一种**。即使带上 `--dry-run`，扫描成功后也会在源仓库创建私有草稿 `detected-secrets.txt`。工具会拒绝覆盖已有草稿或写入 Git 已跟踪的路径。
 
 需要结构化结果的库调用可以使用
-`filter_repo_rs::detect::generate_report(&Options)`。它只扫描，不创建草稿也不输出进度。现有的 `filter_repo_rs::run(&Options)` 继续保持 CLI 兼容的草稿和展示行为。
+`filter_repo_rs::detect::generate_report(&Options)`。它只扫描，不创建草稿也不输出进度。当前源码版的 `filter_repo_rs::run(&Options)` 在检测模式下仍会写入草稿，终端输出由 CLI 负责。
 
 ```sh
 # 使用内置规则
@@ -176,7 +176,6 @@ filter-repo-rs --author-rewrite author.txt \
 - CLI 和 `filter_repo_rs::run(&Options)` 都拒绝同时使用 `--no-data` 和 `--replace-text`，预演也一样。需要替换文件内容时，请去掉 `--no-data`。
 - 安全检查失败或规则文件无法读取时，工具会在备份、拉取或迁移引用之前停止。相对的 `--backup-path` 从源仓库目录解析。
 - Rust 调用者用 `Options.refs` 指定具体引用时，工具自动启用部分改写。默认的 `["--all"]` 表示全量改写。要复现 CLI 显式传入 `--refs --all` 的行为，请同时设置 `partial = true`。即使启用 `--sensitive`，部分改写也只处理本地范围。只有全量敏感改写才会在隔离仓库中拉取远端，可用 `--no-fetch` 关闭。标签指向不一致或分支发生分叉时会停止。
-- 库调用者可以使用 `Options::validated_rewrite_plan()` 检查归一化后的执行意图，不会启动 Git 或写入产物。实际执行仍通过 `filter_repo_rs::run(&Options)` 完成。
 - 按默认策略裁剪提交时，单纯改名会保留独立根提交、合并父节点顺序和原有空提交。更新引用前，工具会检查检出是否会覆盖未跟踪文件、被忽略的文件或新建的备份包。在不区分大小写的卷上，还会检查等价的 Unicode 文件名。遇到这些冲突、路径或引用目标有歧义、导入结果不完整时，即使使用 `--force` 也会停止改写。强制重置仍可能丢弃已跟踪文件的本地修改。
 - 按大小或 ID 删除文件对象时，选中范围内直接或间接指向它的标签也会移除。请核对警告和 JSON 报告中的 `summary.blob_tags_removed`。文本替换会让标签指向新内容。直接指向文件对象的标签没有对应文件名，单独使用路径条件无法匹配它。选中直接指向目录树的标签时，工具会停止。
 - [敏感信息检测](#自动检测潜在敏感信息)遇到历史不完整、规则无法安全表示或对象超限时会停止。草稿上限为 10 万个不同匹配值，每个值最多 4,096 字节，匹配内容合计最多 32 MiB。
@@ -193,6 +192,38 @@ filter-repo-rs --author-rewrite author.txt \
 为降低峰值内存，工具会给 Git 子进程传入临时默认值。如果未设置 `core.packedGitWindowSize` 和 `core.packedGitLimit`，导出、导入和垃圾回收时会使用 `core.packedGitWindowSize=32m` 和 `core.packedGitLimit=192m`。GC 打包默认最多使用 4 个线程，每个线程的 `pack.windowMemory=32m`。已有 Git 配置优先。这些临时设置不会写入 Git 配置文件，也不限制所有进程的内存总量。
 
 有关大仓库的校验方法，见[架构与失败边界](docs/rewrite-architecture.md)和[历史校验脚本](scripts/README_PERF.md)。
+
+## 在源码版中使用 Rust 库
+
+以下 API 已在当前源码实现，尚未随 1.2.0 发布。示例只预演本地仓库，不改写历史。
+
+```rust
+use filter_repo_rs::{run_plan, FilterRepoResult, Options};
+
+fn main() -> FilterRepoResult<()> {
+    let options = Options {
+        paths: vec![b"src/".to_vec()],
+        dry_run: true,
+        preview_json: true,
+        ..Options::default()
+    };
+    let plan = options.validated_rewrite_plan()?;
+    let result = run_plan(plan)?;
+    if let Some(counts) = result.preview {
+        println!("matched={}, selected={}", counts.matched, counts.selected);
+    }
+    for warning in result.warnings {
+        eprintln!("{}", warning.code());
+    }
+    Ok(())
+}
+```
+
+- `validated_rewrite_plan()` 固定源和目标仓库路径，读取替换、身份、mailmap 和文件对象 ID 规则。这个过程不会启动 Git 或写入仓库产物。之后修改选项或规则文件不会改变该计划。大型 ID 列表可能使用私有临时索引。
+- `run_plan(plan)` 消耗计划，执行时检查仓库现状、解析引用并核对对象格式。预演不会锁定历史。正式改写请使用独立克隆，重新核对规则和备份，另建一份计划。
+- `RewriteResult` 返回统计、摘要、结构化警告，以及创建备份时的实际文件路径。`commit_map.iter()` 返回原提交 ID 和可选的新 ID，被裁剪的提交对应 `None`。`ref_map` 记录引用名称变化。预演时两份映射均为空。
+- `run(&Options)` 每次改写都会重新建计划，返回类型保持 `FilterRepoResult<()>`。两个库入口都不会打印或询问确认。遇到需要确认的旧标记，库调用会停止改写。显式请求的报告和流转储仍会写入文件。只读检查可以使用 `analysis::generate_report` 或 `detect::generate_report`。
+- 可通过 `FilterRepoError::application_stage()` 获取已记录的失败阶段。失败后请检查工作树、引用和可能存在的恢复记录，再决定是否重试。库默认关闭清理。
 
 ## 安装
 
@@ -408,6 +439,10 @@ git -C restored-repo.git fsck --full
   只有正式敏感改写需要拉取远端却找不到 origin 时，才会记录 `missing_origin`。
   `path_blob_tags` 提示按路径过滤后仍可通过标签访问原始数据。
   `dropped_blob_tags` 的 `count` 表示文件对象过滤规则移除的标签数。
+  `commit_signatures`、`tag_signatures` 和 `embedded_merge_tags` 表示受影响的签名或合并提交内嵌标签。
+  `commit_signature_check_unavailable` 表示本机 Git 无法报告已签名的提交。
+  `dump_streams`、`blob_size_fallback` 和 `path_compatibility` 分别提示保存原始流、批量读取大小失败后改为按需查询，以及路径被修正或跳过。
+  库调用者也可通过 `RewriteWarning::code()` 获取相同代码。
   警告条目不包含匹配内容、路径或命令诊断信息。
 - `windows-path-report.txt` — Windows 路径兼容详情（当发生 sanitize/skip 时自动生成）
 

@@ -17,7 +17,8 @@ Layout
 - `history_integrity.rs` — independent roots, empty commits, incomplete streams, concurrent edits and ref transaction failures
 - `large_payload.rs` — streamed replacements, discarded payload framing and packed-object reuse
 - `keep_latest_data.rs` — POSIX snapshot restoration, data-only histories, configuration isolation, tree identity and remote-tracking refs
-- `library_compat.rs` — public paths, helper signatures, file constructors and replacement fields
+- `library_compat.rs` — public paths, helper signatures, capability resolution, file constructors and invalid rules
+- `run_plan.rs` — immutable rules, current repository state, silent library calls, CLI parity for history, backups, maps and previews
 - `maps.rs` — commit-map and ref-map content
 - `memory.rs` — memory-related stress and repeated operations
 - `messages.rs` — commit/tag message rewriting and short-hash remapping
@@ -26,12 +27,12 @@ Layout
 - `multi_feature.rs` — combined flags (paths/renames/size/invert) interactions
 - `nested_tags.rs` — annotated tag chains, aliases, original names and direct object targets
 - `no_data_gate.rs` — CLI and library validation and automatic export optimization
-- `object_format.rs` — SHA-1 and SHA-256 detection, filters, maps, messages and format mismatches
+- `object_format.rs` — SHA-1 and SHA-256 detection, filters, stored ID indexes, maps, messages and format mismatches
 - `object_reachability.rs` — direct blob tags, unselected history and post-filter reachability
 - `path_safety.rs` — path ownership across branches, checkout and backup collisions
 - `range_paths.rs` — inherited paths and replacement checks, raw Unix names, Windows policy counts and pinned blob tags
 - `ref_safety.rs` — destination conflicts, staged fetches and preserving unrelated refs
-- `signature_policy.rs` — signature warnings in previews and real rewrites
+- `signature_policy.rs` — redacted signature warnings in the library result, CLI and JSON report
 - `paths.rs` — path selection, globs, regex, quoting behavior
 - `performance.rs` — larger data set timings and scaling smoke checks
 - `platform.rs` — cross‑platform path, Unicode, line endings, permissions

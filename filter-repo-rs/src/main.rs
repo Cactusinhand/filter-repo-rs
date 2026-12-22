@@ -40,7 +40,7 @@ fn main() {
             std::env::args_os().any(|arg| arg == "--preview-json"),
         ),
     };
-    if let Err(err) = fr::run(&opts) {
+    if let Err(err) = fr::run_cli(&opts) {
         fail(err, 1, opts.preview_json);
     }
 }

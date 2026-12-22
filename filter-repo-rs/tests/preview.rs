@@ -269,6 +269,25 @@ fn a_range_preview_distinguishes_inherited_edits_from_exported_matches() {
         report["scope"]["effective_refs"],
         json!(["refs/heads/main"])
     );
+    let plan = filter_repo_rs::Options {
+        source: repo.clone(),
+        target: repo.clone(),
+        refs: vec!["HEAD^..HEAD".into()],
+        paths: vec![b"docs/".to_vec()],
+        invert_paths: true,
+        dry_run: true,
+        preview_json: true,
+        ..Default::default()
+    }
+    .validated_rewrite_plan()
+    .unwrap();
+    let counts = filter_repo_rs::run_plan(plan).unwrap().preview.unwrap();
+    assert_eq!(report["counts"]["matched"], counts.matched);
+    assert_eq!(report["counts"]["selected"], counts.selected);
+    assert_eq!(
+        report["inherited_path_changes"],
+        counts.inherited_path_changes
+    );
     assert_eq!(snapshot(&repo), before);
     assert!(!repo.join(".git/filter-repo").exists());
     let rename = preview(
@@ -489,8 +508,20 @@ fn sensitive_scope_warnings_reach_the_cli_and_library_reports_before_publication
             },
             ..Default::default()
         };
-        filter_repo_rs::run(&opts).unwrap();
-        let expected = warning.map(|code| json!([{"code": code}]));
+        let result = filter_repo_rs::run_plan(opts.validated_rewrite_plan().unwrap()).unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mut codes: Vec<_> = warning.into_iter().collect();
+        // Older exporters cannot detect signed commits even on unsigned
+        // repositories. The CLI and the result must report that limit too.
+        if stderr.contains("this Git cannot report signed commits") {
+            codes.push("commit_signature_check_unavailable");
+        }
+        assert_eq!(
+            result.warnings.iter().map(|w| w.code()).collect::<Vec<_>>(),
+            codes
+        );
+        let expected = (!codes.is_empty())
+            .then(|| Value::Array(codes.iter().map(|code| json!({"code": code})).collect()));
         let report = |repo: &Path| {
             let meta = repo.join(".git/filter-repo");
             let file = if dry_run {
@@ -510,7 +541,6 @@ fn sensitive_scope_warnings_reach_the_cli_and_library_reports_before_publication
             report
         };
         assert_eq!(report(&cli_repo), report(&library_repo));
-        let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             stderr
                 .matches("limited to the selected local revisions")

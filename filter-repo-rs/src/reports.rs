@@ -126,21 +126,20 @@ struct WindowsPathSamples {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
-enum ReportWarning {
-    PartialSensitive,
-    MissingOrigin,
-    PathBlobTags,
-    DroppedBlobTags { count: usize },
+struct ReportWarning {
+    code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<usize>,
 }
 
 impl From<&RewriteWarning> for ReportWarning {
     fn from(warning: &RewriteWarning) -> Self {
-        match warning {
-            RewriteWarning::PartialSensitive => Self::PartialSensitive,
-            RewriteWarning::MissingOrigin => Self::MissingOrigin,
-            RewriteWarning::PathBlobTags => Self::PathBlobTags,
-            RewriteWarning::DroppedBlobTags(count) => Self::DroppedBlobTags { count: *count },
+        Self {
+            code: warning.code(),
+            count: match warning {
+                RewriteWarning::DroppedBlobTags(count) => Some(*count),
+                _ => None,
+            },
         }
     }
 }

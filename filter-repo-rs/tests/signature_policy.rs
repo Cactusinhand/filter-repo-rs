@@ -1,4 +1,5 @@
 //! Synthetic signature envelopes exercise stripping without a keyring or signing agent.
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -152,4 +153,69 @@ fn unsigned_history_receives_no_false_positive() {
     } else {
         assert!(msg.contains("may strip"), "{msg}");
     }
+}
+
+#[test]
+fn library_signature_warnings_are_structured_private_and_scoped_to_one_run() {
+    use filter_repo_rs::{run_plan, Options};
+    const CHILD: &str = "FRRS_SIGNED_PLAN_PROBE";
+    if std::env::var_os(CHILD).is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "library_signature_warnings_are_structured_private_and_scoped_to_one_run",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        return;
+    }
+    let dir = fixture(true, true);
+    let repo = dir.path();
+    let mut options = Options {
+        source: repo.into(),
+        target: repo.into(),
+        force: true,
+        quiet: true,
+        dry_run: true,
+        write_report_json: true,
+        ..Options::default()
+    };
+    let commit_code = if commit_warnings_available() {
+        "commit_signatures"
+    } else {
+        "commit_signature_check_unavailable"
+    };
+    for dry_run in [true, false] {
+        options.dry_run = dry_run;
+        let result = run_plan(options.validated_rewrite_plan().unwrap()).unwrap();
+        let mut codes: Vec<_> = result.warnings.iter().map(|w| w.code()).collect();
+        codes.sort_unstable();
+        assert_eq!(codes, [commit_code, "tag_signatures"]);
+        let dir = repo.join(".git/filter-repo");
+        let report = fs::read_to_string(dir.join(if dry_run {
+            "preview/report.json"
+        } else {
+            "report.json"
+        }))
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let mut reported: Vec<_> = parsed["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["code"].as_str().unwrap())
+            .collect();
+        reported.sort_unstable();
+        assert_eq!(reported, codes);
+        assert!(!report.contains("private-"));
+    }
+    options.dry_run = true;
+    let result = run_plan(options.validated_rewrite_plan().unwrap()).unwrap();
+    assert!(result
+        .warnings
+        .iter()
+        .all(|w| w.code() == "commit_signature_check_unavailable"));
 }

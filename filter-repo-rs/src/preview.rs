@@ -1,5 +1,6 @@
 //! Presentation for the scoped path selector preview.
-use filter_repo_core::plan::{Preview, RewritePlan, RewriteResult};
+use crate::RewriteResult;
+use filter_repo_core::plan::{Preview, RewritePlan};
 use serde_json::{json, Value};
 
 pub(crate) fn present(plan: &RewritePlan, result: RewriteResult) {
@@ -13,11 +14,7 @@ pub(crate) fn present(plan: &RewritePlan, result: RewriteResult) {
 
 fn report(preview: &Preview, plan: &RewritePlan, commits: usize) -> Value {
     let policy = &plan.path_policy;
-    let matched = if policy.invert_paths && policy.has_selectors() {
-        preview.total - preview.selected
-    } else {
-        preview.selected
-    };
+    let matched = preview.matched;
     let text = |path: &Vec<u8>| String::from_utf8_lossy(path).into_owned();
     let mut value = json!({
         "schema_version": 1,

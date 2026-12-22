@@ -130,6 +130,12 @@ impl<'a> RewriteContext<'a> {
         )
         .map_err(ApplicationError::Stream)?;
 
+        if dumps.is_some() {
+            warnings.push(RewriteWarning::DumpStreams);
+        }
+        if sizes.used_fallback() {
+            warnings.push(RewriteWarning::BlobSizeFallback);
+        }
         drop(sizes);
         if let Some(dumps) = &mut dumps {
             dumps.original.flush().at(Stage::FlushOriginal)?;
@@ -147,6 +153,17 @@ impl<'a> RewriteContext<'a> {
                 plan.safety_policy.dry_run,
             )
             .at(Stage::FinishSession)?;
+        for warning in ports.history.take_signature_warnings() {
+            (ports.events)(RewriteEvent::Signature {
+                warning,
+                preview: plan.safety_policy.dry_run,
+            });
+            warnings.push(RewriteWarning::Signature(warning));
+        }
+        let paths = &result.summary.path_compat;
+        if paths.sanitized != 0 || paths.skipped != 0 {
+            warnings.push(RewriteWarning::PathCompatibility);
+        }
         if !warnings.is_empty() {
             warnings.append(&mut result.warnings);
             result.warnings = warnings;

@@ -225,11 +225,47 @@ pub struct RewriteStatistics {
 /// Warnings produced by the rewrite use case. Adapters may render these as
 /// text, while library callers can inspect the stable structured values.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RewriteWarning {
     PartialSensitive,
     MissingOrigin,
     PathBlobTags,
     DroppedBlobTags(usize),
+    Signature(SignatureWarning),
+    DumpStreams,
+    BlobSizeFallback,
+    PathCompatibility,
+}
+
+/// Metadata stripped by the exporter, or a limit on its ability to detect it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureWarning {
+    Commits,
+    Tags,
+    EmbeddedMergeTags,
+    CommitCheckUnavailable,
+}
+
+impl RewriteWarning {
+    /// Stable identifier shared with the JSON report. No repository data
+    /// or external diagnostic is included in the code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::PartialSensitive => "partial_sensitive",
+            Self::MissingOrigin => "missing_origin",
+            Self::PathBlobTags => "path_blob_tags",
+            Self::DroppedBlobTags(_) => "dropped_blob_tags",
+            Self::Signature(SignatureWarning::Commits) => "commit_signatures",
+            Self::Signature(SignatureWarning::Tags) => "tag_signatures",
+            Self::Signature(SignatureWarning::EmbeddedMergeTags) => "embedded_merge_tags",
+            Self::Signature(SignatureWarning::CommitCheckUnavailable) => {
+                "commit_signature_check_unavailable"
+            }
+            Self::DumpStreams => "dump_streams",
+            Self::BlobSizeFallback => "blob_size_fallback",
+            Self::PathCompatibility => "path_compatibility",
+        }
+    }
 }
 
 /// One contiguous record per validated mark. The numeric mark is never
@@ -372,6 +408,9 @@ pub struct StreamSummary {
 pub struct Preview {
     pub refs: BTreeSet<String>,
     pub total: usize,
+    /// File changes matching the selectors before inversion.
+    pub matched: usize,
+    /// File changes kept after inversion, before applying blob filters.
     pub selected: usize,
     /// Inherited entries projected without a file-change record at a range boundary.
     pub inherited_path_changes: usize,

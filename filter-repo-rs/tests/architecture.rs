@@ -102,6 +102,8 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
         "git_reader/metadata_pack",
         "sanity/repository/reflogs",
         "pipes",
+        "plan",
+        "signatures",
         "rewrite",
         "rules",
         "git_session",
@@ -131,6 +133,9 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
         "git_reader/metadata_pack",
         "sanity/repository/reflogs",
         "pipes",
+        "plan",
+        "signatures",
+        "git_session",
         "rewrite",
         "rules",
         "git_cleanup",
@@ -152,4 +157,30 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
     )
     .unwrap();
     assert_boundary("lib", &[&operations]);
+}
+
+#[test]
+fn executable_plans_and_the_rewrite_engine_have_no_terminal_access() {
+    let terminal = Regex::new(concat!(
+        r"\b(?:colored|comfy_table|rewrite_output|parse_args|print_help|print_version)\b",
+        r"|\b(?:e?print(?:ln)?|dbg)\s*!|\b(?:std\s*::\s*)?io\s*::\s*(?:stdin|stdout|stderr)\s*\(",
+        r"|\bStdio\s*::\s*inherit\s*\(",
+    ))
+    .unwrap();
+    for module in [
+        "plan",
+        "rewrite",
+        "rules",
+        "git_session",
+        "gitutil",
+        "pipes",
+        "signatures",
+    ] {
+        assert_boundary(module, &[&terminal]);
+    }
+    let processes =
+        Regex::new(r"\b(?:Command|Stdio|Child|GitHistory|probe_git_capabilities)\b").unwrap();
+    for module in ["plan", "rules", "strip_ids"] {
+        assert_boundary(module, &[&processes]);
+    }
 }

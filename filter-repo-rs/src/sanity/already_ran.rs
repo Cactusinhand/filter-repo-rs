@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SanityCheckError;
-use crate::{artifacts, gitutil};
+use crate::{artifacts, gitutil, Interaction};
 
 #[derive(Debug, PartialEq)]
 pub enum AlreadyRanState {
@@ -126,10 +126,14 @@ impl AlreadyRanChecker {
 pub(super) fn check_already_ran_detection(
     repo_path: &Path,
     dry_run: bool,
+    interaction: Interaction,
 ) -> Result<(), SanityCheckError> {
     let checker = AlreadyRanChecker::new(repo_path)?;
     if let AlreadyRanState::OldRan { age_hours } = checker.check_already_ran()? {
-        if !dry_run && !checker.prompt_user_for_old_run(age_hours)? {
+        if !dry_run
+            && (interaction == Interaction::Silent
+                || !checker.prompt_user_for_old_run(age_hours)?)
+        {
             return Err(SanityCheckError::AlreadyRan {
                 ran_file: checker.ran_file,
                 age_hours,

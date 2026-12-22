@@ -13,7 +13,7 @@ use super::{
     DebugOutputManager, GitCommandError, GitCommandExecutor, SanityCheckContext, SanityCheckError,
 };
 use crate::git_config::GitConfig;
-use crate::gitutil;
+use crate::{gitutil, Interaction};
 use filter_repo_core::object_id::ObjectFormat;
 
 impl SanityCheckContext {
@@ -92,14 +92,16 @@ pub(super) struct GitRepository<'a> {
     dir: &'a Path,
     debug: &'a DebugOutputManager,
     executor: GitCommandExecutor,
+    interaction: Interaction,
 }
 
 impl<'a> GitRepository<'a> {
-    pub fn new(dir: &'a Path, debug: &'a DebugOutputManager) -> Self {
+    pub fn new(dir: &'a Path, debug: &'a DebugOutputManager, interaction: Interaction) -> Self {
         Self {
             dir,
             debug,
             executor: GitCommandExecutor::new(dir),
+            interaction,
         }
     }
 
@@ -126,7 +128,7 @@ fn query_error(operation: &str, error: GitCommandError) -> io::Error {
 
 impl Repository for GitRepository<'_> {
     fn check_marker(&self, preview: bool) -> Result<(), SanityCheckError> {
-        check_already_ran_detection(self.dir, preview)
+        check_already_ran_detection(self.dir, preview, self.interaction)
     }
 
     fn verify_repository(&self) -> io::Result<()> {

@@ -15,13 +15,13 @@ use tempfile::TempDir;
 
 fn check_git_dir_structure_with_context(ctx: &SanityCheckContext) -> Result<(), SanityCheckError> {
     let debug = DebugOutputManager::new(false);
-    let repo = GitRepository::new(&ctx.repo_path, &debug);
+    let repo = GitRepository::new(&ctx.repo_path, &debug, crate::Interaction::Silent);
     checks::structure(ctx.is_bare, repo.layout_mismatch(ctx.is_bare)?)
 }
 
 fn check_reflog_entries_with_context(ctx: &SanityCheckContext) -> Result<(), SanityCheckError> {
     let debug = DebugOutputManager::new(false);
-    let repo = GitRepository::new(&ctx.repo_path, &debug);
+    let repo = GitRepository::new(&ctx.repo_path, &debug, crate::Interaction::Silent);
     checks::reflogs(repo.reflogs()?)
 }
 
@@ -287,7 +287,7 @@ fn test_dry_run_skips_old_marker_confirmation() -> io::Result<()> {
     fs::create_dir_all(checker.ran_file.parent().unwrap())?;
     fs::write(&checker.ran_file, "1")?;
 
-    let result = check_already_ran_detection(temp_repo.path(), true);
+    let result = check_already_ran_detection(temp_repo.path(), true, crate::Interaction::Silent);
     assert!(result.is_ok());
     assert_eq!(fs::read(&checker.ran_file)?, b"1");
 
@@ -298,7 +298,7 @@ fn test_dry_run_skips_old_marker_confirmation() -> io::Result<()> {
 fn test_already_ran_detection_fresh_repo() -> io::Result<()> {
     let temp_repo = create_test_repo()?;
 
-    let result = check_already_ran_detection(temp_repo.path(), false);
+    let result = check_already_ran_detection(temp_repo.path(), false, crate::Interaction::Silent);
     assert!(result.is_ok());
 
     assert!(!temp_repo.path().join(".git/filter-repo").exists());
@@ -393,7 +393,7 @@ fn test_already_ran_detection_recent_run() -> io::Result<()> {
     checker.mark_as_ran()?;
 
     // Should succeed without prompting
-    let result = check_already_ran_detection(temp_repo.path(), false);
+    let result = check_already_ran_detection(temp_repo.path(), false, crate::Interaction::Silent);
     assert!(result.is_ok());
 
     Ok(())

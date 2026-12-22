@@ -887,6 +887,7 @@ fn run_with_repository(
             }
             RewriteEvent::PartialSensitive => "partial_notice",
             RewriteEvent::DroppedBlobTags(_)
+            | RewriteEvent::Signature { .. }
             | RewriteEvent::PathBlobTags
             | RewriteEvent::DumpStreams(_)
             | RewriteEvent::InvalidBlobSize(_)

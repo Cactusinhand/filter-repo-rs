@@ -16,10 +16,12 @@ use std::path::PathBuf;
 use crate::error::FilterRepoError;
 use crate::gitutil::GitCapabilities;
 use crate::pathutil::{normalize_path_bytes, PathCompatPolicy};
+use crate::pipes::GitSettings;
 use crate::rules::RuleFiles;
+use crate::ValidatedRewritePlan;
 use filter_repo_core::plan::{
     CleanupPolicy, CommitPolicy, DatePolicy, ExportPolicy, OutputPolicy, PathPolicy, RefPolicy,
-    RefScope, SafetyPolicy, ValidatedRewritePlan,
+    RefScope, SafetyPolicy,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +75,10 @@ impl Default for AnalyzeConfig {
 
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// Repository to read. Both repository paths default independently to `.`.
     pub source: PathBuf,
+    /// Repository to update. Set both paths to the same clone for an
+    /// in-place rewrite outside the current directory.
     pub target: PathBuf,
     /// Revisions to export. Any selection other than the default `["--all"]`
     /// implies a partial rewrite, skipping origin migration and removal.
@@ -113,7 +118,10 @@ pub struct Options {
     pub fe_stream_override: Option<PathBuf>,
     pub force: bool,
     pub enforce_sanity: bool,
+    /// Preview without importing history, backing up, fetching or cleaning up.
     pub dry_run: bool,
+    /// With `dry_run`, collect selector counts in [`crate::RewriteResult::preview`].
+    /// Only the CLI renders the preview as JSON.
     pub preview_json: bool,
     pub detect_secrets: bool,
     pub detect_patterns: Vec<String>,
@@ -121,6 +129,8 @@ pub struct Options {
     pub sensitive: bool,
     pub no_fetch: bool,
     pub backup: bool,
+    /// Optional bundle destination relative to the source unless absolute.
+    /// Set `backup` to enable creation.
     pub backup_path: Option<PathBuf>,
     pub mode: Mode,
     pub analyze: AnalyzeConfig,
@@ -205,6 +215,9 @@ fn guard_debug(flag: &str, debug_mode: bool) -> Result<(), FilterRepoError> {
 
 fn validate_options(opts: &Options) -> Result<(), FilterRepoError> {
     opts.validate_blob_inputs()?;
+    if opts.fe_stream_override.is_some() {
+        guard_debug("--fe_stream_override", opts.debug_mode)?;
+    }
     if opts.refs.is_empty() || opts.refs.iter().any(|r| !valid_ref_argument(r)) {
         return Err(FilterRepoError::invalid_options(
             "expected at least one non-empty ref or --all",
@@ -392,23 +405,14 @@ impl Options {
                 "selector preview requires dry-run filter mode",
             ));
         }
-        let mut plan = filter_repo_core::plan::RewritePlan {
+        let plan = filter_repo_core::plan::RewritePlan {
             ref_policy: self.ref_policy(),
             commit_policy: self.commit_policy(),
             date_policy: self.date_policy(),
             blob_policy: filter_repo_core::plan::BlobPolicy::new(self.max_blob_size),
             message_policy: Default::default(),
             identity_policy: Default::default(),
-            export: ExportPolicy {
-                date_order: self.date_order,
-                // Automatic reuse depends on the actual repository identity.
-                no_data: self.no_data,
-                quotepath: self.quotepath,
-                reencode: self.reencode,
-                require_reencode: self.reencode_requested == Some(true),
-                mark_tags: self.mark_tags,
-                require_mark_tags: self.mark_tags_requested == Some(true),
-            },
+            export: self.export_policy()?,
             scope: RefScope {
                 refs: self.refs.clone(),
                 partial: self.is_partial_rewrite(),
@@ -426,7 +430,7 @@ impl Options {
                 debug_mode: self.debug_mode,
             },
         };
-        RuleFiles {
+        let rules = RuleFiles {
             message: self.replace_message_file.as_deref(),
             text: self.replace_text_file.as_deref(),
             author: self.author_rewrite_file.as_deref(),
@@ -434,44 +438,49 @@ impl Options {
             email: self.email_rewrite_file.as_deref(),
             mailmap: self.mailmap_file.as_deref(),
             strip_ids: self.strip_blobs_with_ids.as_deref(),
-        }
-        .load_policies(&mut plan)
-        .map_err(|err| FilterRepoError::invalid_options(err.to_string()))?;
-        ValidatedRewritePlan::new_with_policies_prepared(plan)
-            .map_err(|err| FilterRepoError::invalid_options(err.to_string()))
+        };
+        let git = GitSettings {
+            source: &self.source,
+            target: &self.target,
+            caps: &self.git_caps,
+            stream_override: self.fe_stream_override.as_deref(),
+        };
+        ValidatedRewritePlan::prepare(plan, git, self.backup_path.as_deref(), rules)
     }
 
-    /// Build the validated execution intent without starting Git or writing
-    /// repository artifacts. Execution remains behind [`crate::run`].
+    /// Resolve paths and compile rewrite rules without starting Git or writing
+    /// repository artifacts. Pass the returned value to [`crate::run_plan`].
     pub fn validated_rewrite_plan(&self) -> Result<ValidatedRewritePlan, FilterRepoError> {
         self.to_rewrite_plan()
     }
 
     pub fn apply_git_capabilities(&mut self, caps: GitCapabilities) -> Result<(), FilterRepoError> {
         self.git_caps = caps;
+        let export = self.export_policy()?;
+        self.reencode = export.reencode;
+        self.mark_tags = export.mark_tags;
+        Ok(())
+    }
 
+    // Direct library callers can populate git_caps without going through
+    // CLI resolution. Apply identical fallbacks before freezing intent.
+    fn export_policy(&self) -> Result<ExportPolicy, FilterRepoError> {
         if !self.git_caps.diff_tree_combined_all_paths {
             return Err(FilterRepoError::invalid_options(
                 "need git >= 2.22.0: git diff-tree lacks --combined-all-paths",
             ));
         }
 
-        if !self.git_caps.fast_export_reencode {
-            if matches!(self.reencode_requested, Some(true)) {
-                return Err(FilterRepoError::invalid_options(
-                    "need git >= 2.23.0: git fast-export lacks --reencode",
-                ));
-            }
-            self.reencode = false;
+        if !self.git_caps.fast_export_reencode && self.reencode_requested == Some(true) {
+            return Err(FilterRepoError::invalid_options(
+                "need git >= 2.23.0: git fast-export lacks --reencode",
+            ));
         }
 
-        if !self.git_caps.fast_export_mark_tags {
-            if matches!(self.mark_tags_requested, Some(true)) {
-                return Err(FilterRepoError::invalid_options(
-                    "need git >= 2.24.0: git fast-export lacks --mark-tags",
-                ));
-            }
-            self.mark_tags = false;
+        if !self.git_caps.fast_export_mark_tags && self.mark_tags_requested == Some(true) {
+            return Err(FilterRepoError::invalid_options(
+                "need git >= 2.24.0: git fast-export lacks --mark-tags",
+            ));
         }
 
         if self.sensitive && !self.git_caps.cat_file_batch_command {
@@ -480,12 +489,22 @@ impl Options {
             ));
         }
 
-        Ok(())
+        Ok(ExportPolicy {
+            date_order: self.date_order,
+            // Automatic reuse depends on actual repository identity.
+            no_data: self.no_data,
+            quotepath: self.quotepath,
+            reencode: self.reencode && self.git_caps.fast_export_reencode,
+            require_reencode: self.reencode_requested == Some(true),
+            mark_tags: self.mark_tags && self.git_caps.fast_export_mark_tags,
+            require_mark_tags: self.mark_tags_requested == Some(true),
+        })
     }
 }
 
 pub(crate) fn valid_ref_argument(value: &str) -> bool {
-    value == "--all" || (!value.trim().is_empty() && !value.starts_with('-'))
+    value == "--all"
+        || (!value.trim().is_empty() && !value.starts_with('-') && !value.contains('\0'))
 }
 
 #[cfg(test)]

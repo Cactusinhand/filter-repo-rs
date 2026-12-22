@@ -12,6 +12,7 @@ use std::path::Path;
 
 use crate::artifacts::create_file;
 use crate::opts::AnalyzeConfig;
+use crate::Interaction;
 use filter_repo_core::analyze::{
     AnalysisReport, AnalysisStage, RepositoryMetrics, Warning, WarningLevel,
 };
@@ -40,9 +41,12 @@ pub(crate) fn present(
     report: &AnalysisReport,
     cfg: &AnalyzeConfig,
     files: Option<ReportFiles<'_>>,
+    interaction: Interaction,
 ) -> io::Result<()> {
     let serialize = || serde_json::to_string_pretty(report).map_err(io::Error::other);
-    let stdout_json = if cfg.json {
+    let stdout_json = if interaction == Interaction::Silent {
+        None
+    } else if cfg.json {
         let json = serialize()?;
         println!("{json}");
         Some(json)
@@ -56,7 +60,9 @@ pub(crate) fn present(
             let path = files.directory.join("report.txt");
             let mut file = create_file(&path)?;
             write_text_report(&mut file, report, cfg)?;
-            eprintln!("Analysis report written to {}", path.display());
+            if interaction == Interaction::Terminal {
+                eprintln!("Analysis report written to {}", path.display());
+            }
         }
         if files.json {
             let path = files.directory.join("report.json");
@@ -66,7 +72,9 @@ pub(crate) fn present(
                 None => serialize()?,
             };
             file.write_all(json.as_bytes())?;
-            eprintln!("Analysis JSON report written to {}", path.display());
+            if interaction == Interaction::Terminal {
+                eprintln!("Analysis JSON report written to {}", path.display());
+            }
         }
     }
     Ok(())

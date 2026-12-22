@@ -81,8 +81,8 @@ Choose **one** scan. Even with `--dry-run`, a successful scan creates a private 
 
 Library callers that need structured findings can use
 `filter_repo_rs::detect::generate_report(&Options)`. It scans without creating
-the draft or printing progress. The existing `filter_repo_rs::run(&Options)`
-keeps the CLI-compatible draft and presentation behavior.
+the draft or printing progress. In this checkout, `filter_repo_rs::run(&Options)`
+still writes the draft in detection mode and leaves terminal output to the CLI.
 
 ```sh
 # Use the built-in patterns
@@ -178,7 +178,6 @@ When upgrading from 1.1.0, check the scope of each command and review these safe
 - The CLI and `filter_repo_rs::run(&Options)` reject `--no-data` with `--replace-text`, including during preview. Leave out `--no-data` when replacing file contents.
 - A failed safety check or unreadable rule file stops the run before backup, fetch or ref migration. A relative `--backup-path` is resolved from the source repository.
 - In Rust, setting `Options.refs` to specific revisions implies partial mode. The default `["--all"]` selects a full rewrite. Set `partial = true` to reproduce an explicit CLI `--refs --all`. Partial rewrites stay local even with `--sensitive`. Only a full sensitive rewrite fetches into an isolated repository, unless `--no-fetch` is set. A conflict with a local tag or a divergent branch stops the rewrite.
-- Library callers can use `Options::validated_rewrite_plan()` to inspect normalized intent without starting Git or writing artifacts. Execution remains through `filter_repo_rs::run(&Options)`.
 - A rename preserves separate roots, ordered merge parents and existing empty commits under automatic pruning. Before updating refs, the tool checks whether checkout would overwrite untracked files, ignored files or a new backup bundle. On case-insensitive volumes it also checks equivalent Unicode names. These collisions, ambiguous path or ref destinations and incomplete imports stop the rewrite even with `--force`. A forced reset can still discard tracked edits.
 - Size and ID filters also remove selected tags that point directly or indirectly to a removed blob. Review the warning and `summary.blob_tags_removed` in JSON when present. A text replacement redirects blob tags to the new content. A path selector alone cannot identify a path for a directly tagged blob. Selected tree tags are rejected.
 - [Secret detection](#detect-potential-secrets-automatically) stops on incomplete history, an unrepresentable rule or a size limit violation. Draft limits are 100,000 distinct values, 4,096 bytes per value and 32 MiB of matches.
@@ -195,6 +194,39 @@ When repeating a rewrite, allow temporary disk space for a private copy of the p
 To reduce peak memory, filter-repo-rs passes temporary defaults to Git. Export, import and garbage collection use `core.packedGitWindowSize=32m` and `core.packedGitLimit=192m` when neither setting is configured. During GC, the defaults are at most four packing threads and `pack.windowMemory=32m` per thread. Explicit Git settings take precedence. These defaults do not change your Git configuration or cap total process memory.
 
 See [the architecture and failure boundaries](docs/rewrite-architecture.md) and [the history verifier](scripts/README_PERF.md) for the checks used on large repositories.
+
+## Rust library in this checkout
+
+The following API is available from source and has not shipped in 1.2.0.
+This example previews the local repository without changing history.
+
+```rust
+use filter_repo_rs::{run_plan, FilterRepoResult, Options};
+
+fn main() -> FilterRepoResult<()> {
+    let options = Options {
+        paths: vec![b"src/".to_vec()],
+        dry_run: true,
+        preview_json: true,
+        ..Options::default()
+    };
+    let plan = options.validated_rewrite_plan()?;
+    let result = run_plan(plan)?;
+    if let Some(counts) = result.preview {
+        println!("matched={}, selected={}", counts.matched, counts.selected);
+    }
+    for warning in result.warnings {
+        eprintln!("{}", warning.code());
+    }
+    Ok(())
+}
+```
+
+- `validated_rewrite_plan()` binds source and target paths and reads replacement, identity, mailmap and blob ID rules without starting Git or writing repository artifacts. Later edits to the options or rule files do not affect this plan. Large ID lists can use a private temporary index.
+- `run_plan(plan)` consumes that plan once. It checks the live repository, resolves refs and verifies object formats at execution. A preview does not lock history. Build a new plan for a real rewrite in an independent clone and verify the rules and backup again.
+- `RewriteResult` includes statistics, a summary, typed warnings and the actual backup path when a bundle was created. `commit_map.iter()` returns the original ID and an optional replacement. A pruned commit has no replacement. `ref_map` records name changes. Both maps are empty in previews.
+- `run(&Options)` builds a fresh plan for every rewrite and keeps its `FilterRepoResult<()>` return type. Both library entry points run without printing or prompting. An old marker that requires confirmation stops a library rewrite. Requested reports and stream dumps still write files. Use `analysis::generate_report` or `detect::generate_report` for read-only inspection.
+- Inspect `FilterRepoError::application_stage()` when available. After a failure, check the working tree, refs and any recovery record before retrying. The library keeps cleanup disabled by default.
 
 ## Installation
 
@@ -410,6 +442,10 @@ Real runs use `.git/filter-repo/`. Filter previews write optional reports under 
   `missing_origin` appears only when a real sensitive rewrite would fetch but has no origin.
   `path_blob_tags` flags data still reachable through tags after path filtering.
   `dropped_blob_tags` includes a `count` of tags removed by blob filters.
+  `commit_signatures`, `tag_signatures` and `embedded_merge_tags` identify affected metadata.
+  `commit_signature_check_unavailable` means the installed Git cannot report signed commits.
+  `dump_streams`, `blob_size_fallback` and `path_compatibility` flag raw dumps, on-demand blob sizing after a failed inventory, and sanitized or skipped paths.
+  These codes also come from `RewriteWarning::code()`.
   Warning entries exclude matched content, paths and command diagnostics.
 - `windows-path-report.txt` — Windows path compatibility details (written automatically when paths are sanitized/skipped)
 
