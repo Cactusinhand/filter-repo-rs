@@ -36,14 +36,14 @@ filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 
 - `scope.refs` lists export arguments. `scope.effective_refs` includes refs observed in the local export and selected direct blob tags before renaming. Preview skips fetching and remote-tracking ref migration. Repeat `--refs REF` or `--ref REF` once per revision. Explicit refs replace the default `--all` and imply partial mode. If your script requires refs, reject an empty list **before** building the command. Omitting every ref flag selects all refs.
 - `counts.total` counts file changes in the export, including deletions and repeated changes across commits. A copy or rename record counts once if either path matches. `counts.matched` is measured before inversion, `counts.selected` after inversion, both before renaming and blob filtering. With no path selectors all changes count as matches. These counts do not predict changed commit IDs. `--analyze-json` still reports repository health.
-- Since 1.2.0, range previews can include the optional top-level `inherited_path_changes` field. It counts inherited entries moved or removed without an exported change for that path. In 1.2.0, a missing field means zero. Even `no_match` can change the selected tree. Preview skips import and final verification.
+- Since 1.2.0, range previews can include the optional top-level `inherited_path_changes` field. It counts inherited entries moved or removed without an exported change for that path. A missing field means zero. Even `no_match` can change the selected tree. Preview skips import and final verification.
 - `--path docs/secret.md` uses a byte prefix and also matches `docs/secret.md.bak`. Use the anchored regex above for a single file. Use a trailing slash for a directory.
 
 After a successful exit, check `schema_version` and the requested and effective refs. Use `counts.matched > 0` to tell whether the target appeared in exported changes. With `--invert-paths`, if none of 7 changes match, all 7 are selected and the status is `no_match`. If all 7 match, zero are selected and the status is `matched`. Review inherited changes separately before deciding to rewrite.
 
 ### Keep only the latest data snapshot on main
 
-Build the 1.2.0 executable from this checkout, then run the [POSIX shell example](filter-repo-rs/examples/keep-latest-data.sh) with Git 2.23+ and a trusted repository containing a tracked `data/` tree.
+Build the 1.3.0 executable from this checkout, then run the [POSIX shell example](filter-repo-rs/examples/keep-latest-data.sh) with Git 2.23+ and a trusted repository containing a tracked `data/` tree.
 
 ```sh
 cargo build --release --locked
@@ -52,7 +52,7 @@ sh filter-repo-rs/examples/keep-latest-data.sh "$PWD/target/release/filter-repo-
 
 The script creates a full disposable clone, previews and rewrites local `main`, then restores the entire tracked directory in one commit. It verifies the root tree ID and a single remaining `data/` change. Stdout contains the preview. Check the script's final exit status and inspect the clone printed on stderr. Other refs, including `origin/main`, retain the old history. Nothing is pushed.
 
-This checkout's example passes `--config /dev/null` to both calls. It ignores `FILTER_REPO_RS_CONFIG` and any tracked `.filter-repo-rs.toml` while preserving the file in the final tree. Normal CLI configuration lookup is unchanged. The example keeps empty commits so that even a history containing only `data/` can be restored.
+The 1.3.0 example passes `--config /dev/null` to both calls. It ignores `FILTER_REPO_RS_CONFIG` and any tracked `.filter-repo-rs.toml` while preserving the file in the final tree. Normal CLI configuration lookup is unchanged. The example keeps empty commits so that even a history containing only `data/` can be restored.
 
 ## Quick Examples
 
@@ -81,7 +81,7 @@ Choose **one** scan. Even with `--dry-run`, a successful scan creates a private 
 
 Library callers that need structured findings can use
 `filter_repo_rs::detect::generate_report(&Options)`. It scans without creating
-the draft or printing progress. In this checkout, `filter_repo_rs::run(&Options)`
+the draft or printing progress. In 1.3.0, `filter_repo_rs::run(&Options)`
 still writes the draft in detection mode and leaves terminal output to the CLI.
 
 ```sh
@@ -195,10 +195,9 @@ To reduce peak memory, filter-repo-rs passes temporary defaults to Git. Export, 
 
 See [the architecture and failure boundaries](docs/rewrite-architecture.md) and [the history verifier](scripts/README_PERF.md) for the checks used on large repositories.
 
-## Rust library in this checkout
+## Rust library in 1.3.0
 
-The following API is available from source and has not shipped in 1.2.0.
-This example previews the local repository without changing history.
+Version 1.3.0 adds `run_plan` and uses `filter-repo-core` 0.2.0. This example previews the local repository without changing history. Only the example prints the counts and warnings.
 
 ```rust
 use filter_repo_rs::{run_plan, FilterRepoResult, Options};
@@ -230,12 +229,12 @@ fn main() -> FilterRepoResult<()> {
 
 ## Installation
 
-The CLI requires Git on PATH. Download the archive for Linux x64 GNU, macOS Apple Silicon or Windows x64 MSVC and `SHA256SUMS` from the [v1.2.0 release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.2.0). [Verify the checksum](docs/CROSS-COMPILE-GUIDE.md#verify-downloads) before extracting.
+The CLI requires Git on PATH. Download the archive for Linux x64 GNU, macOS Apple Silicon or Windows x64 MSVC and `SHA256SUMS` from the [v1.3.0 release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.0). [Verify the checksum](docs/CROSS-COMPILE-GUIDE.md#verify-downloads) before extracting.
 
-Alternatively, install from crates.io with stable Rust.
+Once 1.3.0 is available on crates.io, install it with stable Rust. For a local checkout, [build from source](#build-from-source).
 
 ```sh
-cargo install filter-repo-rs --version '=1.2.0' --locked
+cargo install filter-repo-rs --version '=1.3.0' --locked
 git --version
 filter-repo-rs --version
 ```
@@ -437,7 +436,7 @@ Real runs use `.git/filter-repo/`. Filter previews write optional reports under 
 - `report.txt` or `report.json` — optional summary with sample paths
 - `report.json` uses top-level `schema_version: 1`. `statistics.refs_rewritten`
   counts reference-name mappings in `ref-map`.
-- In this checkout, the optional `warnings` array in a filter's `report.json` uses stable codes.
+- In 1.3.0, the optional `warnings` array in a filter's `report.json` uses stable codes.
   `partial_sensitive` applies to scoped sensitive previews and rewrites.
   `missing_origin` appears only when a real sensitive rewrite would fetch but has no origin.
   `path_blob_tags` flags data still reachable through tags after path filtering.

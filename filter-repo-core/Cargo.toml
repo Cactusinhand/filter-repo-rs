@@ -1,6 +1,6 @@
 [package]
 name = "filter-repo-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "In-memory history rewriting, repository analysis and detection for filter-repo-rs"
 license = "MIT"

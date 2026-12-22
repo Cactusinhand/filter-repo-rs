@@ -4,10 +4,10 @@ Rewrite Git history to remove files, replace sensitive text, or move a directory
 
 ## Install
 
-Use stable Rust and have Git on PATH.
+Use stable Rust and have Git on PATH. For an unpublished checkout, run `cargo install --path filter-repo-rs --locked` from the workspace root. For the registry package, use the following commands.
 
 ```sh
-cargo install filter-repo-rs --version '=1.2.0' --locked
+cargo install filter-repo-rs --version '=1.3.0' --locked
 git --version
 filter-repo-rs --version
 ```
@@ -24,9 +24,9 @@ Read the exit status first. On success, stdout contains one JSON object with `st
 
 Repeat `--refs` for each revision. Omitting the flag selects all refs. Path matching uses byte prefixes. For an exact file use `--path-regex '^docs/secret\.md$'`.
 
-## Rust library from source
+## Rust library in 1.3.0
 
-This checkout adds `run_plan` for Rust callers. The published 1.2.0 package predates this API. A local preview can return selector counts without writing to stdout.
+Version 1.3.0 adds `run_plan` and uses `filter-repo-core` 0.2.0. The library returns selector counts in memory. The example prints the counts and warnings.
 
 ```rust
 use filter_repo_rs::{run_plan, FilterRepoResult, Options};
@@ -56,7 +56,7 @@ The plan binds repository locations, replacement and identity rules, mailmaps an
 
 ## Rewrite safely
 
-Version 1.2.0 adds a configurable detection limit and a recovery record. Check `filter-repo-rs --version` before running an existing script in a disposable clone.
+Version 1.2.0 introduced a configurable detection limit and a recovery record. Check `filter-repo-rs --version` before running an existing script in a disposable clone.
 
 - Start each job in a new clone. A normal full in-place rewrite removes `origin` and performs cleanup. Partial rewrites stay local and may leave other refs pointing to old history.
 - Size and ID filters also remove selected tags that point at a discarded blob. Review the tag count and signature warnings before publishing. Verify an independent backup before using `--force`.
@@ -76,11 +76,11 @@ Version 1.2.0 adds a configurable detection limit and a recovery record. Check `
 
 ## 中文使用说明
 
-上面的 Rust 示例使用当前源码新增的 `run_plan`，已发布的 1.2.0 尚不包含此接口。`Options::validated_rewrite_plan()` 固定仓库路径，读取替换、身份、mailmap 和文件对象 ID 规则。每份计划只能执行一次，执行时重新检查仓库现状。返回结果包括映射、统计、摘要、警告和实际备份路径。被裁剪的提交对应 `None`，预演时映射为空。
+上面的 Rust 示例使用 1.3.0 新增的 `run_plan`。此版本依赖 `filter-repo-core` 0.2.0。`Options::validated_rewrite_plan()` 固定仓库路径，读取替换、身份、mailmap 和文件对象 ID 规则。每份计划只能执行一次，执行时重新检查仓库现状。返回结果包括映射、统计、摘要、警告和实际备份路径。被裁剪的提交对应 `None`，预演时映射为空。
 
 `run(&Options)` 每次改写都会重新建计划。两个库入口都保持静默，遇到需要确认的操作会停止，显式请求的报告和草稿仍会写入文件。库默认关闭清理。只读查询可使用 `analysis::generate_report` 和 `detect::generate_report`。
 
-1.2.0 新增了可配置的检测上限和恢复记录。请先运行 `filter-repo-rs --version` 核对版本，再在独立完整克隆中运行已有脚本。
+从 1.2.0 起，工具支持配置检测上限并记录恢复信息。请先运行 `filter-repo-rs --version` 核对版本，再在独立完整克隆中运行已有脚本。
 
 - `--detect-secrets` 扫描本地所有可达历史，拒绝按引用或路径筛选。即使带上 `--dry-run`，也会创建私有草稿 `detected-secrets.txt`，不会覆盖已有草稿。请移到克隆外私下审核，并保留头部注释，以完整清除重叠匹配的内容。
 - 自定义正则优先取第一捕获组，未定义捕获组时取整个匹配。捕获组未参与匹配、捕获值或整个匹配为空、匹配值超过 4,096 字节时，扫描停止且不生成新草稿。赋值规则检查完整值，分块读取不改变规则优先级。
@@ -93,15 +93,15 @@ Version 1.2.0 adds a configurable detection limit and a recovery record. Check `
 - 检出后、清理前和报告成功前都会复核引用与 HEAD。引用事务中止后，只有确认原状态已恢复，才会还原旧的 `already_ran` 标记。
 - 失败后请停止后续任务。检出失败时，仅当引用和 HEAD 仍与预期结果相符，工具才尝试恢复。后续步骤仍可能留下部分结果。请检查 Git 目录下的 `filter-repo/recovery.json`，在独立克隆中重试。旧的可选报告和引用映射会在不再生成时归档到 `previous-*/`。
 
-The [current POSIX snapshot example](https://github.com/Cactusinhand/filter-repo-rs/blob/main/filter-repo-rs/examples/keep-latest-data.sh) uses an empty configuration for both preview and rewrite. It preserves tracked configuration files and supports histories containing only `data/`.
+The [1.3.0 POSIX snapshot example](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.0/filter-repo-rs/examples/keep-latest-data.sh) uses an empty configuration for both preview and rewrite. It preserves tracked configuration files and supports histories containing only `data/`.
 
-当前源码中的 POSIX 快照示例在预演和正式改写时使用同一份空配置，保留受跟踪的配置文件，也支持历史中只有 `data/` 的仓库。
+1.3.0 的 POSIX 快照示例在预演和正式改写时使用同一份空配置，保留受跟踪的配置文件，也支持历史中只有 `data/` 的仓库。
 
 [Source guide](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.md) · [源码版中文指南](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.zh-CN.md)
 
-## Version 1.2.0
+## Version 1.3.0
 
-[Full guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.2.0/README.md) · [中文文档](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.2.0/README.zh-CN.md) · [Keep the latest data snapshot](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.2.0/filter-repo-rs/examples/keep-latest-data.sh) · [Release notes](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.2.0)
+[Full guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.0/README.md) · [中文文档](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.0/README.zh-CN.md) · [Keep the latest data snapshot](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.0/filter-repo-rs/examples/keep-latest-data.sh) · [Release notes](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.0)
 
 ## License
 

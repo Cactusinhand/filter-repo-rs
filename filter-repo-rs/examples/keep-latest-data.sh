@@ -21,7 +21,7 @@ unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE FRRS_DEBUG FILTER_REPO_RS_C
 export GIT_TERMINAL_PROMPT=0
 git --version >&2
 version=$("$tool" --version)
-[ "$version" = "filter-repo-rs 1.2.0" ] || fail "This example requires filter-repo-rs 1.2.0."
+[ "$version" = "filter-repo-rs 1.3.0" ] || fail "This example requires filter-repo-rs 1.3.0."
 
 clone=$(mktemp -d "${TMPDIR:-/tmp}/filter-repo-rs.XXXXXXXX")
 printf 'Disposable clone: %s\n' "$clone" >&2

@@ -36,14 +36,14 @@ filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 
 - `scope.refs` 是导出参数，`scope.effective_refs` 是本地导出流中的引用以及选中的直接指向文件对象的标签，均使用重命名前的名称。预演不会拉取远端或迁移远端跟踪引用。`--refs REF` 和 `--ref REF` 每次接收一个值，可重复。显式指定引用会替换默认的 `--all` 并启用部分改写。如果脚本要求指定引用，**组装命令前先拒绝空列表**。完全省略引用参数会选择全部引用。
 - `counts.total` 按导出流中的文件变更计数，包含删除和跨提交的重复修改。复制或重命名记录任一路径命中就算一次。`counts.matched` 是反选前命中数，`counts.selected` 是反选后选中数，均在改名和 blob 过滤前统计。没有路径选择器时默认全部命中。这些数字不能预测多少提交 ID 会改变。`--analyze-json` 仍用于仓库分析。
-- 从 1.2.0 起，按范围预演时还要检查可选的顶层字段 `inherited_path_changes`。它统计导出流中没有对应变更、但会被移动或删除的继承条目。在 1.2.0 中，字段缺失表示零。即使状态是 `no_match`，选中提交的文件树也可能改变。预演跳过导入和最终校验。
+- 从 1.2.0 起，按范围预演时还要检查可选的顶层字段 `inherited_path_changes`。它统计导出流中没有对应变更、但会被移动或删除的继承条目。字段缺失表示零。即使状态是 `no_match`，选中提交的文件树也可能改变。预演跳过导入和最终校验。
 - `--path docs/secret.md` 按字节前缀匹配，也会选中 `docs/secret.md.bak`。精确选择单文件请用上表中的首尾锚定正则，选择目录请带上结尾的斜杠。
 
 进程成功退出后，先核对 `schema_version`、请求的引用和实际导出的引用，再用 `counts.matched > 0` 判断导出记录是否命中目标。启用 `--invert-paths` 时，若 7 条变更全部未命中，反选会选中 7 条，状态为 `no_match`。若 7 条全部命中，反选会选中 0 条，状态为 `matched`。决定是否改写前还要单独核对继承路径的影响。
 
 ### 在 main 上只保留最新的数据快照
 
-在项目根目录构建脚本指定的 1.2.0 版本，再运行 [POSIX shell 示例](filter-repo-rs/examples/keep-latest-data.sh)。需要 Git 2.23 或更高版本，源仓库应可信，且 main 包含已跟踪的 `data/` 目录。
+在项目根目录构建脚本指定的 1.3.0 版本，再运行 [POSIX shell 示例](filter-repo-rs/examples/keep-latest-data.sh)。需要 Git 2.23 或更高版本，源仓库应可信，且 main 包含已跟踪的 `data/` 目录。
 
 ```sh
 cargo build --release --locked
@@ -52,7 +52,7 @@ sh filter-repo-rs/examples/keep-latest-data.sh "$PWD/target/release/filter-repo-
 
 脚本创建一次性完整克隆，预演并改写本地 `main`，再通过一次提交恢复整个受跟踪目录。它会检查根文件树哈希是否一致，以及 `data/` 是否只剩一次变更。stdout 给出预演结果，最终成败以脚本退出码为准。克隆路径在 stderr 中，可供检查。包括 `origin/main` 在内的其他引用仍保留旧历史。脚本不会推送。
 
-当前源码中的示例在预演和正式改写时都用 `--config /dev/null` 指定空配置，忽略 `FILTER_REPO_RS_CONFIG` 和仓库中的 `.filter-repo-rs.toml`，受跟踪的配置文件仍原样保留。普通 CLI 的配置查找方式不变。脚本会保留空提交，因此历史中只有 `data/` 的仓库也能恢复最新快照。
+1.3.0 的示例在预演和正式改写时都用 `--config /dev/null` 指定空配置，忽略 `FILTER_REPO_RS_CONFIG` 和仓库中的 `.filter-repo-rs.toml`，受跟踪的配置文件仍原样保留。普通 CLI 的配置查找方式不变。脚本会保留空提交，因此历史中只有 `data/` 的仓库也能恢复最新快照。
 
 ## 快速示例
 
@@ -80,7 +80,7 @@ filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 以下两种扫描方式**任选一种**。即使带上 `--dry-run`，扫描成功后也会在源仓库创建私有草稿 `detected-secrets.txt`。工具会拒绝覆盖已有草稿或写入 Git 已跟踪的路径。
 
 需要结构化结果的库调用可以使用
-`filter_repo_rs::detect::generate_report(&Options)`。它只扫描，不创建草稿也不输出进度。当前源码版的 `filter_repo_rs::run(&Options)` 在检测模式下仍会写入草稿，终端输出由 CLI 负责。
+`filter_repo_rs::detect::generate_report(&Options)`。它只扫描，不创建草稿也不输出进度。1.3.0 的 `filter_repo_rs::run(&Options)` 在检测模式下仍会写入草稿，终端输出由 CLI 负责。
 
 ```sh
 # 使用内置规则
@@ -193,9 +193,9 @@ filter-repo-rs --author-rewrite author.txt \
 
 有关大仓库的校验方法，见[架构与失败边界](docs/rewrite-architecture.md)和[历史校验脚本](scripts/README_PERF.md)。
 
-## 在源码版中使用 Rust 库
+## 使用 1.3.0 的 Rust 库
 
-以下 API 已在当前源码实现，尚未随 1.2.0 发布。示例只预演本地仓库，不改写历史。
+1.3.0 新增 `run_plan`，使用 `filter-repo-core` 0.2.0。示例只预演本地仓库，不改写历史。计数和警告由示例代码自行打印。
 
 ```rust
 use filter_repo_rs::{run_plan, FilterRepoResult, Options};
@@ -227,12 +227,12 @@ fn main() -> FilterRepoResult<()> {
 
 ## 安装
 
-运行 CLI 需要 Git。预编译包支持 Linux x64 GNU、macOS Apple Silicon 和 Windows x64 MSVC。请在 [v1.2.0 发布页](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.2.0) 下载对应的压缩包及 `SHA256SUMS`，解压前先[核对校验和](docs/CROSS-COMPILE-GUIDE.md#verify-downloads)。
+运行 CLI 需要 Git。预编译包支持 Linux x64 GNU、macOS Apple Silicon 和 Windows x64 MSVC。请在 [v1.3.0 发布页](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.0) 下载对应的压缩包及 `SHA256SUMS`，解压前先[核对校验和](docs/CROSS-COMPILE-GUIDE.md#verify-downloads)。
 
-也可以使用稳定版 Rust 从 crates.io 安装。
+1.3.0 在 crates.io 上可用后，可使用稳定版 Rust 安装。本地检出代码可直接[从源码构建](#从源码构建)。
 
 ```sh
-cargo install filter-repo-rs --version '=1.2.0' --locked
+cargo install filter-repo-rs --version '=1.3.0' --locked
 git --version
 filter-repo-rs --version
 ```
@@ -434,7 +434,7 @@ git -C restored-repo.git fsck --full
 - `report.txt` 或 `report.json` — 可选摘要及路径样本
 - `report.json` 顶层包含 `schema_version: 1`。`statistics.refs_rewritten`
   表示 `ref-map` 中的引用名称映射数量。
-- 当前源码版的过滤报告 `report.json` 中，可选的 `warnings` 数组使用稳定代码。
+- 1.3.0 的过滤报告 `report.json` 中，可选的 `warnings` 数组使用稳定代码。
   部分范围的敏感预演和正式改写都会记录 `partial_sensitive`。
   只有正式敏感改写需要拉取远端却找不到 origin 时，才会记录 `missing_origin`。
   `path_blob_tags` 提示按路径过滤后仍可通过标签访问原始数据。

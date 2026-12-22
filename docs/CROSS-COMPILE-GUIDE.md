@@ -98,13 +98,13 @@ cross build --target aarch64-pc-windows-msvc --release -p filter-repo-rs
 
 ## 验证预编译包 · Verify downloads
 
-Download `SHA256SUMS` and your archive from the [same release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.2.0). Compare the entire SHA-256 value for that filename before unpacking. Stop if it differs.
+Download `SHA256SUMS` and your archive from the [same release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.0). Compare the entire SHA-256 value for that filename before unpacking. Stop if it differs.
 
 从同一发布页下载校验清单和对应压缩包，保存到同一目录。核对文件名和完整的 SHA-256 值，若不一致请停止安装。
 
-Use an empty directory for the v1.2.0 checks below. Since v1.1.0 the archive filenames have stayed the same, but the executable inside no longer has a target suffix. Update extraction commands written for v1.0.5.
+Use an empty directory for the v1.3.0 checks below. Since v1.1.0 the archive filenames have stayed the same, but the executable inside no longer has a target suffix. Update extraction commands written for v1.0.5.
 
-以下步骤在空目录中验收 v1.2.0。从 v1.1.0 起，压缩包文件名保持不变，包内可执行文件名去掉了平台后缀。沿用 v1.0.5 的脚本时，请同步修改解包命令。
+以下步骤在空目录中验收 v1.3.0。从 v1.1.0 起，压缩包文件名保持不变，包内可执行文件名去掉了平台后缀。沿用 v1.0.5 的脚本时，请同步修改解包命令。
 
 | Platform | Archive | Executable |
 | --- | --- | --- |
@@ -123,7 +123,7 @@ actual=$(shasum -a 256 "$archive" | awk '{print $1}')
 tar -xzf "$archive" filter-repo-rs || exit 1
 git --version || exit 1
 version=$(./filter-repo-rs --version) || exit 1
-[ "$version" = "filter-repo-rs 1.2.0" ] || exit 1
+[ "$version" = "filter-repo-rs 1.3.0" ] || exit 1
 printf '%s\n' "$version"
 ```
 
@@ -143,7 +143,7 @@ $git = Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-O
 & $git.Source --version
 if ($LASTEXITCODE -ne 0) { throw 'Git version check failed' }
 $version = .\bin\filter-repo-rs.exe --version
-if ($LASTEXITCODE -ne 0 -or $version -cne 'filter-repo-rs 1.2.0') { throw 'CLI version check failed' }
+if ($LASTEXITCODE -ne 0 -or $version -cne 'filter-repo-rs 1.3.0') { throw 'CLI version check failed' }
 $version
 ```
 

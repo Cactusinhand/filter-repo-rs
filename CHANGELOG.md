@@ -7,15 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-22
+
+Rust callers can validate a rewrite, inspect its scope and execute it once without parsing terminal output. The CLI keeps its interactive workflow.
+
 ### Added
 
 - Rust callers can execute a single validated plan with `run_plan` and inspect commit and ref maps, statistics, preview counts, warnings and the actual backup path.
 - Rewrite warnings expose stable codes in Rust and JSON, including signature handling, stream dumps, blob sizing fallback and path compatibility.
+- `detect::generate_report` returns structured findings without creating a detection draft. Treat the returned values as sensitive.
+- `FilterRepoError::application_stage()` identifies the failed operation when available, including after a partial rewrite.
 
 ### Changed
 
 - Library calls no longer print progress, previews or Git warnings, or request confirmation. Explicit reports and detection drafts are still written. CLI output and interactive confirmation remain available in the binary.
 - Plan validation reads replacement and identity rules and blob ID lists once. Execution checks the live repository and object format before backup or ref changes.
+- The CLI and library use `filter-repo-core` 0.2.0. Direct core consumers should review the new warning and event variants and the `Preview.matched` field.
+
+### Fixed
+
+- The CLI and library now normalize path selectors and rename prefixes consistently, preserve non-UTF-8 path bytes and reject invalid or identical normalized rename pairs.
+- Sensitive scope warnings reach the JSON report before it is written. Recovery instructions retain the original failure stage.
+- The POSIX snapshot example isolates configuration for both commands and restores the latest tracked `data/` tree even when no other files remain.
+
+### Upgrade notes
+
+- Install with `cargo install filter-repo-rs --version '=1.3.0' --locked` or verify the downloaded archive against `SHA256SUMS`. Use the matching snapshot script.
+- `run(&Options)` retains its signature and builds a fresh plan for each rewrite. Use `run_plan` to consume a previously validated plan and inspect warnings. Library writes that require confirmation return an error.
+- Use an independent clone and verify your backup. An ordinary full in-place rewrite can remove `origin`. The CLI enables standard cleanup by default for that scope. Library callers choose cleanup explicitly.
+
+[English guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.0/README.md) · [中文指南](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.0/README.zh-CN.md) · [Compare changes](https://github.com/Cactusinhand/filter-repo-rs/compare/v1.2.0...v1.3.0)
 
 ## [1.2.0] - 2026-12-18
 
