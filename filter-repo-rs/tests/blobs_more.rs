@@ -1,10 +1,14 @@
 mod common;
 use common::*;
-use std::path::Path;
-use std::process::{Child, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::{
+    path::Path,
+    process::{Child, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
+#[cfg(unix)]
 fn wait_with_timeout(mut child: Child, timeout: Duration) -> Output {
     let start = Instant::now();
     loop {
