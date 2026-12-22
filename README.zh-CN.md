@@ -250,13 +250,13 @@ cargo build -p filter-repo-rs --release --locked
 <summary>交叉编译</summary>
 
 ```sh
-# 使用构建脚本（推荐）
+# Bash 构建脚本需要 rsync
 ./scripts/build-cross.sh                    # 所有平台
 ./scripts/build-cross.sh x86_64-apple-darwin # 指定目标
 
 # 或手动使用 cross
 cargo install cross --git https://github.com/cross-rs/cross
-cross build --target x86_64-unknown-linux-gnu --release -p filter-repo-rs
+cross build --target x86_64-unknown-linux-gnu --release --locked -p filter-repo-rs
 ```
 
 | 平台                | 目标                        |

@@ -49,7 +49,9 @@ source ~/.cargo/env
 cargo install cross --git https://github.com/cross-rs/cross
 ```
 
-3) 可选：Docker（cross 默认使用）
+3) Linux 和 macOS 的构建脚本通过 `rsync` 将每个目标的二进制文件复制到 `target/releases/`。请先用 `rsync --version` 检查它是否可用。
+
+4) Docker（cross 默认使用）
 
 ## 快速构建
 
@@ -67,21 +69,21 @@ scripts\build-cross.bat
 
 ```sh
 # Linux targets
-cross build --target x86_64-unknown-linux-gnu --release -p filter-repo-rs
-cross build --target aarch64-unknown-linux-gnu --release -p filter-repo-rs
+cross build --target x86_64-unknown-linux-gnu --release --locked -p filter-repo-rs
+cross build --target aarch64-unknown-linux-gnu --release --locked -p filter-repo-rs
 
 # macOS targets（需在 macOS 上构建）
-cargo build --target x86_64-apple-darwin --release -p filter-repo-rs
-cargo build --target aarch64-apple-darwin --release -p filter-repo-rs
+cargo build --target x86_64-apple-darwin --release --locked -p filter-repo-rs
+cargo build --target aarch64-apple-darwin --release --locked -p filter-repo-rs
 
 # Windows targets
-cross build --target x86_64-pc-windows-msvc --release -p filter-repo-rs
-cross build --target aarch64-pc-windows-msvc --release -p filter-repo-rs
+cross build --target x86_64-pc-windows-msvc --release --locked -p filter-repo-rs
+cross build --target aarch64-pc-windows-msvc --release --locked -p filter-repo-rs
 ```
 
 ## 产物与验证
 
-- 产物重命名复制到 `target/releases/`
+- 产物重命名复制到 `target/releases/`。脚本按锁文件构建，只有全部指定目标构建并复制成功时返回 0。遇到失败，请检查本次构建摘要，目录内可能留有上次的产物。
 - CI 产物通常为 Linux/macOS 的 `.tar.gz` 与 Windows 的 `.zip`
 - 使用脚本验证：
 
@@ -89,10 +91,7 @@ cross build --target aarch64-pc-windows-msvc --release -p filter-repo-rs
 ./scripts/verify-build.sh
 ```
 
-该脚本会检查：
-- 文件存在与大小
-- 非 Windows 目标的执行权限
-- 当前平台可运行目标的 `--help` 冒烟测试
+验证脚本检查识别到的二进制文件，跳过其他平台的运行测试。目录中没有可识别的产物、文件为空、非 Windows 产物缺少执行权限，或本机目标的 `--help` 执行失败时，脚本会返回非零状态。脚本不会修改文件权限。
 
 <a id="verify-downloads"></a>
 

@@ -29,10 +29,12 @@ Rust callers can validate a rewrite, inspect its scope and execute it once witho
 - The CLI and library now normalize path selectors and rename prefixes consistently, preserve non-UTF-8 path bytes and reject invalid or identical normalized rename pairs.
 - Sensitive scope warnings reach the JSON report before it is written. Recovery instructions retain the original failure stage.
 - The POSIX snapshot example isolates configuration for both commands and restores the latest tracked `data/` tree even when no other files remain.
+- Local cross-build scripts fail if any requested artifact is missing or fails to copy. The Bash verifier checks native binaries with `--help` and rejects empty output directories and missing executable permissions.
 
 ### Upgrade notes
 
 - Install with `cargo install filter-repo-rs --version '=1.3.0' --locked` or verify the downloaded archive against `SHA256SUMS`. Use the matching snapshot script.
+- Local builds using `scripts/build-cross.sh` require `rsync` on Linux or macOS.
 - `run(&Options)` retains its signature and builds a fresh plan for each rewrite. Use `run_plan` to consume a previously validated plan and inspect warnings. Library writes that require confirmation return an error.
 - Use an independent clone and verify your backup. An ordinary full in-place rewrite can remove `origin`. The CLI enables standard cleanup by default for that scope. Library callers choose cleanup explicitly.
 

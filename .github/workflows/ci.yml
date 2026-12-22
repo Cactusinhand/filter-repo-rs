@@ -23,6 +23,9 @@ jobs:
       - name: Format check (rustfmt)
         run: cargo fmt --all -- --check
 
+      - name: Verify local release helpers
+        run: python3 -B scripts/test_release_scripts.py
+
       - name: Lint (clippy)
         run: cargo clippy --workspace --all-targets --locked
 

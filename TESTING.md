@@ -61,6 +61,9 @@ cargo test --locked -p filter-repo-rs --test preview --test library_compat --tes
 # POSIX example on Linux and macOS
 cargo test --locked -p filter-repo-rs --test keep_latest_data -- --test-threads=1
 
+# Local release scripts on Linux and macOS with Bash, Python 3 and rsync
+python3 -B scripts/test_release_scripts.py
+
 # Memory/stress suite (stable mode)
 cargo test -p filter-repo-rs --test memory -- --test-threads=1
 

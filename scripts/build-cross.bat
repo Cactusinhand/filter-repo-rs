@@ -41,11 +41,8 @@ for %%t in (%targets%) do (
 REM Build each
 for %%t in (%targets%) do (
   echo [INFO] Build target %%t
-  cross build --target %%t --release -p filter-repo-rs
+  cross build --target %%t --release --locked -p filter-repo-rs
   if !errorlevel! equ 0 (
-    echo [INFO] %%t build succeeded
-    set /a success_count+=1 >nul
-
     REM Copy binary
     set "binary_name=filter-repo-rs"
     set "source_path=target\%%t\release\!binary_name!"
@@ -57,12 +54,19 @@ for %%t in (%targets%) do (
       set "binary_name=!binary_name!.exe"
     )
 
-    if exist "!source_path!" (
+    set "artifact_size=0"
+    if exist "!source_path!" for %%f in ("!source_path!") do set "artifact_size=%%~zf"
+    if !artifact_size! gtr 0 (
       set "dest_name=!binary_name!-%%t"
       copy "!source_path!" "target\releases\!dest_name!" >nul
-      echo [INFO] Copied to target\releases\!dest_name!
+      if !errorlevel! equ 0 (
+        set /a success_count+=1 >nul
+        echo [INFO] Copied to target\releases\!dest_name!
+      ) else (
+        echo [ERROR] Copy failed for %%t
+      )
     ) else (
-      echo [WARN] Artifact missing: !source_path!
+      echo [ERROR] Artifact missing or empty: !source_path!
     )
   ) else (
     echo [ERROR] %%t build failed
@@ -74,4 +78,6 @@ echo [INFO] Done: %success_count%/%total_count% succeeded
 echo [INFO] Artifacts:
 dir /b target\releases\
 
+if not "%success_count%"=="%total_count%" exit /b 1
 endlocal
+exit /b 0

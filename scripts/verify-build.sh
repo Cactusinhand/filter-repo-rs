@@ -35,8 +35,8 @@ verify_binary() {
 
   echo "  Checking: $(basename "${binary_path}")"
 
-  if [[ ! -f "${binary_path}" ]]; then
-    log_error "  File not found"
+  if [[ ! -f "${binary_path}" || ! -s "${binary_path}" ]]; then
+    log_error "  Binary missing or empty"
     return 1
   fi
 
@@ -54,8 +54,8 @@ verify_binary() {
     if [[ -x "${binary_path}" ]]; then
       echo "  Executable bit present"
     else
-      log_warn "  Missing +x; fixing"
-      chmod +x "${binary_path}"
+      log_error "  Missing executable bit"
+      return 1
     fi
   fi
 
@@ -63,11 +63,10 @@ verify_binary() {
   local current_arch current_os can_run=false
   current_arch=$(uname -m)
   current_os=$(uname -s | tr '[:upper:]' '[:lower:]')
-  case "${target}" in
-    *linux*x86_64*)  [[ ${current_os} == linux  && ${current_arch} == x86_64 ]] && can_run=true ;;
-    *linux*aarch64*) [[ ${current_os} == linux  && ${current_arch} == aarch64 ]] && can_run=true ;;
-    *darwin*x86_64*) [[ ${current_os} == darwin && ${current_arch} == x86_64 ]] && can_run=true ;;
-    *darwin*aarch64*)[[ ${current_os} == darwin && ${current_arch} == arm64  ]] && can_run=true ;;
+  if [[ ${current_arch} == arm64 ]]; then current_arch=aarch64; fi
+  case "${current_os}:${target}" in
+    linux:"${current_arch}"-unknown-linux-*|darwin:"${current_arch}"-apple-darwin)
+      can_run=true ;;
   esac
 
   if ${can_run}; then
@@ -94,21 +93,26 @@ main() {
   fi
 
   log_info "Release dir: ${RELEASE_DIR}"
+  local binary filename target
   while IFS= read -r -d '' binary; do
-    if [[ $(basename "${binary}") == filter-repo-rs* ]]; then
-      ((TOTAL_COUNT++))
-      local filename target
-      filename=$(basename "${binary}")
-      target=${filename#filter-repo-rs-}
-      target=${target%.exe}
-      echo
-      log_section "Target: ${target}"
-      if verify_binary "${binary}" "${target}"; then
-        log_info "${target} OK"
-      else
-        log_error "${target} FAILED"
-        ((FAILED_COUNT++))
-      fi
+    filename=${binary##*/}
+    case "${filename}" in
+      filter-repo-rs.exe-*) target=${filename#filter-repo-rs.exe-} ;;
+      filter-repo-rs-*) target=${filename#filter-repo-rs-}; target=${target%.exe} ;;
+      *) continue ;;
+    esac
+    case "${target}" in
+      *-unknown-linux-gnu|*-unknown-linux-musl|*-apple-darwin|*-pc-windows-gnu|*-pc-windows-msvc) ;;
+      *) continue ;;
+    esac
+    ((++TOTAL_COUNT))
+    echo
+    log_section "Target: ${target}"
+    if verify_binary "${binary}" "${target}"; then
+      log_info "${target} OK"
+    else
+      log_error "${target} FAILED"
+      ((++FAILED_COUNT))
     fi
   done < <(find "${RELEASE_DIR}" -maxdepth 1 -type f -print0)
 
@@ -118,11 +122,11 @@ main() {
   echo "Total: ${TOTAL_COUNT}"
   echo "Success: ${success_count}"
   echo "Failed: ${FAILED_COUNT}"
-  if [[ ${FAILED_COUNT} -eq 0 ]]; then
+  if [[ ${TOTAL_COUNT} -eq 0 ]]; then
+    log_error "No cross-built binaries found"
+    exit 1
+  elif [[ ${FAILED_COUNT} -eq 0 ]]; then
     log_info "All binaries verified"
-    echo
-    log_info "Available binaries:"
-    ls -la "${RELEASE_DIR}"/filter-repo-rs-* || true
     exit 0
   else
     log_error "${FAILED_COUNT} binaries failed"

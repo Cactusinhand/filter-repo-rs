@@ -23,6 +23,10 @@ check_dependencies() {
     log_error "cargo not found; please install Rust toolchain"
     exit 1
   fi
+  if ! command -v rsync >/dev/null 2>&1; then
+    log_error "Install rsync to copy the build artifacts."
+    exit 1
+  fi
   if ! command -v cross >/dev/null 2>&1; then
     log_warn "cross not found; installing (requires network)..."
     cargo install cross --git https://github.com/cross-rs/cross
@@ -52,9 +56,8 @@ build_target() {
   local target=$1
   local output_dir="target/releases"
   log_info "Building target: ${target}"
-  mkdir -p "${output_dir}"
-  if cross build --target "${target}" --release -p filter-repo-rs; then
-    log_info "${target} build succeeded"
+  mkdir -p "${output_dir}" || return 1
+  if cross build --target "${target}" --release --locked -p filter-repo-rs; then
     local binary_name="filter-repo-rs"
     local source_path="target/${target}/release/${binary_name}"
     # Add .exe suffix on Windows
@@ -62,12 +65,16 @@ build_target() {
       source_path+=".exe"
       binary_name+=".exe"
     fi
-    if [[ -f "${source_path}" ]]; then
+    if [[ -f "${source_path}" && -s "${source_path}" ]]; then
       local dest_name="${binary_name}-${target}"
-      cp "${source_path}" "${output_dir}/${dest_name}"
+      if ! rsync -a --checksum -- "${source_path}" "${output_dir}/${dest_name}"; then
+        log_error "Failed to copy the binary for ${target}"
+        return 1
+      fi
       log_info "Copied binary to: ${output_dir}/${dest_name}"
     else
-      log_warn "Build artifact not found: ${source_path}"
+      log_error "Build artifact missing or empty: ${source_path}"
+      return 1
     fi
   else
     log_error "${target} build failed"
@@ -88,7 +95,7 @@ main() {
   local total_count=${#targets[@]}
   for target in "${targets[@]}"; do
     if build_target "${target}"; then
-      ((success_count++))
+      ((++success_count))
     fi
     echo "----------------------------------------"
   done
@@ -97,6 +104,7 @@ main() {
     log_info "Artifacts:"
     ls -la target/releases/
   fi
+  [[ ${success_count} -eq ${total_count} ]]
 }
 
 if [[ "${1-}" == "--help" || "${1-}" == "-h" ]]; then

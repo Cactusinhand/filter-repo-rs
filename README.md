@@ -252,13 +252,13 @@ cargo build -p filter-repo-rs --release --locked
 <summary>Cross-platform builds</summary>
 
 ```sh
-# Using build script (recommended)
+# The Bash build script requires rsync
 ./scripts/build-cross.sh                    # All platforms
 ./scripts/build-cross.sh x86_64-apple-darwin # Specific target
 
 # Or manually with cross
 cargo install cross --git https://github.com/cross-rs/cross
-cross build --target x86_64-unknown-linux-gnu --release -p filter-repo-rs
+cross build --target x86_64-unknown-linux-gnu --release --locked -p filter-repo-rs
 ```
 
 | Platform            | Target                      |
