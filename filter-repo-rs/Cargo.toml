@@ -37,6 +37,7 @@ bench = false
 [dev-dependencies]
 aho-corasick = "1.1"
 filetime = "0.2"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]

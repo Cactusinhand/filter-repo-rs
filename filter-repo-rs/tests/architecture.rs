@@ -1,34 +1,125 @@
 //! Guard the façade, adapter and preflight boundaries in filter-repo-rs.
+use proc_macro2::{Span, TokenStream, TokenTree};
 use regex::Regex;
 
 fn assert_boundary(module: &str, forbidden: &[&Regex]) {
     let source =
         std::fs::read_to_string(format!("{}/src/{module}.rs", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let mut pending_test_module = false;
-    let mut in_test_module = false;
-    for (idx, line) in source.lines().enumerate() {
-        let code = line.split("//").next().unwrap();
-        let trimmed = code.trim();
-        if in_test_module {
-            continue;
-        }
-        if trimmed == "#[cfg(test)]" {
-            pending_test_module = true;
-            continue;
-        }
-        if pending_test_module {
-            if trimmed == "mod tests {" {
-                in_test_module = true;
-                continue;
-            }
-            pending_test_module = false;
-        }
-        assert!(
-            !forbidden.iter().any(|re| re.is_match(code)),
+    if let Some(idx) = first_violation(&source, forbidden) {
+        let line = source.lines().nth(idx).unwrap();
+        panic!(
             "{module}.rs:{} crosses its dependency boundary: {line}",
             idx + 1
         );
     }
+}
+
+// New adapters inherit the default restrictions, including nested modules.
+fn for_each_module(check: impl Fn(&str)) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let module = path.strip_prefix(&root).unwrap().with_extension("");
+                let module = module.to_str().unwrap().replace('\\', "/");
+                if !matches!(
+                    module.as_str(),
+                    "inspection_tests" | "sanity/tests" | "sanity/preflight_tests"
+                ) {
+                    check(&module);
+                }
+            }
+        }
+    }
+}
+
+fn first_violation(source: &str, forbidden: &[&Regex]) -> Option<usize> {
+    let mut code: Vec<_> = source
+        .bytes()
+        .map(|b| if b == b'\n' { b } else { b' ' })
+        .collect();
+    retain_code(source.parse().unwrap(), source, &mut code);
+    let code = std::str::from_utf8(&code).unwrap();
+    forbidden
+        .iter()
+        .filter_map(|re| re.find(code).map(|m| m.start()))
+        .min()
+        .map(|offset| code[..offset].bytes().filter(|&b| b == b'\n').count())
+}
+
+// Keep token locations so a multiline match still identifies the source
+// line. Rust's lexer handles raw strings, comments and balanced module bodies.
+fn retain_code(stream: TokenStream, source: &str, code: &mut [u8]) {
+    use TokenTree::{Group, Ident, Literal, Punct};
+    let copy = |span: Span, code: &mut [u8]| {
+        let range = span.byte_range();
+        let token = &source[range.clone()];
+        // Doc comments expand to synthetic attribute tokens at the same span.
+        if !token.starts_with("//") && !token.starts_with("/*") {
+            code[range].copy_from_slice(token.as_bytes());
+        }
+    };
+    let tokens: Vec<_> = stream.into_iter().collect();
+    let mut rest = tokens.as_slice();
+    while let Some((token, tail)) = rest.split_first() {
+        // Skip exactly this module, whether its body is inline or in a file.
+        if let [Punct(hash), Group(attr), Ident(keyword), Ident(_), _, after @ ..] = rest {
+            if hash.as_char() == '#' && keyword == "mod" {
+                let cfg = attr.stream().to_string().replace(' ', "");
+                if cfg == "cfg(test)" || cfg.starts_with("cfg(all(test,") {
+                    rest = after;
+                    continue;
+                }
+            }
+        }
+        match token {
+            Literal(_) => {}
+            Group(group) => {
+                copy(group.span_open(), code);
+                retain_code(group.stream(), source, code);
+                copy(group.span_close(), code);
+            }
+            _ => copy(token.span(), code),
+        }
+        rest = tail;
+    }
+}
+
+#[test]
+fn boundary_scan_resumes_after_test_modules_and_ignores_example_text() {
+    let process = Regex::new(r"\bCommand\b").unwrap();
+    for fixture in [
+        "#[cfg(test)]\nmod tests;",
+        "#[cfg(test)]\nmod tests {\n    fn example() { Command::new(\"git\"); }\n}",
+        "#[cfg(all(test, unix))]\nmod fixtures { use std::process::Command; }",
+        "/* use std::process::Command; */",
+        "/// Example using std::process::Command",
+        "//! Example using std::process::Command",
+        "const EXAMPLE: &str = \"路径提示\";",
+        r##"const USAGE: &str = r#"Command::new("git")"#;"##,
+    ] {
+        let source = format!("{fixture}\nuse std::process::Command;");
+        assert_eq!(
+            first_violation(&source, &[&process]),
+            Some(fixture.lines().count()),
+            "{source}"
+        );
+    }
+    let io = Regex::new(r"\bstd\s*::\s*fs\b").unwrap();
+    assert_eq!(first_violation("use std::\n    fs;", &[&io]), Some(0));
+    assert_eq!(
+        first_violation("fn f() { let _ = \"//\"; std::fs::read(\"a\"); }", &[&io]),
+        Some(0)
+    );
+    assert_eq!(
+        first_violation("#[cfg(not(test))]\nmod live { use std::fs; }", &[&io]),
+        Some(1)
+    );
 }
 
 #[test]
@@ -88,48 +179,39 @@ fn preflight_errors_and_rules_are_independent_of_adapters() {
 fn rewrite_adapters_receive_only_their_own_inputs() {
     let cli = Regex::new(r"\b(?:Options|opts|parse_args|to_rewrite_plan)\b").unwrap();
     let terminal = Regex::new(r"\b(?:e?print(?:ln)?|dbg)\s*!").unwrap();
-    for module in [
-        "artifacts",
-        "artifacts/layout",
-        "artifacts/maps",
-        "artifacts/publication",
-        "backup",
-        "fileutil",
-        "git_cleanup",
-        "git_config",
-        "git_inspect",
-        "git_objects",
-        "git_reader",
-        "git_reader/change_ids",
-        "git_reader/headers",
-        "git_reader/metadata_pack",
-        "git_refs",
-        "git_session",
-        "gitutil",
-        "import",
-        "import_marks",
-        "inventory",
-        "message",
-        "migrate",
-        "migrate/staging",
-        "oid",
-        "path_guard",
-        "pipes",
-        "plan",
-        "plan/prepare",
-        "publication",
-        "ref_guard",
-        "report_files",
-        "reports",
-        "rewrite",
-        "rules",
-        "sanity/repository/reflogs",
-        "signatures",
-        "strip_ids",
-    ] {
-        assert_boundary(module, &[&cli, &terminal]);
-    }
-    assert_boundary("lib", &[&terminal]);
+    for_each_module(|module| {
+        let accepts_options = module.starts_with("opts/")
+            || matches!(
+                module,
+                "lib"
+                    | "main"
+                    | "opts"
+                    | "analysis"
+                    | "analysis_output"
+                    | "detect"
+                    | "compat"
+                    | "sanity"
+                    | "sanity/sensitive"
+            );
+        let presents_output = matches!(
+            module,
+            "main"
+                | "opts/help"
+                | "opts/warnings"
+                | "analysis_output"
+                | "detection_output"
+                | "preview"
+                | "rewrite_output"
+                | "sanity/already_ran"
+                | "sanity/debug"
+        );
+        match (accepts_options, presents_output) {
+            (false, false) => assert_boundary(module, &[&cli, &terminal]),
+            (false, true) => assert_boundary(module, &[&cli]),
+            (true, false) => assert_boundary(module, &[&terminal]),
+            (true, true) => {}
+        }
+    });
     let legacy =
         Regex::new(r"\b(?:crate|super)\s*::\s*(?:compat|message|commit|filechange)\b").unwrap();
     for module in ["rewrite", "rules", "plan/prepare"] {
@@ -235,38 +317,33 @@ fn git_adapters_do_not_call_the_journal_preflight_or_presenters() {
         r"|\b(?:crate|super)\s*::\s*rewrite\b",
     ))
     .unwrap();
-    for module in [
-        "backup",
-        "import",
-        "import_marks",
-        "git_cleanup",
-        "git_config",
-        "git_inspect",
-        "git_reader",
-        "git_refs",
-        "gitutil",
-        "signatures",
-        "git_reader/change_ids",
-        "git_reader/headers",
-        "git_reader/metadata_pack",
-        "inventory",
-        "migrate",
-        "migrate/staging",
-        "path_guard",
-        "ref_guard",
-        "pipes",
-        "git_session",
-        "git_objects",
-    ] {
-        assert_boundary(module, &[&edges]);
-    }
+    for_each_module(|module| {
+        let root = module.split('/').next().unwrap();
+        if root.starts_with("git_")
+            || matches!(
+                root,
+                "gitutil"
+                    | "backup"
+                    | "import"
+                    | "import_marks"
+                    | "inventory"
+                    | "migrate"
+                    | "path_guard"
+                    | "ref_guard"
+                    | "pipes"
+                    | "signatures"
+            )
+        {
+            assert_boundary(module, &[&edges]);
+        }
+    });
 }
 
 #[test]
 fn git_transports_do_not_depend_on_higher_level_rewrite_operations() {
     let orchestration = Regex::new(concat!(
         r"\b(?:ref_guard|migrate|Import|PublicationGuard|strip_ids|StripShaLookup)\b",
-        r"|\b(?:import|inventory)\s*::|\buse\b.*\b(?:import|inventory)\b",
+        r"|\b(?:import|inventory)\s*::|\buse\b[^;]*\b(?:import|inventory)\b",
     ))
     .unwrap();
     assert!(orchestration.is_match("use crate::{gitutil, import, import_marks};"));
@@ -305,10 +382,16 @@ fn recovery_journal_uses_supplied_snapshots_only() {
 fn report_rendering_has_no_file_or_terminal_dependencies() {
     let storage = Regex::new(concat!(
         r"\b(?:artifacts|create_file|report_files|fs|File|PathBuf|ReportSink|EventSink|RewriteEvent|SystemTime|Command)\b",
-        r"|\bstd\s*::\s*path\b|[&:]\s*Path\b|\bPath\s*::|\b(?:e?print(?:ln)?|dbg)\s*!",
+        r"|\bstd\s*::\s*path\b|\bPath\b|\b(?:e?print(?:ln)?|dbg)\s*!",
     ))
     .unwrap();
     assert!(storage.is_match("use std::path::Path;"));
-    assert!(!storage.is_match(r#"writeln!(out, "Windows Path Compatibility Report")"#));
+    assert_eq!(
+        first_violation(
+            r#"writeln!(out, "Windows Path Compatibility Report")"#,
+            &[&storage]
+        ),
+        None
+    );
     assert_boundary("reports", &[&storage]);
 }
