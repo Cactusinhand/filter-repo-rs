@@ -1,10 +1,10 @@
-//! Git transport for source ref migration and atomic ref batches.
-use std::io::{self, Write};
+//! Git transport for source ref migration and origin safety checks.
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 mod staging;
-pub(crate) use staging::{common_directory, initialize_alternate, FetchedRefs};
+pub(crate) use staging::{initialize_alternate, FetchedRefs};
 
 pub(crate) fn has_origin(repo: &Path) -> io::Result<bool> {
     let remotes = Command::new("git")
@@ -72,7 +72,7 @@ pub(crate) fn validate_origin_removal(repo: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn require_complete_history(repo: &Path) -> io::Result<()> {
-    check_graph(&common_directory(repo)?)
+    check_graph(&crate::gitutil::common_directory(repo)?)
 }
 
 fn check_graph(common: &Path) -> io::Result<()> {
@@ -99,34 +99,6 @@ fn check_graph(common: &Path) -> io::Result<()> {
         return Err(io::Error::other(
             "cannot safely rewrite history with grafts",
         ));
-    }
-    Ok(())
-}
-
-/// Apply one batch without committing a prefix of the input.
-pub(crate) fn update_refs(repo: &Path, payload: &[u8]) -> io::Result<()> {
-    if payload.is_empty() {
-        return Ok(());
-    }
-    // Git treats EOF as a request to commit the complete batch. Hand it
-    // a finished file, so a failed write cannot commit a valid prefix.
-    use std::io::Seek;
-    let mut input = tempfile::tempfile()?;
-    input.write_all(payload)?;
-    input.rewind()?;
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["update-ref", "--no-deref", "--stdin"])
-        .stdin(Stdio::from(input))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| io::Error::other(format!("failed to run git update-ref: {e}")))?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "git update-ref failed ({status}). Inspect ref locks and the current refs"
-        )));
     }
     Ok(())
 }

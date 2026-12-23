@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
 use crate::gitutil::ChildGuard;
-use crate::strip_ids::parse_sha_bytes;
+use crate::oid::parse_sha_bytes;
 use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::ports::{BlobSizes, EventSink, RewriteEvent};
 

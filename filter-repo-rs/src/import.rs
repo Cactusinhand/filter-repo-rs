@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::git_refs::GitRefs;
+use crate::git_refs::{edits, update_refs, GitRefs};
 use crate::inventory::Inventory;
 use crate::publication::{PublicationGuard, TargetSnapshot};
 use crate::{gitutil, migrate, path_guard};
@@ -41,7 +41,7 @@ impl<'a, G: PublicationGuard> Import<'a, G> {
         let path = parent.join("repository");
         fs::create_dir(&path)?;
         let objects =
-            migrate::initialize_alternate(&path, &migrate::common_directory(target)?, format)?;
+            migrate::initialize_alternate(&path, &gitutil::common_directory(target)?, format)?;
         Ok(Self {
             target,
             publication,
@@ -233,7 +233,7 @@ impl<'a, G: PublicationGuard> Import<'a, G> {
         {
             direct.remove(name);
         }
-        migrate::update_refs(self.target, &edits(after, &direct)?)?;
+        update_refs(self.target, &edits(after, &direct)?)?;
         for (name, dest) in self
             .original
             .aliases
@@ -292,23 +292,6 @@ impl<'a, G: PublicationGuard> Import<'a, G> {
         }
         Ok(())
     }
-}
-
-pub(crate) fn edits(before: &RefSnapshot, after: &RefSnapshot) -> io::Result<Vec<u8>> {
-    let mut payload = Vec::new();
-    for (name, old) in before {
-        match after.get(name) {
-            Some(new) if new == old => {}
-            Some(new) => writeln!(payload, "update {name} {new} {old}")?,
-            None => writeln!(payload, "delete {name} {old}")?,
-        }
-    }
-    for (name, new) in after {
-        if !before.contains_key(name) {
-            writeln!(payload, "create {name} {new}")?;
-        }
-    }
-    Ok(payload)
 }
 
 impl<G: PublicationGuard> RefStore for Import<'_, G> {
@@ -371,7 +354,7 @@ impl<G: PublicationGuard> RefStore for Import<'_, G> {
             .publication
             .begin(self.original, after, head.map(String::as_str))?;
         if !batch.is_empty() {
-            if let Err(err) = migrate::update_refs(self.target, &batch) {
+            if let Err(err) = update_refs(self.target, &batch) {
                 if self.check_target().is_ok() {
                     self.publication.abort_unchanged(marker)?;
                 }

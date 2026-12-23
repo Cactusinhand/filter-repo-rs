@@ -72,7 +72,7 @@ impl Cleanup for GitCleanup<'_> {
         }
         if self.same_repo && remove_origin {
             let common = if git_dir.join("commondir").try_exists()? {
-                crate::migrate::common_directory(self.target)?
+                crate::gitutil::common_directory(self.target)?
             } else {
                 git_dir.to_path_buf()
             };

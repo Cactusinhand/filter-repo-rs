@@ -10,7 +10,8 @@ use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::plan::RefSnapshot;
 use tempfile::TempDir;
 
-use super::{update_refs, TRACKING};
+use super::TRACKING;
+use crate::git_refs::update_refs;
 use crate::{gitutil, Interaction};
 
 #[derive(Debug)]
@@ -67,7 +68,7 @@ impl FetchedRefs {
         }
         let temp = temp.tempdir()?;
         let path = temp.path();
-        let common = common_directory(source)?;
+        let common = gitutil::common_directory(source)?;
         super::check_graph(&common)?;
         initialize_alternate(path, &common, gitutil::object_format(source)?)?;
         if let Some(interaction) = remote {
@@ -168,21 +169,6 @@ pub(crate) fn initialize_alternate(
     fs::create_dir_all(path.join("objects/info"))?;
     fs::write(path.join("objects/info/alternates"), [raw, b"\n"].concat())?;
     Ok(objects)
-}
-
-pub(crate) fn common_directory(source: &Path) -> io::Result<PathBuf> {
-    let git_dir = gitutil::git_dir(source)?;
-    match fs::read(git_dir.join("commondir")) {
-        Ok(line) => {
-            let line = line.strip_suffix(b"\n").unwrap_or(&line);
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let relative = std::str::from_utf8(line)
-                .map_err(|_| io::Error::other("invalid Git common directory"))?;
-            git_dir.join(relative).canonicalize()
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => git_dir.canonicalize(),
-        Err(e) => Err(e),
-    }
 }
 
 fn fetch(source: &Path, scratch: &Path, common: &Path, interaction: Interaction) -> io::Result<()> {

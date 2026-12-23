@@ -95,6 +95,7 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
         "ref_guard",
         "import",
         "import_marks",
+        "oid",
         "publication",
         "inventory",
         "artifacts/maps",
@@ -131,6 +132,7 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
         "ref_guard",
         "import",
         "import_marks",
+        "oid",
         "publication",
         "inventory",
         "artifacts/maps",
@@ -243,6 +245,32 @@ fn git_adapters_do_not_call_the_journal_preflight_or_presenters() {
         "git_objects",
     ] {
         assert_boundary(module, &[&edges]);
+    }
+}
+
+#[test]
+fn git_transports_do_not_depend_on_higher_level_rewrite_operations() {
+    let orchestration = Regex::new(concat!(
+        r"\b(?:ref_guard|migrate|Import|PublicationGuard|strip_ids|StripShaLookup)\b",
+        r"|\b(?:import|inventory)\s*::|\buse\b.*\b(?:import|inventory)\b",
+    ))
+    .unwrap();
+    assert!(orchestration.is_match("use crate::{gitutil, import, import_marks};"));
+    assert!(!orchestration.is_match("let index = self.inventory.as_ref();"));
+    for module in [
+        "gitutil",
+        "git_config",
+        "git_refs",
+        "git_reader",
+        "git_reader/change_ids",
+        "git_reader/headers",
+        "git_reader/metadata_pack",
+        "git_inspect",
+        "git_objects",
+        "git_session",
+        "oid",
+    ] {
+        assert_boundary(module, &[&orchestration]);
     }
 }
 

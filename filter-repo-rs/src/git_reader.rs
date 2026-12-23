@@ -365,7 +365,7 @@ impl GitReader<'_> {
             }
             _ => return Err(io::Error::other("invalid shallow repository status")),
         }
-        if crate::migrate::common_directory(self.repo)?
+        if crate::gitutil::common_directory(self.repo)?
             .join("info/grafts")
             .try_exists()?
         {

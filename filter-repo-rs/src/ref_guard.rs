@@ -10,7 +10,7 @@ use filter_repo_core::ports::RefStore;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::git_config::GitConfig;
-use crate::git_refs::GitRefs;
+use crate::git_refs::{valid_name, GitRefs};
 use crate::gitutil;
 
 /// Run before backup or remote access. Simulate the branch names created by
@@ -208,18 +208,4 @@ fn collides(names: &BTreeSet<String>, name: &str) -> bool {
         .range(prefix.clone()..)
         .next()
         .is_some_and(|next| next.starts_with(&prefix))
-}
-
-// Full refs are already prefixed with refs/heads/ or refs/tags/. Check the
-// remaining git-check-ref-format restrictions without a process per ref.
-pub(crate) fn valid_name(name: &str) -> bool {
-    !name.ends_with('.')
-        && !name.contains("..")
-        && !name.contains("@{")
-        && !name
-            .bytes()
-            .any(|b| b <= b' ' || b == 0x7f || b"~^:?*[\\".contains(&b))
-        && name
-            .split('/')
-            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }

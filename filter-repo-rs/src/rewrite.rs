@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::artifacts::{self, Artifacts, RecoveryJournal, SavedMarker};
 use crate::git_cleanup::GitCleanup;
 use crate::git_refs::GitRefs;
-use crate::gitutil::{git_dir, object_format};
+use crate::gitutil::{common_directory, git_dir, object_format};
 use crate::import::Import;
 use crate::inventory::Inventory;
 use crate::pipes::{self, GitHistory};
@@ -248,9 +248,7 @@ impl RewriteRepository for Repository<'_> {
             migrate::require_complete_history(self.source)?;
             if !self.same_repo {
                 migrate::require_complete_history(self.target)?;
-                if migrate::common_directory(self.source)?
-                    == migrate::common_directory(self.target)?
-                {
+                if common_directory(self.source)? == common_directory(self.target)? {
                     return Err(io::Error::other(
                         "source and target worktrees share refs. Use independent clones",
                     ));

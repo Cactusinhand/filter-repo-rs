@@ -257,7 +257,7 @@ pub(crate) fn protect_backup(target: &Path, resolved: &Path) -> io::Result<()> {
     let dir = crate::gitutil::git_dir(target)?.canonicalize()?;
     protect_metadata(resolved, &dir, bare)?;
     if dir.join("commondir").try_exists()? {
-        protect_metadata(resolved, &crate::migrate::common_directory(target)?, false)?;
+        protect_metadata(resolved, &crate::gitutil::common_directory(target)?, false)?;
     }
     if bare {
         return Ok(());

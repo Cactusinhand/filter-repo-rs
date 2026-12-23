@@ -109,7 +109,7 @@ impl Inventory {
             let mut pending = Vec::new();
             reader.tag_headers(&ids, |oid, name, inner| {
                 let full = format!("refs/tags/{name}");
-                if !ref_guard::valid_name(&full) {
+                if !crate::git_refs::valid_name(&full) {
                     return Err(io::Error::other("invalid embedded tag name"));
                 }
                 // Only rename an annotation when the canonical ref itself is

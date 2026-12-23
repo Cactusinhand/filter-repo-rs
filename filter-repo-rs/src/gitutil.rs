@@ -350,6 +350,22 @@ pub fn git_dir(repo: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Resolve shared object and ref storage for both ordinary and linked worktrees.
+pub(crate) fn common_directory(source: &Path) -> io::Result<PathBuf> {
+    let git_dir = git_dir(source)?;
+    match std::fs::read(git_dir.join("commondir")) {
+        Ok(line) => {
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let relative = std::str::from_utf8(line)
+                .map_err(|_| io::Error::other("invalid Git common directory"))?;
+            git_dir.join(relative).canonicalize()
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => git_dir.canonicalize(),
+        Err(e) => Err(e),
+    }
+}
+
 /// Ask for the storage format, including in an empty target repository.
 /// Older Git versions echo an unrecognised rev-parse option verbatim.
 pub(crate) fn object_format(repo: &Path) -> io::Result<ObjectFormat> {

@@ -3,7 +3,7 @@
 //! Resolve edges, messages, tips and alias marks by their original provenance.
 use super::metadata_pack::MetadataPack;
 use super::{read_header, read_payload, GitReader, ObjectFormat, Query};
-use crate::{gitutil, import, import_marks, migrate};
+use crate::{git_refs, gitutil, import_marks};
 use filter_repo_core::plan::{ImportLinks, TargetMarks};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -75,7 +75,7 @@ impl GitReader<'_> {
                 oid.clone_from(new);
             }
         }
-        migrate::update_refs(self.repo, &import::edits(&before, &after)?)?;
+        git_refs::update_refs(self.repo, &git_refs::edits(&before, &after)?)?;
         if gitutil::get_all_refs(self.repo)? != after {
             return Err(io::Error::other(
                 "incomplete metadata ref update in the isolated import",

@@ -29,6 +29,7 @@ mod inventory;
 #[doc(hidden)]
 pub mod message;
 mod migrate;
+mod oid;
 pub mod opts;
 mod path_guard;
 mod pipes;

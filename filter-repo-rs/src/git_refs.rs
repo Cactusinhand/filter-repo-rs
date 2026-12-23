@@ -1,14 +1,73 @@
 //! Git transport for resolved ref batches and symbolic HEAD operations.
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::gitutil;
 use crate::gitutil::stage_error;
-use crate::migrate;
 use crate::publication::TargetSnapshot;
 use filter_repo_core::plan::{RefSnapshot, RefUpdates};
 use filter_repo_core::ports::RefStore;
+
+// Full refs are already prefixed with refs/heads/ or refs/tags/. Check the
+// remaining git-check-ref-format restrictions without a process per ref.
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b"~^:?*[\\".contains(&b))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+/// Build an atomic batch guarded by the old object IDs.
+pub(crate) fn edits(before: &RefSnapshot, after: &RefSnapshot) -> io::Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    for (name, old) in before {
+        match after.get(name) {
+            Some(new) if new == old => {}
+            Some(new) => writeln!(payload, "update {name} {new} {old}")?,
+            None => writeln!(payload, "delete {name} {old}")?,
+        }
+    }
+    for (name, new) in after {
+        if !before.contains_key(name) {
+            writeln!(payload, "create {name} {new}")?;
+        }
+    }
+    Ok(payload)
+}
+
+/// Apply one batch without committing a prefix of the input.
+pub(crate) fn update_refs(repo: &Path, payload: &[u8]) -> io::Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    // Git treats EOF as a request to commit the complete batch. Hand it
+    // a finished file, so a failed write cannot commit a valid prefix.
+    use std::io::Seek;
+    let mut input = tempfile::tempfile()?;
+    input.write_all(payload)?;
+    input.rewind()?;
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["update-ref", "--no-deref", "--stdin"])
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| io::Error::other(format!("failed to run git update-ref: {e}")))?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "git update-ref failed ({status}). Inspect ref locks and the current refs"
+        )));
+    }
+    Ok(())
+}
 
 pub(crate) struct GitRefs<'a>(pub &'a Path);
 
@@ -71,7 +130,7 @@ impl RefStore for GitRefs<'_> {
             payload.extend_from_slice(name);
             payload.push(b'\n');
         }
-        migrate::update_refs(self.0, &payload)
+        update_refs(self.0, &payload)
     }
 
     fn symbolic_head(&self) -> io::Result<Option<String>> {
@@ -84,7 +143,7 @@ impl RefStore for GitRefs<'_> {
             Some(0) => {
                 let name = std::str::from_utf8(head.stdout.trim_ascii_end())
                     .map_err(|_| io::Error::other("non-UTF-8 HEAD target"))?;
-                if !name.starts_with("refs/") || !crate::ref_guard::valid_name(name) {
+                if !name.starts_with("refs/") || !valid_name(name) {
                     return Err(io::Error::other("invalid symbolic HEAD target"));
                 }
                 Ok(Some(name.to_owned()))
@@ -141,6 +200,33 @@ mod tests {
             ],
         );
         repo
+    }
+
+    #[test]
+    fn ref_batches_guard_changes_and_omit_unchanged_names() {
+        let before = RefSnapshot::from([
+            ("refs/heads/keep".into(), "same".into()),
+            ("refs/heads/update".into(), "old".into()),
+            ("refs/heads/drop".into(), "gone".into()),
+        ]);
+        assert!(edits(&before, &before).unwrap().is_empty());
+        let after = RefSnapshot::from([
+            ("refs/heads/keep".into(), "same".into()),
+            ("refs/heads/update".into(), "new".into()),
+            ("refs/heads/add".into(), "created".into()),
+        ]);
+        let batch = String::from_utf8(edits(&before, &after).unwrap()).unwrap();
+        assert!(batch.ends_with('\n'));
+        let mut lines: Vec<_> = batch.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            [
+                "create refs/heads/add created",
+                "delete refs/heads/drop gone",
+                "update refs/heads/update new old",
+            ]
+        );
     }
 
     #[test]
