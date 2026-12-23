@@ -11,7 +11,7 @@ use filter_repo_core::rewrite_error::ApplicationError;
 use serde::Serialize;
 use tempfile::{NamedTempFile, TempPath};
 
-use super::{occupied, validate_directory, validate_file};
+use crate::fileutil::{occupied, validate_directory, validate_file};
 use crate::inventory::Target;
 
 const RECORD: &str = "recovery.json";

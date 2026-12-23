@@ -10,6 +10,7 @@ use crate::gitutil::{git_dir, object_format};
 use crate::import::Import;
 use crate::inventory::{Inventory, Target};
 use crate::pipes::{self, GitHistory};
+use crate::report_files::FileReports;
 use crate::rules::snapshot_previous_map;
 use crate::strip_ids::StripShaLookup;
 use crate::RewriteResult;
@@ -25,6 +26,7 @@ use filter_repo_core::rewrite_error::{AtStage, Stage};
 /// Repository-owned state is observed at execution, before backup or fetch.
 struct PreparedRewrite<'a> {
     debug_dir: PathBuf,
+    target_git_dir: PathBuf,
     format: ObjectFormat,
     same_repo: bool,
     previous_map: PreviousMap,
@@ -71,6 +73,7 @@ fn prepare(plan: &ValidatedRewritePlan) -> io::Result<PreparedRewrite<'_>> {
     };
     Ok(PreparedRewrite {
         debug_dir,
+        target_git_dir,
         format,
         same_repo,
         previous_map,
@@ -94,6 +97,7 @@ pub(crate) fn run(
     )?;
     let PreparedRewrite {
         debug_dir,
+        target_git_dir,
         format,
         same_repo,
         previous_map,
@@ -115,14 +119,8 @@ pub(crate) fn run(
     };
     let result = application::run_with_context(plan, &repo, emit, |context, events| {
         let plan = context.plan();
-        let artifacts = Artifacts::prepare(
-            &debug_dir,
-            plan.safety_policy.dry_run,
-            format,
-            git.target,
-            same_repo,
-        )
-        .at(Stage::Prepare)?;
+        let artifacts = Artifacts::prepare(&debug_dir, plan.safety_policy.dry_run, format)
+            .at(Stage::Prepare)?;
         let staged = repo.staged.get();
         let source = staged.map_or(git.source, |s| s.path());
         let shared = same_repo && !staged.is_some_and(migrate::FetchedRefs::fetched);
@@ -166,8 +164,9 @@ pub(crate) fn run(
             history: &history,
             artifacts: &artifacts,
             refs,
-            reports: &artifacts,
+            reports: &FileReports(&artifacts),
             cleanup: &GitCleanup {
+                git_dir: &target_git_dir,
                 target: git.target,
                 same_repo,
             },

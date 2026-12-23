@@ -284,6 +284,13 @@ pub trait RefStore {
 }
 
 pub trait ReportSink {
+    /// Prepare real-run reports before refs move. Direct sinks that only
+    /// consume completed results need no staging. Previews skip this step.
+    fn stage_reports(&self, _output: &OutputPolicy, _result: &RewriteResult) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Publish the prepared reports after checkout, or render a preview.
     fn write_reports(
         &self,
         output: &OutputPolicy,
@@ -294,6 +301,12 @@ pub trait ReportSink {
 }
 
 pub trait Cleanup {
+    /// Check prerequisites for the planned checkout and remote removal
+    /// before publishing any live refs. A store without locks has no work.
+    fn check_locks(&self, _reset: bool, _remove_origin: bool) -> io::Result<()> {
+        Ok(())
+    }
+
     fn reset_worktree(&self, quiet: bool) -> io::Result<()>;
     fn remove_origin(&self, events: EventSink<'_>) -> io::Result<()>;
     fn cleanup(&self, aggressive: bool) -> io::Result<()>;

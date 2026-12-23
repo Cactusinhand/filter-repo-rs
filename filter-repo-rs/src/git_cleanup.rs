@@ -4,6 +4,7 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::fileutil::occupied;
 use crate::gitutil::{is_bare_repository, run_required};
 use crate::migrate::has_origin;
 use filter_repo_core::ports::{Cleanup, EventSink, RewriteEvent};
@@ -56,10 +57,31 @@ pub(crate) fn restore_missing(target: &Path) -> io::Result<()> {
 
 pub(crate) struct GitCleanup<'a> {
     pub target: &'a Path,
+    pub git_dir: &'a Path,
     pub same_repo: bool,
 }
 
 impl Cleanup for GitCleanup<'_> {
+    fn check_locks(&self, reset: bool, remove_origin: bool) -> io::Result<()> {
+        let git_dir = self.git_dir;
+        if reset && occupied(&git_dir.join("index.lock"))? && !is_bare_repository(self.target)? {
+            return Err(io::Error::other("git reset --hard blocked by index.lock"));
+        }
+        if self.same_repo && remove_origin {
+            let common = if git_dir.join("commondir").try_exists()? {
+                crate::migrate::common_directory(self.target)?
+            } else {
+                git_dir.to_path_buf()
+            };
+            if occupied(&common.join("config.lock"))? && has_origin(self.target)? {
+                return Err(io::Error::other(
+                    "git remote rm origin blocked by config.lock",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn reset_worktree(&self, quiet: bool) -> io::Result<()> {
         if is_bare_repository(self.target)? {
             return Ok(());
@@ -155,6 +177,7 @@ mod tests {
         git(repo.path(), &["init", "--bare", "--quiet"]);
         GitCleanup {
             target: repo.path(),
+            git_dir: &repo.path().join(".git"),
             same_repo: true,
         }
         .reset_worktree(true)
@@ -169,6 +192,7 @@ mod tests {
         git(repo.path(), &["remote", "add", "upstream", "."]);
         let cleanup = GitCleanup {
             target: repo.path(),
+            git_dir: &repo.path().join(".git"),
             same_repo: true,
         };
         let events = std::cell::RefCell::new(Vec::new());
@@ -188,6 +212,7 @@ mod tests {
         std::fs::create_dir(repo.path().join(".git/config.lock")).unwrap();
         let err = GitCleanup {
             target: repo.path(),
+            git_dir: &repo.path().join(".git"),
             same_repo: true,
         }
         .remove_origin(&|_| {})
@@ -201,6 +226,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let cleanup = GitCleanup {
             target: repo.path(),
+            git_dir: &repo.path().join(".git"),
             same_repo: true,
         };
         for aggressive in [false, true] {

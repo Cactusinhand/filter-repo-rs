@@ -108,6 +108,9 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
         "rules",
         "git_session",
         "git_objects",
+        "fileutil",
+        "artifacts/layout",
+        "report_files",
         "git_refs",
         "git_cleanup",
         "artifacts",
@@ -137,6 +140,9 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
         "signatures",
         "git_session",
         "rewrite",
+        "fileutil",
+        "artifacts/layout",
+        "report_files",
         "rules",
         "git_cleanup",
         "lib",
@@ -183,4 +189,32 @@ fn executable_plans_and_the_rewrite_engine_have_no_terminal_access() {
     for module in ["plan", "rules", "strip_ids"] {
         assert_boundary(module, &[&processes]);
     }
+}
+
+#[test]
+fn artifact_storage_has_no_git_or_report_format_dependencies() {
+    let external = Regex::new(
+        r"\b(?:gitutil|git_config|git_refs|migrate|sanity|reports|report_files|Reports|ReportSink|Command|Stdio|serde_json)\b",
+    )
+    .unwrap();
+    for module in [
+        "artifacts",
+        "artifacts/maps",
+        "artifacts/layout",
+        "fileutil",
+    ] {
+        assert_boundary(module, &[&external]);
+    }
+}
+
+#[test]
+fn report_rendering_has_no_file_or_terminal_dependencies() {
+    let storage = Regex::new(concat!(
+        r"\b(?:artifacts|create_file|report_files|fs|File|PathBuf|ReportSink|EventSink|RewriteEvent|SystemTime|Command)\b",
+        r"|\bstd\s*::\s*path\b|[&:]\s*Path\b|\bPath\s*::|\b(?:e?print(?:ln)?|dbg)\s*!",
+    ))
+    .unwrap();
+    assert!(storage.is_match("use std::path::Path;"));
+    assert!(!storage.is_match(r#"writeln!(out, "Windows Path Compatibility Report")"#));
+    assert_boundary("reports", &[&storage]);
 }

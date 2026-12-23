@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SanityCheckError;
-use crate::{artifacts, gitutil, Interaction};
+use crate::{fileutil, gitutil, Interaction};
 
 #[derive(Debug, PartialEq)]
 pub enum AlreadyRanState {
@@ -26,9 +26,9 @@ impl AlreadyRanChecker {
 
     pub fn check_already_ran(&self) -> io::Result<AlreadyRanState> {
         if let Some(dir) = self.ran_file.parent() {
-            artifacts::validate_directory(dir)?;
+            fileutil::validate_directory(dir)?;
         }
-        artifacts::validate_file(&self.ran_file)?;
+        fileutil::validate_file(&self.ran_file)?;
         let marker = match fs::read(&self.ran_file) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(AlreadyRanState::NotRan),
@@ -84,8 +84,8 @@ impl AlreadyRanChecker {
             .ran_file
             .parent()
             .ok_or_else(|| io::Error::other("missing marker directory"))?;
-        artifacts::validate_directory(parent)?;
-        artifacts::validate_file(&self.ran_file)?;
+        fileutil::validate_directory(parent)?;
+        fileutil::validate_file(&self.ran_file)?;
         fs::create_dir_all(parent)?;
         let mut pending = tempfile::NamedTempFile::new_in(parent)?;
         write!(pending, "{current_time}")?;

@@ -1,86 +1,9 @@
-//! Text, JSON and path compatibility reports from the completed rewrite.
-use std::io::{self, Write};
-use std::path::Path;
-
+//! Encode report data into caller-supplied writers, without choosing files.
+use filter_repo_core::plan::{RewriteResult, RewriteWarning};
 use serde::Serialize;
+use std::io::{self, Write};
 
-use crate::artifacts::create_file;
-use filter_repo_core::plan::{OutputPolicy, RewriteResult, RewriteWarning};
-use filter_repo_core::ports::{EventSink, ReportSink, RewriteEvent};
-
-pub(crate) struct Reports<'a>(pub &'a Path);
-
-pub(crate) const REPORT_SCHEMA_VERSION: u8 = 1;
-const WINDOWS: &str = "windows-path-report.txt";
-const TEXT: &str = "report.txt";
-const JSON: &str = "report.json";
-pub(crate) const ALL: [&str; 3] = [WINDOWS, TEXT, JSON];
-
-/// The same selection drives preflight and publication. Do not touch
-/// destinations for optional reports that this run will never emit.
-pub(crate) fn files(
-    output: &OutputPolicy,
-    result: &RewriteResult,
-) -> impl Iterator<Item = &'static str> {
-    let paths = &result.summary.path_compat;
-    [
-        (paths.sanitized != 0 || paths.skipped != 0).then_some(WINDOWS),
-        output.write_report.then_some(TEXT),
-        output.write_report_json.then_some(JSON),
-    ]
-    .into_iter()
-    .flatten()
-}
-
-impl Reports<'_> {
-    pub(crate) fn published(&self, result: &RewriteResult, events: EventSink<'_>) {
-        let paths = &result.summary.path_compat;
-        if paths.sanitized != 0 || paths.skipped != 0 {
-            events(RewriteEvent::PathCompatibility {
-                policy: paths.policy.clone(),
-                sanitized: paths.sanitized,
-                skipped: paths.skipped,
-                report: self.0.join(WINDOWS).display().to_string(),
-            });
-        }
-    }
-}
-
-impl ReportSink for Reports<'_> {
-    fn write_reports(
-        &self,
-        output: &OutputPolicy,
-        dry_run: bool,
-        result: &RewriteResult,
-        events: EventSink<'_>,
-    ) -> io::Result<()> {
-        if files(output, result).next().is_none() {
-            return Ok(());
-        }
-
-        let report = build_report(result);
-        // Path compatibility hits always get a dedicated report, including
-        // quiet runs without either of the general report flags.
-        if let Some(windows) = &report.windows_path {
-            let path = self.0.join(WINDOWS);
-            let mut file = create_file(&path)?;
-            writeln!(file, "=== Windows Path Compatibility Report ===")?;
-            windows.write(&mut file, "Sanitized paths", "Skipped paths")?;
-        }
-        if output.write_report {
-            let mut file = create_file(self.0.join(TEXT))?;
-            report.write_text(&mut file, dry_run)?;
-        }
-        if output.write_report_json {
-            let mut file = create_file(self.0.join(JSON))?;
-            let json = serde_json::to_string_pretty(&report)
-                .map_err(|e| io::Error::other(format!("JSON serialization failed: {e}")))?;
-            file.write_all(json.as_bytes())?;
-        }
-        self.published(result, events);
-        Ok(())
-    }
-}
+const REPORT_SCHEMA_VERSION: u8 = 1;
 
 // Keep the existing wire format independent of the domain's byte-oriented
 // path samples and any additional result fields.
@@ -158,7 +81,7 @@ struct Metadata {
 }
 
 #[derive(Serialize)]
-struct ReportData {
+pub(crate) struct ReportData {
     schema_version: u8,
     summary: Summary,
     statistics: Statistics,
@@ -170,7 +93,7 @@ struct ReportData {
     metadata: Metadata,
 }
 
-fn build_report(result: &RewriteResult) -> ReportData {
+pub(crate) fn build_report(result: &RewriteResult, timestamp: String) -> ReportData {
     let summary = &result.summary;
     let path_compat_stats = &summary.path_compat;
     let paths = |values: &[Vec<u8>]| {
@@ -221,16 +144,28 @@ fn build_report(result: &RewriteResult) -> ReportData {
         },
         metadata: Metadata {
             version: env!("CARGO_PKG_VERSION"),
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs().to_string())
-                .unwrap_or_default(),
+            timestamp,
         },
     }
 }
 
 impl ReportData {
-    fn write_text(&self, out: &mut dyn Write, dry_run: bool) -> io::Result<()> {
+    pub(crate) fn write_json(&self, out: &mut dyn Write) -> io::Result<()> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| io::Error::other(format!("JSON serialization failed: {e}")))?;
+        out.write_all(json.as_bytes())
+    }
+
+    pub(crate) fn write_windows(&self, out: &mut dyn Write) -> io::Result<()> {
+        let windows = self
+            .windows_path
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no path compatibility changes"))?;
+        writeln!(out, "=== Windows Path Compatibility Report ===")?;
+        windows.write(out, "Sanitized paths", "Skipped paths")
+    }
+
+    pub(crate) fn write_text(&self, out: &mut dyn Write, dry_run: bool) -> io::Result<()> {
         if dry_run {
             writeln!(out, "Preview (dry run). No history written.")?;
         }
@@ -310,25 +245,11 @@ fn write_samples(out: &mut dyn Write, title: &str, samples: &[String]) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
-    use std::fs;
-
-    fn output(text: bool, json: bool) -> OutputPolicy {
-        OutputPolicy {
-            quiet: true,
-            write_report: text,
-            write_report_json: json,
-            dump_streams: false,
-            preview_json: false,
-            debug_mode: false,
-        }
-    }
-
     #[test]
     fn removed_blob_tags_are_reported_only_for_nonzero_counts() {
         let mut result = RewriteResult::default();
         result.summary.blob_tags_removed = 2;
-        let report = build_report(&result);
+        let report = build_report(&result, "123".to_string());
         assert_eq!(
             serde_json::to_value(&report).unwrap()["summary"]["blob_tags_removed"],
             2
@@ -338,169 +259,5 @@ mod tests {
         assert!(String::from_utf8(text)
             .unwrap()
             .contains("Blob tags removed: 2"));
-    }
-
-    #[test]
-    fn text_and_json_share_counts_and_samples_without_exposing_raw_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("filter-repo");
-        let mut result = RewriteResult::default();
-        result.statistics.commits_processed = 10;
-        result.statistics.blobs_processed = 20;
-        result.statistics.refs_rewritten = 5;
-        result.summary.stripped_by_size = 2;
-        result.summary.stripped_by_sha = 1;
-        result.summary.modified = 3;
-        result.summary.size_samples.push(b"size.bin".to_vec());
-        result.summary.modified_samples.push(b"new\xff".to_vec());
-        let paths = &mut result.summary.path_compat;
-        paths.policy = "sanitize".into();
-        paths.sanitized = 1;
-        paths.sanitized_samples.push("bad? -> bad_".into());
-
-        Reports(&target)
-            .write_reports(&output(true, true), false, &result, &|_| {})
-            .unwrap();
-        let text = fs::read_to_string(target.join("report.txt")).unwrap();
-        assert_eq!(
-            text,
-            "\
-=== Summary ===
-Blobs stripped by size: 2
-Blobs stripped by SHA: 1
-Blobs modified by replace-text: 3
-
-=== Statistics ===
-Total commits processed: 10
-Total blobs processed: 20
-Total refs rewritten: 5
-
-=== Sample paths (size) ===
-size.bin
-
-=== Sample paths (modified) ===
-new\u{fffd}
-
-=== Windows path compatibility ===
-Policy: sanitize
-Sanitized: 1
-Skipped: 0
-
-=== Sample paths (path-compat sanitized) ===
-bad? -> bad_
-"
-        );
-        let bytes = fs::read(target.join("report.json")).unwrap();
-        let report: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(report["schema_version"], 1);
-        let timestamp = report["metadata"]["timestamp"].as_str().unwrap();
-        assert!(timestamp.parse::<u64>().is_ok());
-        assert_eq!(
-            report,
-            json!({
-                "schema_version": 1,
-                "summary": {"blobs_stripped_by_size": 2, "blobs_stripped_by_sha": 1, "blobs_modified": 3},
-                "statistics": {"commits_processed": 10, "blobs_processed": 20, "refs_rewritten": 5},
-                "samples": {"by_size": ["size.bin"], "modified": ["new\u{fffd}"]},
-                "windows_path": {
-                    "summary": {"policy": "sanitize", "sanitized": 1, "skipped": 0},
-                    "samples": {"sanitized": ["bad? -> bad_"]},
-                },
-                "metadata": {"version": env!("CARGO_PKG_VERSION"), "timestamp": timestamp},
-            })
-        );
-    }
-
-    #[test]
-    fn structured_warnings_are_written_as_stable_codes_without_payloads() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("filter-repo");
-        let result = RewriteResult {
-            warnings: vec![
-                RewriteWarning::PartialSensitive,
-                RewriteWarning::MissingOrigin,
-                RewriteWarning::PathBlobTags,
-                RewriteWarning::DroppedBlobTags(3),
-            ],
-            ..RewriteResult::default()
-        };
-
-        Reports(&target)
-            .write_reports(&output(false, true), false, &result, &|_| {})
-            .unwrap();
-        let report: Value =
-            serde_json::from_slice(&fs::read(target.join("report.json")).unwrap()).unwrap();
-        assert_eq!(
-            report["warnings"],
-            json!([
-                {"code": "partial_sensitive"},
-                {"code": "missing_origin"},
-                {"code": "path_blob_tags"},
-                {"code": "dropped_blob_tags", "count": 3},
-            ])
-        );
-    }
-
-    #[test]
-    fn only_path_hits_produce_files_when_reports_are_disabled() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("filter-repo/preview");
-        let reports = Reports(&target);
-        let mut result = RewriteResult::default();
-        let policy = output(false, false);
-        let events = std::cell::RefCell::new(Vec::new());
-        let record = |event| events.borrow_mut().push(event);
-        reports
-            .write_reports(&policy, true, &result, &record)
-            .unwrap();
-        assert!(events.borrow().is_empty());
-        assert!(!target.exists());
-        let paths = &mut result.summary.path_compat;
-        paths.policy = "skip".into();
-        paths.skipped = 1;
-        paths.skipped_samples.push("bad?".into());
-        reports
-            .write_reports(&policy, true, &result, &record)
-            .unwrap();
-        assert_eq!(
-            events.take(),
-            [RewriteEvent::PathCompatibility {
-                policy: "skip".into(),
-                sanitized: 0,
-                skipped: 1,
-                report: target.join("windows-path-report.txt").display().to_string(),
-            }]
-        );
-        let text = fs::read_to_string(target.join("windows-path-report.txt")).unwrap();
-        assert_eq!(text, "=== Windows Path Compatibility Report ===\nPolicy: skip\nSanitized: 0\nSkipped: 1\n\n=== Skipped paths ===\nbad?\n");
-        assert!(!target.join("report.json").exists());
-        assert!(!target.join("report.txt").exists());
-    }
-
-    #[test]
-    fn preview_omits_inactive_sections_and_empty_path_samples() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("filter-repo/preview");
-        let reports = Reports(&target);
-        let mut result = RewriteResult::default();
-        let read_json = || {
-            serde_json::from_slice::<Value>(&fs::read(target.join("report.json")).unwrap()).unwrap()
-        };
-        reports
-            .write_reports(&output(true, true), true, &result, &|_| {})
-            .unwrap();
-        assert!(fs::read_to_string(target.join("report.txt"))
-            .unwrap()
-            .starts_with("Preview (dry run). No history written.\n=== Summary ===\n"));
-        let report = read_json();
-        assert!(report.get("windows_path").is_none());
-        assert_eq!(report["samples"], json!({}));
-        result.summary.path_compat.skipped = 1;
-        reports
-            .write_reports(&output(false, true), true, &result, &|_| {})
-            .unwrap();
-        let windows = &read_json()["windows_path"];
-        assert_eq!(windows["summary"]["skipped"], 1);
-        assert!(windows.get("samples").is_none());
     }
 }

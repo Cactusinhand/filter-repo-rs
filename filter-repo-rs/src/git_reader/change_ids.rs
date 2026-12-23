@@ -34,7 +34,7 @@ impl GitReader<'_> {
         let Some((&first, _)) = headers.first_key_value() else {
             return Ok(());
         };
-        artifacts::validate_file(marks_path)?;
+        crate::fileutil::validate_file(marks_path)?;
         let marks = artifacts::read_marks(marks_path, format)?;
         let mut repair = Repair {
             marks: &marks,

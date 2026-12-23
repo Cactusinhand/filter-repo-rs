@@ -137,7 +137,7 @@ pub(crate) fn create_backup(
         }
         None => {
             let dest = git_dir.join("filter-repo");
-            crate::artifacts::validate_directory(&dest)?;
+            crate::fileutil::validate_directory(&dest)?;
             dest.join(&bundle_name)
         }
     };

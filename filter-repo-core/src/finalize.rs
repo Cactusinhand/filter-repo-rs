@@ -57,9 +57,18 @@ pub(crate) fn publish(
 
     result.ref_map = changes.ref_renames;
     result.statistics.refs_rewritten = result.ref_map.len();
+    let remove_origin = !plan.scope.sensitive && !plan.scope.partial;
+    ports
+        .cleanup
+        .check_locks(plan.safety_policy.reset, remove_origin)
+        .at(Stage::PreparePublication)?;
     ports
         .artifacts
         .prepare_publication(plan, &result)
+        .at(Stage::PreparePublication)?;
+    ports
+        .reports
+        .stage_reports(&plan.output_policy, &result)
         .at(Stage::PreparePublication)?;
     ports
         .refs
@@ -95,7 +104,7 @@ pub(crate) fn publish(
         .reports
         .write_reports(&plan.output_policy, false, &result, ports.events)
         .at(Stage::Report)?;
-    if !plan.scope.sensitive && !plan.scope.partial {
+    if remove_origin {
         guard().at(Stage::VerifyPublication)?;
         ports
             .cleanup

@@ -249,6 +249,10 @@ impl ArtifactStore for Memory {
         Ok(TargetMarks::sha1(vec![(2, [b'f'; 40]), (3, [b'f'; 40])]).unwrap())
     }
 
+    fn prepare_publication(&self, _: &RewritePlan, _: &RewriteResult) -> io::Result<()> {
+        self.record("stage_maps")
+    }
+
     fn publish_marks(&self) -> io::Result<()> {
         self.record("publish_marks")
     }
@@ -287,6 +291,15 @@ impl RefStore for Memory {
         self.head.replace(Some(name.into()));
         Ok(())
     }
+    fn publish(
+        &self,
+        _: &RefSnapshot,
+        _: &std::collections::HashSet<Vec<u8>>,
+        _: &dyn StripIds,
+        _: &std::collections::HashSet<Vec<u8>>,
+    ) -> io::Result<()> {
+        self.record("publish_refs")
+    }
     fn verify_published(&self, _: &RefSnapshot) -> io::Result<()> {
         if let Fault::ChangedAfter(stage) = self.fault {
             if self.stages.borrow().last() == Some(&stage) {
@@ -298,6 +311,11 @@ impl RefStore for Memory {
 }
 
 impl ReportSink for Memory {
+    fn stage_reports(&self, _: &OutputPolicy, result: &RewriteResult) -> io::Result<()> {
+        self.reported_warnings.replace(result.warnings.clone());
+        self.record("stage_reports")
+    }
+
     fn write_reports(
         &self,
         _: &OutputPolicy,
@@ -305,12 +323,13 @@ impl ReportSink for Memory {
         result: &RewriteResult,
         _: EventSink<'_>,
     ) -> io::Result<()> {
-        self.reported_warnings.replace(result.warnings.clone());
         if dry_run {
+            self.reported_warnings.replace(result.warnings.clone());
             assert_eq!(result.statistics.refs_rewritten, 0);
             assert!(result.commit_map.is_empty() && result.ref_map.is_empty());
             self.record("preview")
         } else {
+            assert_eq!(*self.reported_warnings.borrow(), result.warnings);
             assert_eq!(result.statistics.refs_rewritten, result.ref_map.len());
             self.record("report")
         }
@@ -318,6 +337,10 @@ impl ReportSink for Memory {
 }
 
 impl Cleanup for Memory {
+    fn check_locks(&self, _: bool, _: bool) -> io::Result<()> {
+        self.record("check_locks")
+    }
+
     fn reset_worktree(&self, _: bool) -> io::Result<()> {
         self.record("reset")
     }
@@ -458,6 +481,10 @@ M 100644 :1 app/a\n\nreset refs/tags/v1\nfrom :2\ndone\n";
             "marks",
             "snapshot",
             "head",
+            "check_locks",
+            "stage_maps",
+            "stage_reports",
+            "publish_refs",
             "reset",
             "publish_marks",
             "maps",
@@ -604,6 +631,10 @@ fn publication_stops_at_the_first_failed_stage() {
         "refs",
         "head",
         "set_head",
+        "check_locks",
+        "stage_maps",
+        "stage_reports",
+        "publish_refs",
         "reset",
         "publish_marks",
         "maps",
@@ -620,6 +651,8 @@ fn publication_stops_at_the_first_failed_stage() {
         let err = execute(&rename_plan(), memory.ports(), None).unwrap_err();
         let expected = match *stage {
             "marks" => Stage::ReadMarks,
+            "check_locks" | "stage_maps" | "stage_reports" => Stage::PreparePublication,
+            "publish_refs" => Stage::UpdateRefs,
             "publish_marks" => Stage::PublishMarks,
             "snapshot" | "refs" => Stage::UpdateRefs,
             "head" | "set_head" => Stage::UpdateHead,
@@ -690,6 +723,10 @@ fn partial_and_sensitive_preserve_origin_even_with_explicit_cleanup() {
                 "marks",
                 "snapshot",
                 "head",
+                "check_locks",
+                "stage_maps",
+                "stage_reports",
+                "publish_refs",
                 "publish_marks",
                 "maps",
                 "report",
@@ -1041,6 +1078,10 @@ fn failures_stop_at_the_first_error_and_only_writes_warn_about_partial_results()
         "refs",
         "head",
         "set_head",
+        "check_locks",
+        "stage_maps",
+        "stage_reports",
+        "publish_refs",
         "reset",
         "publish_marks",
         "maps",
@@ -1055,6 +1096,10 @@ fn failures_stop_at_the_first_error_and_only_writes_warn_about_partial_results()
         ("fetch", Stage::Fetch),
         ("migrate", Stage::Migrate),
         ("prepare", Stage::Prepare),
+        ("check_locks", Stage::PreparePublication),
+        ("stage_maps", Stage::PreparePublication),
+        ("stage_reports", Stage::PreparePublication),
+        ("publish_refs", Stage::UpdateRefs),
         ("report", Stage::Report),
         ("gc", Stage::Cleanup),
         ("marker", Stage::MarkSuccess),

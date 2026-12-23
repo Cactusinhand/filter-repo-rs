@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::artifacts::create_file;
+use crate::fileutil::create_file;
 use crate::opts::AnalyzeConfig;
 use crate::Interaction;
 use filter_repo_core::analyze::{

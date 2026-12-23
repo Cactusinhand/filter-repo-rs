@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
-use super::create_file;
+use crate::fileutil::create_file;
 use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::plan::{CommitMap, RefMap, TargetMarks};
 
