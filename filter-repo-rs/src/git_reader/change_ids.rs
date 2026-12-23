@@ -3,7 +3,7 @@
 //! Resolve edges, messages, tips and alias marks by their original provenance.
 use super::metadata_pack::MetadataPack;
 use super::{read_header, read_payload, GitReader, ObjectFormat, Query};
-use crate::{artifacts, gitutil, import, migrate};
+use crate::{gitutil, import, import_marks, migrate};
 use filter_repo_core::plan::{ImportLinks, TargetMarks};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -35,7 +35,7 @@ impl GitReader<'_> {
             return Ok(());
         };
         crate::fileutil::validate_file(marks_path)?;
-        let marks = artifacts::read_marks(marks_path, format)?;
+        let marks = import_marks::read_marks(marks_path, format)?;
         let mut repair = Repair {
             marks: &marks,
             links,

@@ -6,10 +6,33 @@ use std::process::Command;
 use crate::gitutil;
 use crate::gitutil::stage_error;
 use crate::migrate;
+use crate::publication::TargetSnapshot;
 use filter_repo_core::plan::{RefSnapshot, RefUpdates};
 use filter_repo_core::ports::RefStore;
 
 pub(crate) struct GitRefs<'a>(pub &'a Path);
+
+impl GitRefs<'_> {
+    pub(crate) fn read_target(&self) -> io::Result<TargetSnapshot> {
+        let mut refs = RefSnapshot::new();
+        let mut aliases = RefSnapshot::new();
+        gitutil::for_each_ref(self.0, |name, oid, _, sym| {
+            if refs.insert(name.to_owned(), oid.to_owned()).is_some() {
+                return Err(io::Error::other("duplicate target ref"));
+            }
+            if !sym.is_empty() {
+                aliases.insert(name.to_owned(), sym.to_owned());
+            }
+            Ok(())
+        })?;
+        let head = self.symbolic_head()?;
+        Ok(TargetSnapshot {
+            refs,
+            head,
+            aliases,
+        })
+    }
+}
 
 impl RefStore for GitRefs<'_> {
     fn snapshot(&self) -> io::Result<RefSnapshot> {

@@ -94,6 +94,8 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
         "path_guard",
         "ref_guard",
         "import",
+        "import_marks",
+        "publication",
         "inventory",
         "artifacts/maps",
         "artifacts/publication",
@@ -128,6 +130,8 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
         "path_guard",
         "ref_guard",
         "import",
+        "import_marks",
+        "publication",
         "inventory",
         "artifacts/maps",
         "artifacts/publication",
@@ -205,6 +209,54 @@ fn artifact_storage_has_no_git_or_report_format_dependencies() {
     ] {
         assert_boundary(module, &[&external]);
     }
+}
+
+#[test]
+fn git_adapters_do_not_call_the_journal_preflight_or_presenters() {
+    let edges = Regex::new(concat!(
+        r"\b(?:artifacts|Artifacts|RecoveryJournal|AlreadyRanChecker|sanity|reports|report_files|",
+        r"rewrite_output|preflight_output|ReportSink|TempPath)\b",
+        r"|\b(?:crate|super)\s*::\s*rewrite\b",
+    ))
+    .unwrap();
+    for module in [
+        "backup",
+        "import",
+        "import_marks",
+        "git_cleanup",
+        "git_config",
+        "git_inspect",
+        "git_reader",
+        "git_refs",
+        "gitutil",
+        "signatures",
+        "git_reader/change_ids",
+        "git_reader/headers",
+        "git_reader/metadata_pack",
+        "inventory",
+        "migrate",
+        "migrate/staging",
+        "path_guard",
+        "ref_guard",
+        "pipes",
+        "git_session",
+        "git_objects",
+    ] {
+        assert_boundary(module, &[&edges]);
+    }
+}
+
+#[test]
+fn recovery_journal_uses_supplied_snapshots_only() {
+    let git = Regex::new(concat!(
+        r"\b(?:inventory|gitutil|git_refs|GitRefs|git_cleanup|migrate|sanity|AlreadyRanChecker|",
+        r"Command|Stdio|read_target)\b|\b(?:Target|TargetSnapshot)\s*::\s*read\b",
+    ))
+    .unwrap();
+    assert_boundary("artifacts/publication", &[&git]);
+    let files =
+        Regex::new(r"\b(?:artifacts|fs|File|tempfile|serde_json|RecoveryJournal)\b").unwrap();
+    assert_boundary("publication", &[&git, &files]);
 }
 
 #[test]

@@ -22,6 +22,7 @@ mod git_refs;
 mod git_session;
 pub mod gitutil;
 mod import;
+mod import_marks;
 #[cfg(test)]
 mod inspection_tests;
 mod inventory;
@@ -35,6 +36,7 @@ mod plan;
 mod preflight_error;
 mod preflight_output;
 mod preview;
+mod publication;
 mod ref_guard;
 mod report_files;
 mod reports;

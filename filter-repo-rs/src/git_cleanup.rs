@@ -12,7 +12,10 @@ use filter_repo_core::ports::{Cleanup, EventSink, RewriteEvent};
 /// A required smudge filter can fail after removing old files but before
 /// committing the index. Only recreate missing paths from the verified old
 /// index. Never run a second forced reset over a partially changed checkout.
-pub(crate) fn restore_missing(target: &Path) -> io::Result<()> {
+pub(crate) fn restore_missing(
+    target: &Path,
+    verify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     use std::io::Seek;
     if is_bare_repository(target)? {
         return Ok(());
@@ -52,7 +55,7 @@ pub(crate) fn restore_missing(target: &Path) -> io::Result<()> {
             "restoring missing tracked files",
         )?;
     }
-    crate::sanity::recheck_worktree(target)
+    verify()
 }
 
 pub(crate) struct GitCleanup<'a> {
@@ -181,6 +184,10 @@ mod tests {
             same_repo: true,
         }
         .reset_worktree(true)
+        .unwrap();
+        restore_missing(repo.path(), || {
+            panic!("a bare repo has no worktree to recheck")
+        })
         .unwrap();
     }
 

@@ -7,36 +7,37 @@ use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::artifacts::Publication;
 use crate::git_refs::GitRefs;
-use crate::inventory::{Inventory, Target};
+use crate::inventory::Inventory;
+use crate::publication::{PublicationGuard, TargetSnapshot};
 use crate::{gitutil, migrate, path_guard};
 use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::plan::{RefSnapshot, RefUpdates, RewritePlan};
 use filter_repo_core::ports::{RefStore, StripIds};
 
-pub(crate) struct Import<'a> {
+pub(crate) struct Import<'a, G> {
     target: &'a Path,
-    publication: &'a Publication<'a>,
+    publication: &'a G,
     path: PathBuf,
     objects: PathBuf,
-    original: &'a Target,
+    original: &'a TargetSnapshot,
     inventory: Option<&'a Inventory>,
     next_head: RefCell<Option<String>>,
     tracking: Option<&'a migrate::FetchedRefs>,
     plan: &'a RewritePlan,
 }
 
-impl<'a> Import<'a> {
+impl<'a, G: PublicationGuard> Import<'a, G> {
     pub(crate) fn new(
         parent: &Path,
-        (target, publication): (&'a Path, &'a Publication<'a>),
+        publication: &'a G,
         format: ObjectFormat,
-        original: &'a Target,
+        original: &'a TargetSnapshot,
         tracking: Option<&'a migrate::FetchedRefs>,
         inventory: Option<&'a Inventory>,
         plan: &'a RewritePlan,
     ) -> io::Result<Self> {
+        let target = publication.target();
         let path = parent.join("repository");
         fs::create_dir(&path)?;
         let objects =
@@ -59,7 +60,7 @@ impl<'a> Import<'a> {
     }
 
     fn check_target(&self) -> io::Result<()> {
-        if &Target::read(self.target)? != self.original {
+        if &GitRefs(self.target).read_target()? != self.original {
             return Err(io::Error::other(
                 "target refs or HEAD changed during rewrite",
             ));
@@ -195,8 +196,12 @@ impl<'a> Import<'a> {
         Ok(())
     }
 
-    fn check_published(&self, after: &RefSnapshot, head: Option<&String>) -> io::Result<Target> {
-        let actual = Target::read(self.target)?;
+    fn check_published(
+        &self,
+        after: &RefSnapshot,
+        head: Option<&String>,
+    ) -> io::Result<TargetSnapshot> {
+        let actual = GitRefs(self.target).read_target()?;
         let expected_alias = |name: &str| {
             self.original
                 .aliases
@@ -306,7 +311,7 @@ pub(crate) fn edits(before: &RefSnapshot, after: &RefSnapshot) -> io::Result<Vec
     Ok(payload)
 }
 
-impl RefStore for Import<'_> {
+impl<G: PublicationGuard> RefStore for Import<'_, G> {
     fn resolve_revision(&self, name: &[u8]) -> io::Result<Vec<u8>> {
         GitRefs(self.target).resolve_revision(name)
     }
@@ -360,7 +365,7 @@ impl RefStore for Import<'_> {
         self.check_target()?;
         let safety = &self.plan.safety_policy;
         if safety.reset && safety.enforce_sanity && !safety.force {
-            crate::sanity::recheck_worktree(self.target)?;
+            self.publication.recheck_worktree()?;
         }
         let marker = self
             .publication
@@ -441,8 +446,97 @@ impl RefStore for Import<'_> {
                 .as_ref()
                 .is_some_and(|name| self.original.refs.contains_key(name))
         {
-            crate::git_cleanup::restore_missing(self.target)?;
+            crate::git_cleanup::restore_missing(self.target, || {
+                self.publication.recheck_worktree()
+            })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strip_ids::StripShaLookup;
+
+    struct Guard<'a> {
+        target: &'a Path,
+        dirty: std::cell::Cell<bool>,
+        steps: RefCell<Vec<&'static str>>,
+    }
+
+    impl PublicationGuard for Guard<'_> {
+        type SavedMarker = ();
+
+        fn target(&self) -> &Path {
+            self.target
+        }
+
+        fn recheck_worktree(&self) -> io::Result<()> {
+            self.steps.borrow_mut().push("recheck");
+            if self.dirty.get() {
+                return Err(io::Error::other("worktree changed"));
+            }
+            Ok(())
+        }
+
+        fn begin(&self, _: &TargetSnapshot, _: &RefSnapshot, _: Option<&str>) -> io::Result<()> {
+            self.steps.borrow_mut().push("begin");
+            Ok(())
+        }
+
+        fn abort_unchanged(&self, _: ()) -> io::Result<()> {
+            self.steps.borrow_mut().push("abort");
+            Ok(())
+        }
+
+        fn verified(&self, _: TargetSnapshot) -> io::Result<()> {
+            self.steps.borrow_mut().push("verified");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worktree_recheck_precedes_the_claim_and_verification_follows_publication() {
+        let repo = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let status = Command::new("git")
+            .current_dir(repo.path())
+            .args(["init", "--quiet", "--bare"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let guard = Guard {
+            target: repo.path(),
+            dirty: std::cell::Cell::new(true),
+            steps: RefCell::default(),
+        };
+        let initial = GitRefs(repo.path()).read_target().unwrap();
+        let plan = crate::Options::default().validated_rewrite_plan().unwrap();
+        let import = Import::new(
+            staging.path(),
+            &guard,
+            gitutil::object_format(repo.path()).unwrap(),
+            &initial,
+            None,
+            None,
+            &plan,
+        )
+        .unwrap();
+        let empty = HashSet::new();
+        let ids = StripShaLookup::empty();
+        let error = import
+            .publish(&initial.refs, &empty, &ids, &empty)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "worktree changed");
+        assert_eq!(guard.steps.take(), ["recheck"]);
+
+        guard.dirty.set(false);
+        import.publish(&initial.refs, &empty, &ids, &empty).unwrap();
+        assert_eq!(guard.steps.take(), ["recheck", "begin"]);
+        import
+            .verify_result(&initial.refs, &empty, &ids, &empty)
+            .unwrap();
+        assert_eq!(guard.steps.take(), ["verified"]);
     }
 }

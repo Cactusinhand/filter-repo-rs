@@ -3,13 +3,14 @@ use std::cell::OnceCell;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::artifacts::{self, Artifacts, Publication};
+use crate::artifacts::{self, Artifacts, RecoveryJournal, SavedMarker};
 use crate::git_cleanup::GitCleanup;
 use crate::git_refs::GitRefs;
 use crate::gitutil::{git_dir, object_format};
 use crate::import::Import;
-use crate::inventory::{Inventory, Target};
+use crate::inventory::Inventory;
 use crate::pipes::{self, GitHistory};
+use crate::publication::{PublicationGuard, TargetSnapshot};
 use crate::report_files::FileReports;
 use crate::rules::snapshot_previous_map;
 use crate::strip_ids::StripShaLookup;
@@ -19,7 +20,7 @@ use crate::{
 };
 use filter_repo_core::application;
 use filter_repo_core::object_id::ObjectFormat;
-use filter_repo_core::plan::RewritePlan;
+use filter_repo_core::plan::{RefSnapshot, RewritePlan};
 use filter_repo_core::ports::{EventSink, PreviousMap, RewritePorts, RewriteRepository};
 use filter_repo_core::rewrite_error::{AtStage, Stage};
 
@@ -31,7 +32,7 @@ struct PreparedRewrite<'a> {
     same_repo: bool,
     previous_map: PreviousMap,
     history: GitHistory<'a>,
-    original: Option<Target>,
+    original: Option<TargetSnapshot>,
 }
 
 fn prepare(plan: &ValidatedRewritePlan) -> io::Result<PreparedRewrite<'_>> {
@@ -69,7 +70,7 @@ fn prepare(plan: &ValidatedRewritePlan) -> io::Result<PreparedRewrite<'_>> {
     let original = if plan.safety_policy.dry_run {
         None
     } else {
-        Some(Target::read(git.target)?)
+        Some(GitRefs(git.target).read_target()?)
     };
     Ok(PreparedRewrite {
         debug_dir,
@@ -107,7 +108,8 @@ pub(crate) fn run(
     let empty = StripShaLookup::empty();
     let strip_ids = plan.strip_ids.as_ref().unwrap_or(&empty);
     let repo = Repository {
-        publication: Publication::new(&debug_dir),
+        journal: RecoveryJournal::new(&debug_dir),
+        verified: OnceCell::new(),
         plan,
         staged: OnceCell::new(),
         same_repo,
@@ -136,7 +138,7 @@ pub(crate) fn run(
             .map(|(dir, original)| {
                 Import::new(
                     dir,
-                    (git.target, &repo.publication),
+                    &repo,
                     format,
                     original,
                     staged.filter(|_| same_repo),
@@ -174,7 +176,7 @@ pub(crate) fn run(
         };
         context.execute(ports, previous_map)
     })
-    .map_err(|err| FilterRepoError::from_application(err, |err| repo.publication.failure(err)))?;
+    .map_err(|err| FilterRepoError::from_application(err, |err| repo.journal.failure(err)))?;
     Ok(RewriteResult {
         commit_map: result.commit_map,
         ref_map: result.ref_map,
@@ -187,7 +189,8 @@ pub(crate) fn run(
 }
 
 struct Repository<'a> {
-    publication: Publication<'a>,
+    journal: RecoveryJournal<'a>,
+    verified: OnceCell<TargetSnapshot>,
     plan: &'a RewritePlan,
     same_repo: bool,
     staged: OnceCell<migrate::FetchedRefs>,
@@ -204,6 +207,37 @@ impl Repository<'_> {
         self.staged
             .set(staged)
             .map_err(|_| io::Error::other("export source already prepared"))
+    }
+}
+
+impl PublicationGuard for Repository<'_> {
+    type SavedMarker = SavedMarker;
+
+    fn target(&self) -> &Path {
+        self.target
+    }
+
+    fn recheck_worktree(&self) -> io::Result<()> {
+        sanity::recheck_worktree(self.target)
+    }
+
+    fn begin(
+        &self,
+        original: &TargetSnapshot,
+        after: &RefSnapshot,
+        head: Option<&str>,
+    ) -> io::Result<Self::SavedMarker> {
+        self.journal.begin(original, after, head)
+    }
+
+    fn abort_unchanged(&self, saved: Self::SavedMarker) -> io::Result<()> {
+        self.journal.abort_unchanged(saved)
+    }
+
+    fn verified(&self, snapshot: TargetSnapshot) -> io::Result<()> {
+        self.verified
+            .set(snapshot)
+            .map_err(|_| io::Error::other("ref snapshot already verified"))
     }
 }
 
@@ -257,11 +291,78 @@ impl RewriteRepository for Repository<'_> {
 
     fn mark_success(&self) -> io::Result<()> {
         let marker = sanity::AlreadyRanChecker::new(self.target)?;
-        marker.mark_if_unchanged(|| self.publication.check_success(self.target))?;
-        if let Err(error) = self.publication.complete() {
+        // Teardown of the private import and writing the pending marker can
+        // take time. Compare again immediately before publishing the timestamp.
+        marker.mark_if_unchanged(|| {
+            if !self.journal.active()
+                || self.verified.get() != Some(&GitRefs(self.target).read_target()?)
+            {
+                return Err(io::Error::other(
+                    "published refs or HEAD changed before completion",
+                ));
+            }
+            Ok(())
+        })?;
+        if let Err(error) = self.journal.complete() {
             marker.clear_ran_marker()?;
             return Err(error);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    fn a_head_change_during_teardown_blocks_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q", "--bare"]);
+        git(&["symbolic-ref", "HEAD", "refs/heads/first"]);
+        let dir = repo.join("filter-repo");
+        fs::create_dir(&dir).unwrap();
+        let plan = crate::Options::default().validated_rewrite_plan().unwrap();
+        let publication = Repository {
+            journal: RecoveryJournal::new(&dir),
+            verified: OnceCell::new(),
+            plan: &plan,
+            same_repo: true,
+            staged: OnceCell::new(),
+            source: repo,
+            target: repo,
+            backup_path: None,
+            saved_backup: OnceCell::new(),
+            interaction: Interaction::Silent,
+        };
+        let initial = GitRefs(repo).read_target().unwrap();
+        assert!(publication
+            .begin(&initial, &initial.refs, initial.head.as_deref())
+            .unwrap()
+            .is_none());
+        publication.verified(initial).unwrap();
+        git(&["symbolic-ref", "HEAD", "refs/heads/other"]);
+        let error = publication.mark_success().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "published refs or HEAD changed before completion"
+        );
+        assert!(dir.join("recovery.json").is_file());
+        assert!(!dir.join("already_ran").exists());
+        git(&["symbolic-ref", "HEAD", "refs/heads/first"]);
+        publication.mark_success().unwrap();
+        assert!(dir.join("already_ran").is_file());
+        assert!(!dir.join("recovery.json").exists());
     }
 }

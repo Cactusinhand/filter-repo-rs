@@ -16,8 +16,7 @@ use filter_repo_core::ports::{ArtifactStore, EventSink, RewriteEvent, StreamDump
 use tempfile::TempDir;
 
 pub(crate) use layout::ReportFile;
-pub(crate) use maps::read_marks;
-pub(crate) use publication::Publication;
+pub(crate) use publication::{RecoveryJournal, SavedMarker};
 
 const TARGET_MARKS: &str = "target-marks";
 
@@ -186,7 +185,7 @@ impl ArtifactStore for Artifacts<'_> {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         }
-        maps::read_marks(&path, self.format)
+        crate::import_marks::read_marks(&path, self.format)
     }
 
     fn prepare_publication(&self, plan: &RewritePlan, result: &RewriteResult) -> io::Result<()> {

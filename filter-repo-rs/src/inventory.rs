@@ -6,52 +6,10 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use filter_repo_core::plan::{RefSnapshot, RefUpdates, RewritePlan};
-use filter_repo_core::ports::{RefStore, TagBinding, TaggedBlob};
+use filter_repo_core::ports::{TagBinding, TaggedBlob};
 
 use crate::git_reader::GitReader;
-use crate::git_refs::GitRefs;
 use crate::{gitutil, ref_guard};
-
-#[derive(PartialEq)]
-pub(crate) struct Target {
-    pub refs: RefSnapshot,
-    pub head: Option<String>,
-    pub(crate) aliases: RefSnapshot,
-}
-
-impl Target {
-    pub fn read(repo: &Path) -> io::Result<Self> {
-        let mut refs = HashMap::new();
-        let mut aliases = HashMap::new();
-        gitutil::for_each_ref(repo, |name, oid, _, sym| {
-            if refs.insert(name.to_owned(), oid.to_owned()).is_some() {
-                return Err(io::Error::other("duplicate target ref"));
-            }
-            if !sym.is_empty() {
-                aliases.insert(name.to_owned(), sym.to_owned());
-            }
-            Ok(())
-        })?;
-        let head = GitRefs(repo).symbolic_head()?;
-        Ok(Self {
-            refs,
-            head,
-            aliases,
-        })
-    }
-
-    pub fn validate_aliases(&self, after: &RefSnapshot, migrated: bool) -> io::Result<()> {
-        for (alias, dest) in &self.aliases {
-            if migrated && alias == "refs/remotes/origin/HEAD" {
-                continue;
-            }
-            if after.get(alias) != self.refs.get(alias) || !after.contains_key(dest) {
-                return Err(io::Error::other("unsafe update of a symbolic ref"));
-            }
-        }
-        Ok(())
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct Inventory {
