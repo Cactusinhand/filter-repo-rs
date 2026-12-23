@@ -18,11 +18,13 @@ ref changes, mark resolution and publication internals are private.
 1. `Options::validated_rewrite_plan()` accepts filter mode only. It checks
    options, normalizes selectors, applies the supplied Git capabilities and
    compiles user rules. It never invokes Git or creates repository artifacts.
-2. The [public plan](../filter-repo-rs/src/plan.rs) owns its validated core
-   intent, preflight policy, Git settings and blob ID index. Source, target
-   and debug stream locations are made absolute. Relative backup destinations
-   resolve from the bound source. The original spelling of `.` determines
-   sensitive-mode eligibility before resolving paths.
+2. The [public plan](../filter-repo-rs/src/plan.rs) pairs an immutable core
+   plan with private execution inputs. [Plan preparation](../filter-repo-rs/src/plan/prepare.rs)
+   borrows rule paths only while compiling the policies and building the
+   blob ID index. It retains the supplied Git capabilities, preflight policy
+   and absolute source, target and debug stream locations. Relative backup
+   destinations resolve from the bound source. The original spelling of
+   `.` determines sensitive-mode eligibility before resolving paths.
 3. `run_plan` consumes that value and accepts no second set of options.
    Read-only policy access is available through `as_plan()`. Extracting
    policies with `into_inner()` discards the bindings. A raw core plan cannot
@@ -65,7 +67,8 @@ constructs a fresh plan per rewrite and discards the result.
   cleanup flag is supplied. Direct library construction with
   `Options::default()` keeps cleanup disabled until the caller sets
   `cleanup` explicitly, avoiding an implicit reflog expiration or GC.
-- `rewrite.rs` assembles the repository, preflight checks and stream adapters.
+- `rewrite.rs` constructs the stream transport settings from the bound plan
+  and assembles the repository, preflight checks and stream adapters.
   `application::run_with_context` sequences repository operations through
   `RewriteRepository`. It emits notices immediately and passes the plan and
   scope warnings to the stream callback after preparation succeeds.
@@ -90,6 +93,18 @@ constructs a fresh plan per rewrite and discards the result.
 - `finalize::publish` sequences the post-import work through ports. The internal
   result contains the resolved commit and ref maps, statistics and samples.
   The application requests the target success marker only after publication.
+
+### Publication responsibilities
+
+| Boundary | Responsibilities |
+| --- | --- |
+| [Core publication](../filter-repo-core/src/finalize.rs) | Resolve marks, plan ref updates, order checks and writes, and attach error stages. |
+| [Git refs](../filter-repo-rs/src/git_refs.rs) and [import](../filter-repo-rs/src/import.rs) | Read refs, aliases and HEAD, validate the proposed snapshot, and submit guarded ref batches. Metadata repair uses the same batch builder in the private import. |
+| [Publication guard](../filter-repo-rs/src/publication.rs) | Let the importer request a worktree recheck, claim publication, restore a marker on a proven rollback and pass the verified snapshot to the repository. The importer treats the saved marker as opaque. |
+| [Recovery journal](../filter-repo-rs/src/artifacts/publication.rs) | Claim the recovery file exclusively, save and restore the old marker, record the failed stage and retire the claim. Git observations come from the caller. |
+| [Artifacts](../filter-repo-rs/src/artifacts.rs) | Manage private files, maps, marks, dumps and archival. [Import mark decoding](../filter-repo-rs/src/import_marks.rs) is shared with metadata repair. |
+| [Report files](../filter-repo-rs/src/report_files.rs) and [rendering](../filter-repo-rs/src/reports.rs) | Select and stage requested outputs, supply the timestamp and send notices after publication. Renderers receive data and a writer. |
+| [Git cleanup](../filter-repo-rs/src/git_cleanup.rs) | Check index and config locks, reset or recover the checkout, remove origin and clean up Git objects according to policy. |
 
 ## Arguments and configuration
 
@@ -120,9 +135,14 @@ an explicit `--refs --all` by setting `partial`.
 Filter passes the resolved safety policy and repository inputs to `sanity::check`.
 The standalone `sanity::preflight(&Options)` entry point constructs the same
 `PreflightPlan` without requiring a complete rewrite request.
+`sanity/inputs.rs` binds the original locations and safety flags.
 `sanity/preflight.rs` only needs a repository port and a callback for check
-events. `sanity/repository.rs` implements the port and `sanity/debug.rs`
-renders events. The public `SanityCheckContext` remains available to callers.
+events. `sanity/repository.rs` implements the port. Its default callbacks
+discard observations and decline requests for confirmation. The terminal
+entry point connects the old-run prompt in `preflight_output.rs` and the
+diagnostic renderer in `sanity/debug.rs`. Observations carry counts, flags,
+the repository path and command status without remote URLs, ref names or
+command output. The public `SanityCheckContext` remains available to callers.
 The adapter moves its ref map into a `RepositorySnapshot` for the pure rules
 in `sanity/checks.rs`, leaving out the path and remote URL.
 
@@ -172,7 +192,8 @@ rule. More than 10,000 distinct IDs use a private temporary index until
 the plan is consumed or dropped. Verify the width against the source
 repository before creating a backup or fetching refs.
 
-Keep the previous commit map separate from live marks. For maps of
+The [map adapter](../filter-repo-rs/src/artifacts/maps.rs) snapshots the
+previous commit map at execution and keeps it separate from live marks. For maps of
 1 MiB or more the adapter reads the entire file into a private temporary
 snapshot before writes. The stream builds the prior index only if a
 candidate survives replacement and decimal-counter filtering. This trades
@@ -280,8 +301,12 @@ Raw debug streams precede these corrections.
    private imports resolve eligible branch and lightweight tag tips from
    the final mark for each name. Keep an actual imported tip and all
    annotations. Explicit resets take precedence. Disable this optimization
-   for replayable dumps and external streams. Stage maps and requested
-   reports privately and check known output and lock failures.
+   for replayable dumps and external streams. Call `Cleanup::check_locks`,
+   `ArtifactStore::prepare_publication` and `ReportSink::stage_reports` in
+   order. A failure in any of them stops at `Stage::PreparePublication`
+   before the live ref transaction. The file adapters validate destinations
+   and stage the maps and requested reports privately. Previews skip all
+   three hooks and render requested reports under the preview directory.
 3. Check reachable objects for sensitive rewrites and blob exclusions.
    Include the requested ID list even if the stream contains no matching
    modification. With a range, size limit and replacements, check excluded
@@ -308,7 +333,8 @@ Raw debug streams precede these corrections.
 6. Check refs and HEAD before removing origin and around irreversible
    cleanup steps. Recheck required object exclusions in the published
    repository, verify the final refs and HEAD and check the snapshot again
-   before recording success. Drift stops the rewrite and preserves the
+   inside `AlreadyRanChecker::mark_if_unchanged` after preparing the new
+   timestamp. Drift stops the rewrite and preserves the
    recovery record. Publish the success timestamp and remove the recovery
    record. A pending record takes precedence over a timestamp.
 
@@ -409,6 +435,9 @@ the public `pairs` and `rules` fields so existing callers can construct,
 edit or move those fields. The core owns rule parsing and matching.
 `filter-repo-core/tests/architecture.rs` checks every Rust module in the
 engine for dependencies on adapters, processes, files and terminal output.
+`filter-repo-rs/tests/architecture.rs` walks the adapter sources and checks
+production tokens for forbidden dependencies. It also checks the specific
+plan, preflight, Git, recovery and reporting boundaries described above.
 
 The CLI depends on `filter-repo-core` by path in the workspace and exact
 version in its registry package. The two packages have independent versions.
@@ -435,7 +464,8 @@ cargo test -p filter-repo-rs --lib -- backup::tests migrate::tests pipes::tests 
 cargo test -p filter-repo-rs --test backup --test sensitive --test paths_refs_integration -- --test-threads=1
 cargo test -p filter-repo-core --lib rewrite_tests
 cargo test -p filter-repo-rs --lib git_session
-cargo test -p filter-repo-rs --lib -- artifacts::maps git_refs::tests git_cleanup::tests reports::tests
+cargo test -p filter-repo-rs --lib -- artifacts:: import_marks::tests git_refs::tests git_cleanup::tests import::tests rewrite::tests
+cargo test -p filter-repo-rs --lib -- report_files::tests reports::tests
 cargo test -p filter-repo-rs --lib -- inspection_tests git_reader::tests git_inspect::tests
 cargo test -p filter-repo-rs --test analyze --test detect_secrets -- --test-threads=1
 cargo test -p filter-repo-rs --test history_integrity --test nested_tags --test ref_safety --test path_safety --test object_reachability --test large_payload --test signature_policy -- --test-threads=1

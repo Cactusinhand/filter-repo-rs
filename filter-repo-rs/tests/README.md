@@ -6,8 +6,8 @@ This crate’s tests were split from a single large integration file into focuse
 Layout
 - `common/` — shared helpers (mktemp, init_repo, run_git, run_tool, etc.)
 - `analyze.rs` — analyze mode and JSON report
-- `already_ran_integration.rs` — noninteractive safety and marker compatibility
-- `architecture.rs` — dependency checks for [argument parsing, preflight and rewrite adapters](../../docs/rewrite-architecture.md)
+- `already_ran_integration.rs` — noninteractive safety, redacted preflight diagnostics and marker compatibility
+- `architecture.rs` — production token checks for [plan preparation, preflight, Git transport, recovery and reports](../../docs/rewrite-architecture.md)
 - `backup.rs` — bundle scope, source and target separation, and failures before migration (see Windows note)
 - `blobs.rs` — core max-blob-size checks
 - `blobs_more.rs` — object size limits, partial inventory, fallback, malformed responses and child exit status
@@ -18,7 +18,7 @@ Layout
 - `large_payload.rs` — streamed replacements, discarded payload framing and packed-object reuse
 - `keep_latest_data.rs` — POSIX snapshot restoration, data-only histories, configuration isolation, tree identity and remote-tracking refs
 - `library_compat.rs` — public paths, helper signatures, capability resolution, file constructors and invalid rules
-- `run_plan.rs` — immutable rules, current repository state, silent library calls, CLI parity for history, backups, maps and previews
+- `run_plan.rs` — immutable policy inspection, bound paths, live stream contents, silent library calls and CLI parity for history, backups, maps and previews
 - `maps.rs` — commit-map and ref-map content
 - `memory.rs` — memory-related stress and repeated operations
 - `messages.rs` — commit/tag message rewriting and short-hash remapping

@@ -11,3 +11,10 @@ evolve with the adapters that use them. Version 0.2.0 is paired with
 `filter-repo-rs` 1.3.0 and includes structured warnings, preview match
 counts and typed failure stages. Run the core tests independently with
 `cargo test --locked -p filter-repo-core` from the workspace root.
+
+For real rewrites, the engine calls `Cleanup::check_locks`,
+`ArtifactStore::prepare_publication` and `ReportSink::stage_reports` before
+`RefStore::publish`. File adapters can prepare outputs privately and publish
+them after checkout. The lock and report staging hooks default to no-ops for
+adapters without those requirements. Previews skip all three preparation
+hooks and call `ReportSink::write_reports` with `dry_run` set.

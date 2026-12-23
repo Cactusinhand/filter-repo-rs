@@ -50,7 +50,9 @@ fn main() -> FilterRepoResult<()> {
 }
 ```
 
-The plan binds repository locations, replacement and identity rules, mailmaps and blob ID lists. Each plan runs once against the repository as it exists at execution. The result includes maps, statistics, a summary, warnings and the actual backup path when present. A pruned commit maps to `None`. Preview maps are empty.
+The plan binds repository locations, replacement and identity rules, mailmaps and blob ID lists. Inspect the locations with `source()` and `target()` and the normalized policies with `as_plan()`. Extracting the policies with `into_inner()` consumes the executable plan.
+
+Each plan runs once. The repository, previous commit map and any debug stream contents are read at execution. The result includes maps, statistics, a summary, warnings and the actual backup path when present. A pruned commit maps to `None`. Preview maps are empty.
 
 `run(&Options)` prepares a fresh plan for each rewrite. Both library entry points run silently and refuse operations that require confirmation. Requested reports and drafts are still written. Library cleanup defaults to off. Use `analysis::generate_report` and `detect::generate_report` to retrieve reports without creating files.
 
@@ -76,7 +78,9 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 
 ## 中文使用说明
 
-上面的 Rust 示例使用 1.3.0 新增的 `run_plan`。此版本依赖 `filter-repo-core` 0.2.0。`Options::validated_rewrite_plan()` 固定仓库路径，读取替换、身份、mailmap 和文件对象 ID 规则。每份计划只能执行一次，执行时重新检查仓库现状。返回结果包括映射、统计、摘要、警告和实际备份路径。被裁剪的提交对应 `None`，预演时映射为空。
+上面的 Rust 示例使用 1.3.0 新增的 `run_plan`。此版本依赖 `filter-repo-core` 0.2.0。`Options::validated_rewrite_plan()` 固定仓库路径，读取替换、身份、mailmap 和文件对象 ID 规则。可通过 `source()` 和 `target()` 查看路径，通过 `as_plan()` 查看归一化后的策略。使用 `into_inner()` 取出策略会消耗可执行计划。
+
+每份计划只能执行一次。仓库现状、已有的提交映射和可选调试流的内容在执行时读取。返回结果包括映射、统计、摘要、警告和实际备份路径。被裁剪的提交对应 `None`，预演时映射为空。
 
 `run(&Options)` 每次改写都会重新建计划。两个库入口都保持静默，遇到需要确认的操作会停止，显式请求的报告和草稿仍会写入文件。库默认关闭清理。只读查询可使用 `analysis::generate_report` 和 `detect::generate_report`。
 

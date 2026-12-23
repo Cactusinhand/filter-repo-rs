@@ -222,7 +222,8 @@ fn main() -> FilterRepoResult<()> {
 ```
 
 - `validated_rewrite_plan()` 固定源和目标仓库路径，读取替换、身份、mailmap 和文件对象 ID 规则。这个过程不会启动 Git 或写入仓库产物。之后修改选项或规则文件不会改变该计划。大型 ID 列表可能使用私有临时索引。
-- `run_plan(plan)` 消耗计划，执行时检查仓库现状、解析引用并核对对象格式。预演不会锁定历史。正式改写请使用独立克隆，重新核对规则和备份，另建一份计划。
+- 通过 `plan.source()`、`plan.target()` 和 `plan.as_plan()` 可查看绝对路径和归一化后的策略。`into_inner()` 会消耗计划并丢弃执行所需的输入，取出的策略不能传给 `run_plan`。
+- `run_plan(plan)` 消耗计划，执行时检查仓库现状、解析引用并核对对象格式。已有的提交映射和可选调试流的内容也在此时读取。预演不会锁定历史。正式改写请使用独立克隆，重新核对规则和备份，另建一份计划。
 - `RewriteResult` 返回统计、摘要、结构化警告，以及创建备份时的实际文件路径。`commit_map.iter()` 返回原提交 ID 和可选的新 ID，被裁剪的提交对应 `None`。`ref_map` 记录引用名称变化。预演时两份映射均为空。
 - `run(&Options)` 每次改写都会重新建计划，返回类型保持 `FilterRepoResult<()>`。两个库入口都不会打印或询问确认。遇到需要确认的旧标记，库调用会停止改写。显式请求的报告和流转储仍会写入文件。只读检查可以使用 `analysis::generate_report` 或 `detect::generate_report`。
 - 可通过 `FilterRepoError::application_stage()` 获取已记录的失败阶段。失败后请检查工作树、引用和可能存在的恢复记录，再决定是否重试。库默认关闭清理。

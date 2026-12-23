@@ -55,6 +55,12 @@ cargo test -p filter-repo-rs --locked --lib
 # Focused integration area
 cargo test -p filter-repo-rs --test stream
 
+# Architecture, publication order and failure recovery
+cargo test --locked -p filter-repo-core --test architecture
+cargo test --locked -p filter-repo-core --lib rewrite_tests
+cargo test --locked -p filter-repo-rs --test architecture --test finalize_failures --test already_ran_integration -- --test-threads=1
+cargo test --locked -p filter-repo-rs --lib -- artifacts:: import_marks::tests report_files::tests reports::tests import::tests rewrite::tests
+
 # CLI and Rust library contracts on Linux, macOS and Windows
 cargo test --locked -p filter-repo-rs --test preview --test library_compat --test run_plan --test object_format --test signature_policy -- --test-threads=1
 
@@ -94,6 +100,13 @@ history. Compare independent clones for HEAD, refs, backup scope, both maps
 and reports. Test stdout, stderr and changes of working directory in a child
 process. Keep all rewrite fixtures in disposable repositories. The doc tests
 also check that callers cannot mutate or reuse a validated plan.
+
+The adapter architecture suite scans Rust tokens across source files, including
+new nested modules. The general checks restrict access to CLI options and
+terminal output. Focused checks also enforce the separation of rule preparation,
+Git transport, recovery and report rendering. Keep a regression fixture for
+each scanner fix. Exercise the actual order of effects with the in-memory
+ports and disposable Git repositories.
 
 The compatibility tests require Python 3.10+ and a trusted installation of
 upstream `git-filter-repo` (reference version 2.47.0). Supply `--reference PATH`
