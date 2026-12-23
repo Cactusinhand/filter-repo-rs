@@ -17,6 +17,9 @@
 | Normalize author/committer identities    | `filter-repo-rs --mailmap .mailmap`                     |
 | Analyze repo health                      | `filter-repo-rs --analyze`                              |
 
+Migrating from Python git-filter-repo? Read the [tested compatibility matrix](docs/compatibility.md)
+before reusing path filters, mailmaps or scripts that read rewrite maps.
+
 ## Preview a rewrite in a script
 
 **Available since 1.1.0.** Check which file changes match before deciding whether to rewrite. In 1.0.5, a dry run could overwrite rewrite maps and reports could leave raw history on disk. Use the new version in a disposable full clone.

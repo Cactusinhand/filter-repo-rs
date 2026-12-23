@@ -1,20 +1,25 @@
 """Compare the two CLIs on disposable, independently cloned Git histories."""
 
 import argparse
-from contextlib import ExitStack
 import json
-from pathlib import Path
 import shutil
 import subprocess
 import unittest
+from contextlib import ExitStack
+from pathlib import Path
 
 from history_benchmark import ENV, git, workspace
 
 
 def invoke(repo, executable, *args):
     return subprocess.run(
-        [executable, *args], cwd=repo, env=ENV, stdin=subprocess.DEVNULL,
-        capture_output=True, timeout=60,
+        [executable, *args],
+        cwd=repo,
+        env=ENV,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,  # Several cases assert a specific failure and its side effects.
+        timeout=60,
     )
 
 
@@ -33,6 +38,15 @@ def changes(repo, path):
 
 
 class Compatibility(unittest.TestCase):
+    tools = None
+
+    @classmethod
+    def setUpClass(cls):
+        if cls.tools is None:
+            raise unittest.SkipTest(
+                "invoke test_compatibility.py with --rust to compare installed tools"
+            )
+
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -58,7 +72,9 @@ class Compatibility(unittest.TestCase):
         for name in ("rust", "python"):
             repo = self.root / name
             git(self.root, "clone", "--quiet", "--no-local", self.seed, repo)
-            self.assertEqual(git(repo, "rev-parse", "HEAD"), git(self.seed, "rev-parse", "HEAD"))
+            self.assertEqual(
+                git(repo, "rev-parse", "HEAD"), git(self.seed, "rev-parse", "HEAD")
+            )
             repos.append(repo)
         self.addCleanup(lambda: self.assertEqual(snapshot(self.seed), original))
         return repos
@@ -69,13 +85,28 @@ class Compatibility(unittest.TestCase):
         git(repo, "fsck", "--full", "--no-dangling")
         return out.stdout
 
+    def assert_same_refs(self, rust, python):
+        # The same tip IDs imply the same reachable trees and ordered parents.
+        for command in (("show-ref", "--head"), ("symbolic-ref", "HEAD")):
+            self.assertEqual(git(rust, *command), git(python, *command))
+
     def path_history(self):
-        self.commit("initial", {
-            "keep": b"a", "docs/name": b"one", "docs/name.bak": b"historical",
-        })
-        self.commit("update", {
-            "keep": b"b", "docs/name": b"two", "docs/name.bak": None,
-        })
+        self.commit(
+            "initial",
+            {
+                "keep": b"a",
+                "docs/name": b"one",
+                "docs/name.bak": b"historical",
+            },
+        )
+        self.commit(
+            "update",
+            {
+                "keep": b"b",
+                "docs/name": b"two",
+                "docs/name.bak": None,
+            },
+        )
 
     def preview(self, repo, *args):
         before = snapshot(repo)
@@ -90,8 +121,11 @@ class Compatibility(unittest.TestCase):
             directory /= "preview/debug"
         # Only the generated fixture contains these exact, unquoted ASCII paths.
         stream = (directory / "fast-export.filtered").read_bytes()
-        paths = [line.rsplit(b" ", 1)[-1] for line in stream.splitlines()
-                 if line.startswith((b"M ", b"D "))]
+        paths = [
+            line.rsplit(b" ", 1)[-1]
+            for line in stream.splitlines()
+            if line.startswith((b"M ", b"D "))
+        ]
         return paths, json.loads(stdout)["counts"] if rust else None
 
     def test_C1_literal_inversion_checks_history_even_when_tips_agree(self):
@@ -123,28 +157,328 @@ class Compatibility(unittest.TestCase):
             self.rewrite(repo, *flags)
             self.assertEqual(changes(repo, "docs/name"), 0)
             self.assertEqual(changes(repo, "docs/name.bak"), 2)
-        self.assertEqual(git(rust, "show-ref", "--head"), git(python, "show-ref", "--head"))
+        self.assert_same_refs(rust, python)
 
     def test_C1_directory_selection_and_rename(self):
         self.path_history()
         rust, python = self.pair()
         for repo in (rust, python):
             self.rewrite(repo, "--path", "docs/", "--path-rename", "docs/:manual/")
-            self.assertEqual(git(repo, "ls-tree", "-r", "--name-only", "HEAD"), b"manual/name")
+            self.assertEqual(
+                git(repo, "ls-tree", "-r", "--name-only", "HEAD"), b"manual/name"
+            )
             self.assertEqual(git(repo, "show", "HEAD^:manual/name.bak"), b"historical")
-        self.assertEqual(git(rust, "show-ref", "--head"), git(python, "show-ref", "--head"))
+        self.assert_same_refs(rust, python)
+
+    def test_C1_literal_rename_and_historical_sibling(self):
+        self.path_history()
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(repo, "--path-rename", "docs/name:docs/moved")
+            self.assertEqual(git(repo, "show", "HEAD:docs/moved"), b"two")
+            self.assertEqual(changes(repo, "docs/name"), 0)
+        self.assertEqual(changes(rust, "docs/moved.bak"), 2)
+        self.assertEqual(changes(python, "docs/name.bak"), 2)
+
+    def test_C1_glob_inversion(self):
+        self.path_history()
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(repo, "--path-glob", "docs/*.bak", "--invert-paths")
+            self.assertEqual(changes(repo, "docs/name.bak"), 0)
+            self.assertEqual(changes(repo, "docs/name"), 2)
+        self.assert_same_refs(rust, python)
+
+    def test_C2_prune_an_irrelevant_commit_but_keep_ordered_merge_parents(self):
+        self.commit("root", {"src/base": b"base"})
+        self.commit("pruned", {"other": b"omit"})
+        git(self.seed, "branch", "topic")
+        self.commit("left", {"src/main": b"left"})
+        git(self.seed, "checkout", "-q", "topic")
+        self.commit("right", {"src/topic": b"right"})
+        git(self.seed, "checkout", "-q", "main")
+        git(self.seed, "merge", "-q", "--no-ff", "-m", "merge", "topic")
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(repo, "--path", "src/", "--prune-empty", "auto")
+            self.assertEqual(git(repo, "rev-list", "--count", "--all"), b"4")
+            self.assertEqual(git(repo, "log", "-1", "--format=%s", "HEAD^1"), b"left")
+            self.assertEqual(git(repo, "log", "-1", "--format=%s", "HEAD^2"), b"right")
+            self.assertEqual(changes(repo, "other"), 0)
+        self.assert_same_refs(rust, python)
+
+    def test_C3_annotated_and_lightweight_tags_and_branches(self):
+        self.commit("base", {"src/f": b"old"})
+        git(self.seed, "tag", "-a", "release-1", "-m", "release")
+        git(self.seed, "branch", "topic")
+        self.commit("tip", {"src/f": b"latest"})
+        git(self.seed, "tag", "release-latest")
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(
+                repo, "--path-rename", "src/:dst/", "--tag-rename", "release-:v"
+            )
+            self.assertEqual(git(repo, "symbolic-ref", "HEAD"), b"refs/heads/main")
+            self.assertEqual(git(repo, "tag", "-l"), b"v1\nvlatest")
+            self.assertEqual(git(repo, "cat-file", "-t", "v1"), b"tag")
+            self.assertEqual(git(repo, "cat-file", "-t", "vlatest"), b"commit")
+            self.assertEqual(git(repo, "show", "topic:dst/f"), b"old")
+            self.assertEqual(git(repo, "show", "vlatest:dst/f"), b"latest")
+            self.assertEqual(git(repo, "remote"), b"")
+        self.assert_same_refs(rust, python)
+
+    def test_C3_branch_rename_and_ref_map_meanings(self):
+        oid = self.commit("tip", {"keep": b"ok"})
+        git(self.seed, "branch", "topic")
+        git(self.seed, "tag", "release-1")
+        rust, python = self.pair()
+        flags = ("--tag-rename", "release-:v")
+        self.rewrite(rust, *flags, "--branch-rename", "topic:work")
+        self.rewrite(
+            python,
+            *flags,
+            "--refname-callback",
+            'return b"refs/heads/work" if refname == b"refs/heads/topic" else refname',
+        )
+        self.assert_same_refs(rust, python)
+        self.assertEqual(git(rust, "symbolic-ref", "HEAD"), b"refs/heads/main")
+        self.assertEqual(git(rust, "rev-parse", "work"), oid)
+        self.assertEqual(git(rust, "rev-parse", "v1"), oid)
+        path = ".git/filter-repo/ref-map"
+        self.assertEqual(
+            (rust / path).read_bytes().splitlines(),
+            [
+                b"refs/heads/topic refs/heads/work",
+                b"refs/tags/release-1 refs/tags/v1",
+            ],
+        )
+        deleted = [oid, b"0" * len(oid)]
+        rows = [row.split() for row in (python / path).read_bytes().splitlines()]
+        self.assertIn([*deleted, b"refs/heads/topic"], rows)
+        self.assertIn([*deleted, b"refs/tags/release-1"], rows)
+
+    def test_C4_replace_messages_contents_and_identities(self):
+        self.commit("old issue", {"data": b"old value\n"})
+        git(self.seed, "tag", "-a", "v1", "-m", "old annotation")
+        rules = self.root / "rules"
+        rules.write_bytes(b"old==>new\n")
+        mailmap = self.root / "mailmap"
+        mailmap.write_bytes(
+            b"Mapped <mapped@example.invalid> <audit@example.invalid>\n"
+        )
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(
+                repo,
+                "--replace-text",
+                rules,
+                "--replace-message",
+                rules,
+                "--mailmap",
+                mailmap,
+            )
+            self.assertEqual(git(repo, "show", "HEAD:data"), b"new value")
+            self.assertEqual(
+                git(repo, "log", "-1", "--format=%s %an %ce"),
+                b"new issue Mapped mapped@example.invalid",
+            )
+            self.assertEqual(
+                git(repo, "rev-parse", "v1^{}"), git(repo, "rev-parse", "HEAD")
+            )
+        self.assertEqual(
+            git(rust, "rev-parse", "HEAD"), git(python, "rev-parse", "HEAD")
+        )
+        # Only the annotated tag's identity differs. Check the entire tag.
+        before = b"tagger Audit <audit@example.invalid>"
+        after = b"tagger Mapped <mapped@example.invalid>"
+        tag = git(rust, "cat-file", "tag", "v1")
+        self.assertIn(before, tag)
+        self.assertTrue(tag.endswith(b"\n\nnew annotation"))
+        self.assertEqual(
+            tag.replace(before, after), git(python, "cat-file", "tag", "v1")
+        )
+
+    def test_C4_size_threshold_keeps_exact_limit(self):
+        self.commit("sizes", {"small": b"abc", "large": b"abcd"})
+        rust, python = self.pair()
+        self.rewrite(rust, "--max-blob-size", "3")
+        self.rewrite(python, "--strip-blobs-bigger-than", "3")
+        for repo in (rust, python):
+            self.assertEqual(git(repo, "ls-tree", "--name-only", "HEAD"), b"small")
+        self.assert_same_refs(rust, python)
+
+    def test_C5_commit_and_ref_map_formats(self):
+        old = self.commit("keep", {"src/file": b"data", "notes": b"omit"})
+        pruned = self.commit("notes", {"notes": b"changed"})
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(repo, "--path", "src/")
+            directory = repo / ".git/filter-repo"
+            rows = (directory / "commit-map").read_bytes().splitlines()
+            if repo == python:
+                self.assertEqual(rows.pop(0).split(), [b"old", b"new"])
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(
+                dict(row.split() for row in rows),
+                {
+                    old: git(repo, "rev-parse", "HEAD"),
+                    pruned: b"0" * len(pruned),
+                },
+            )
+        self.assert_same_refs(rust, python)
+        self.assertFalse((rust / ".git/filter-repo/ref-map").exists())
+        refs = (python / ".git/filter-repo/ref-map").read_bytes().splitlines()
+        self.assertEqual(refs[0].split(), [b"old", b"new", b"ref"])
+        self.assertIn(
+            [pruned, git(python, "rev-parse", "HEAD"), b"refs/heads/main"],
+            [row.split() for row in refs[1:]],
+        )
+
+    def test_C6_sensitive_without_fetch(self):
+        self.commit("input", {"remove": b"test", "keep": b"ok"})
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(
+                repo,
+                "--sensitive-data-removal",
+                "--no-fetch",
+                "--path",
+                "remove",
+                "--invert-paths",
+            )
+            self.assertEqual(changes(repo, "remove"), 0)
+            self.assertEqual(git(repo, "remote"), b"origin")
+            self.assertEqual(git(repo, "show", "HEAD:keep"), b"ok")
+        self.assert_same_refs(rust, python)
+
+    def test_C6_repeat_and_marker_interoperability(self):
+        first = self.commit("input", {"first/file": b"content"})
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(repo, "--path-rename", "first/:second/")
+            second = git(repo, "rev-parse", "HEAD")
+            self.rewrite(repo, "--path-rename", "second/:third/")
+            self.assertEqual(git(repo, "show", "HEAD:third/file"), b"content")
+            rows = (repo / ".git/filter-repo/commit-map").read_bytes().splitlines()
+            expected = second if repo == rust else first
+            entries = rows if repo == rust else rows[1:]
+            self.assertEqual(
+                [row.split() for row in entries],
+                [[expected, git(repo, "rev-parse", "HEAD")]],
+            )
+        self.assert_same_refs(rust, python)
+        marker = ".git/filter-repo/already_ran"
+        self.assertTrue((rust / marker).read_bytes().strip().isdigit())
+        prior = (python / marker).read_bytes()
+        self.assertFalse(prior.strip().isdigit())
+        before = snapshot(python)
+        out = invoke(python, self.tools["rust"], "--dry-run", "--path", "third/")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(b"Invalid already_ran marker", out.stderr)
+        self.assertEqual(snapshot(python), before)
+        self.assertEqual((python / marker).read_bytes(), prior)
+
+    def test_C6_selected_branch_preserves_unselected_history(self):
+        old = self.commit("tip", {"drop": b"historical", "keep": b"ok"})
+        git(self.seed, "branch", "untouched")
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(
+                repo, "--path", "drop", "--invert-paths", "--refs", "refs/heads/main"
+            )
+            self.assertEqual(git(repo, "ls-tree", "--name-only", "main"), b"keep")
+            self.assertEqual(git(repo, "rev-parse", "origin/untouched"), old)
+            self.assertEqual(git(repo, "show", "origin/untouched:drop"), b"historical")
+            self.assertEqual(git(repo, "remote"), b"origin")
+        self.assert_same_refs(rust, python)
+
+    def check_strip_ids(self, width):
+        self.commit("input", {"keep": b"ok", "drop": b"large"})
+        oid = git(self.seed, "rev-parse", "HEAD:drop")
+        self.assertEqual(len(oid), width)
+        rules = self.root / "ids"
+        rules.write_bytes(oid + b"\n")
+        rust, python = self.pair()
+        for repo in (rust, python):
+            if repo == python and width == 64:
+                # Pin this specific upstream 2.47.0 failure. A different
+                # exception, or newly supported SHA-256, warrants a review.
+                before = snapshot(repo)
+                self.assertEqual(git(repo, "remote"), b"origin")
+                out = invoke(
+                    repo, self.tools["python"], "--strip-blobs-with-ids", rules
+                )
+                self.assertEqual(out.returncode, 1)
+                self.assertRegex(
+                    out.stderr,
+                    rb"ValueError: invalid literal for int\(\) with base 10: b'[0-9a-f]{64}'",
+                )
+                self.assertEqual(
+                    git(repo, "rev-parse", "HEAD"), git(self.seed, "rev-parse", "HEAD")
+                )
+                self.assertEqual(snapshot(repo)[1:4], before[1:4])
+                self.assertEqual(git(repo, "remote"), b"")
+                self.assertFalse((repo / ".git/filter-repo/already_ran").exists())
+                git(repo, "fsck", "--full", "--no-dangling")
+                continue
+            self.rewrite(repo, "--strip-blobs-with-ids", rules)
+            self.assertEqual(git(repo, "ls-tree", "--name-only", "HEAD"), b"keep")
+            self.assertEqual(len(git(repo, "rev-parse", "HEAD")), width)
+        if width == 40:
+            self.assert_same_refs(rust, python)
+
+    def test_C7_sha1_object_ids(self):
+        self.check_strip_ids(40)
+
+    def test_C7_sha256_object_ids(self):
+        self.seed = self.root / "sha256"
+        git(self.root, "init", "-q", "--object-format=sha256", "-b", "main", self.seed)
+        self.check_strip_ids(64)
+
+    def test_C8_distinct_source_and_target(self):
+        self.commit("input", {"old/file": b"content"})
+        before = snapshot(self.seed)
+        rust, python = self.root / "rust", self.root / "python"
+        for repo in (rust, python):
+            git(self.root, "init", "--bare", "-q", "-b", "main", repo)
+            self.rewrite(
+                repo,
+                "--source",
+                self.seed,
+                "--target",
+                repo,
+                "--path-rename",
+                "old/:new/",
+            )
+            self.assertEqual(snapshot(self.seed), before)
+            self.assertFalse((self.seed / ".git/filter-repo").exists())
+            self.assertTrue((repo / "filter-repo/commit-map").is_file())
+            self.assertEqual(git(repo, "show", "HEAD:new/file"), b"content")
+            self.assertEqual(changes(repo, "old/file"), 0)
+        self.assert_same_refs(rust, python)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rust", type=Path, required=True, help="built filter-repo-rs executable")
-    parser.add_argument("--reference", type=Path, default=shutil.which("git-filter-repo"),
-                        help="upstream git-filter-repo executable")
-    parser.add_argument("--group", help="run just one group, e.g. C1")
+    parser.add_argument(
+        "--rust", type=Path, required=True, help="built filter-repo-rs executable"
+    )
+    parser.add_argument(
+        "--reference",
+        type=Path,
+        default=shutil.which("git-filter-repo"),
+        help="upstream git-filter-repo executable",
+    )
+    parser.add_argument(
+        "--group", choices=[f"C{i}" for i in range(1, 9)], help="run one group"
+    )
     args = parser.parse_args()
     if not args.reference:
         parser.error("install git-filter-repo or supply --reference")
-    Compatibility.tools = {"rust": args.rust.resolve(), "python": args.reference.resolve()}
+    Compatibility.tools = {
+        "rust": args.rust.resolve(),
+        "python": args.reference.resolve(),
+    }
     with workspace() as root:
         print(git(root, "--version").decode(), flush=True)
         for name, exe in Compatibility.tools.items():

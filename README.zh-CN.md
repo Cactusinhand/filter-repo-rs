@@ -17,6 +17,8 @@
 | 统一作者/提交者身份信息 | `filter-repo-rs --mailmap .mailmap`                     |
 | 分析仓库健康度          | `filter-repo-rs --analyze`                              |
 
+从 Python git-filter-repo 迁移时，请先查看[兼容性实测矩阵](docs/compatibility.md#zh-cn)，再复用路径规则、mailmap 或读取映射的脚本。
+
 ## 在脚本中预演
 
 从 **1.1.0** 起，可以先检查哪些文件变更会命中，再决定是否改写。升级前请留意，1.0.5 的预演可能覆盖正式映射，报告旁也可能留有原始历史导出。请在一次性完整克隆中使用新版本。

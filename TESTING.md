@@ -66,7 +66,7 @@ python3 -B scripts/test_release_scripts.py
 
 # Optional comparison with upstream git-filter-repo in fresh local clones
 cargo build --locked --release -p filter-repo-rs
-python3 -B scripts/test_compatibility.py --rust target/release/filter-repo-rs --group C1
+python3 -B scripts/test_compatibility.py --rust target/release/filter-repo-rs
 
 # Memory/stress suite (stable mode)
 cargo test -p filter-repo-rs --test memory -- --test-threads=1
@@ -97,9 +97,9 @@ also check that callers cannot mutate or reuse a validated plan.
 
 The compatibility tests require Python 3.10+ and a trusted installation of
 upstream `git-filter-repo` (reference version 2.47.0). Supply `--reference PATH`
-to select a specific executable. No existing repository is accepted as test input.
-The path tests compare dry runs with actual history, including names missing
-from the final tree. They assert the documented prefix difference explicitly.
+to select a specific executable or `--group C1` to run only the path cases.
+No existing repository is accepted as test input. The [compatibility matrix](docs/compatibility.md)
+records expected differences. Review changed outcomes before updating expectations.
 
 If offline package verification resolves an older registry copy of the same
 core version, retry `cargo package --workspace --locked` with an isolated
