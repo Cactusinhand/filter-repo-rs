@@ -653,7 +653,9 @@ fn detect_refuses_links_and_publishes_a_private_draft_once() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let repo = init_repo();
     let path = repo.join("detected-secrets.txt");
-    let outside = tempfile::tempdir().unwrap();
+    // Hard links require the same filesystem, even when TMPDIR is a
+    // separate mount. Keep the sentinel outside the repository.
+    let outside = tempfile::tempdir_in(repo.parent().unwrap()).unwrap();
     let other = outside.path().join("unrelated");
     let detect = || {
         cli_command()
