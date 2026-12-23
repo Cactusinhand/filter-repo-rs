@@ -202,7 +202,7 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
                 | "detection_output"
                 | "preview"
                 | "rewrite_output"
-                | "sanity/already_ran"
+                | "preflight_output"
                 | "sanity/debug"
         );
         match (accepts_options, presents_output) {
@@ -250,6 +250,18 @@ fn options_and_execution_do_not_share_transport_or_rule_loading() {
     let previous_results =
         Regex::new(r"\b(?:PreviousMap|ShortHashMapper|snapshot_previous_map|artifacts)\b").unwrap();
     assert_boundary("rules", &[&previous_results]);
+}
+
+#[test]
+fn observing_git_and_reading_markers_require_no_terminal() {
+    let ui = Regex::new(concat!(
+        r"\b(?:DebugOutputManager|Interaction|preflight_output|IsTerminal|prompt_user_for_old_run)\b",
+        r"|\b(?:stdin|stdout|stderr)\s*\(|\b(?:e?print(?:ln)?|dbg)\s*!",
+    ))
+    .unwrap();
+    for module in ["sanity/repository", "sanity/already_ran"] {
+        assert_boundary(module, &[&ui]);
+    }
 }
 
 #[test]

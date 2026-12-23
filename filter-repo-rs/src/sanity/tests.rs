@@ -14,14 +14,12 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 fn check_git_dir_structure_with_context(ctx: &SanityCheckContext) -> Result<(), SanityCheckError> {
-    let debug = DebugOutputManager::new(false);
-    let repo = GitRepository::new(&ctx.repo_path, &debug, crate::Interaction::Silent);
+    let repo = GitRepository::new(&ctx.repo_path);
     checks::structure(ctx.is_bare, repo.layout_mismatch(ctx.is_bare)?)
 }
 
 fn check_reflog_entries_with_context(ctx: &SanityCheckContext) -> Result<(), SanityCheckError> {
-    let debug = DebugOutputManager::new(false);
-    let repo = GitRepository::new(&ctx.repo_path, &debug, crate::Interaction::Silent);
+    let repo = GitRepository::new(&ctx.repo_path);
     checks::reflogs(repo.reflogs()?)
 }
 
@@ -279,6 +277,42 @@ fn test_already_ran_checker_old_file() -> io::Result<()> {
 }
 
 #[test]
+fn an_old_marker_needs_explicit_confirmation_only_for_writes() -> io::Result<()> {
+    let _: fn(&AlreadyRanChecker, u64) -> io::Result<bool> =
+        AlreadyRanChecker::prompt_user_for_old_run;
+    let temp_repo = create_test_repo()?;
+    let dir = temp_repo.path();
+    let checker = AlreadyRanChecker::new(dir)?;
+    fs::create_dir_all(checker.ran_file.parent().unwrap())?;
+    fs::write(&checker.ran_file, "1")?;
+
+    let silent = GitRepository::new(dir);
+    assert!(matches!(
+        silent.check_marker(false),
+        Err(SanityCheckError::AlreadyRan {
+            user_confirmed: false,
+            ..
+        })
+    ));
+    let confirmations = std::cell::Cell::new(0);
+    let confirm = |hours| {
+        assert!(hours >= 24);
+        confirmations.set(confirmations.get() + 1);
+        Ok(true)
+    };
+    let interactive = GitRepository::new(dir).with_callbacks(&|_| {}, &confirm);
+    assert!(interactive.check_marker(true).is_ok());
+    assert_eq!(confirmations.get(), 0);
+    assert!(interactive.check_marker(false).is_ok());
+    assert_eq!(confirmations.get(), 1);
+    let failed = GitRepository::new(dir)
+        .with_callbacks(&|_| {}, &|_| Err(io::Error::other("confirmation failed")));
+    assert!(failed.check_marker(false).is_err());
+    assert_eq!(fs::read(checker.ran_file)?, b"1");
+    Ok(())
+}
+
+#[test]
 fn test_dry_run_skips_old_marker_confirmation() -> io::Result<()> {
     let temp_repo = create_test_repo()?;
 
@@ -287,7 +321,9 @@ fn test_dry_run_skips_old_marker_confirmation() -> io::Result<()> {
     fs::create_dir_all(checker.ran_file.parent().unwrap())?;
     fs::write(&checker.ran_file, "1")?;
 
-    let result = check_already_ran_detection(temp_repo.path(), true, crate::Interaction::Silent);
+    let result = check_already_ran_detection(temp_repo.path(), true, |_| {
+        panic!("preview must not prompt")
+    });
     assert!(result.is_ok());
     assert_eq!(fs::read(&checker.ran_file)?, b"1");
 
@@ -298,7 +334,7 @@ fn test_dry_run_skips_old_marker_confirmation() -> io::Result<()> {
 fn test_already_ran_detection_fresh_repo() -> io::Result<()> {
     let temp_repo = create_test_repo()?;
 
-    let result = check_already_ran_detection(temp_repo.path(), false, crate::Interaction::Silent);
+    let result = check_already_ran_detection(temp_repo.path(), false, |_| panic!("no old marker"));
     assert!(result.is_ok());
 
     assert!(!temp_repo.path().join(".git/filter-repo").exists());
@@ -393,7 +429,7 @@ fn test_already_ran_detection_recent_run() -> io::Result<()> {
     checker.mark_as_ran()?;
 
     // Should succeed without prompting
-    let result = check_already_ran_detection(temp_repo.path(), false, crate::Interaction::Silent);
+    let result = check_already_ran_detection(temp_repo.path(), false, |_| panic!("no old marker"));
     assert!(result.is_ok());
 
     Ok(())

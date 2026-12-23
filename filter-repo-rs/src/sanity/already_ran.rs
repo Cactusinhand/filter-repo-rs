@@ -1,10 +1,10 @@
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SanityCheckError;
-use crate::{fileutil, gitutil, Interaction};
+use crate::{fileutil, gitutil};
 
 #[derive(Debug, PartialEq)]
 pub enum AlreadyRanState {
@@ -100,24 +100,6 @@ impl AlreadyRanChecker {
         Ok(())
     }
 
-    pub fn prompt_user_for_old_run(&self, age_hours: u64) -> io::Result<bool> {
-        // Never interpret a pipeline's data as permission to rewrite history.
-        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-            return Ok(false);
-        }
-        eprintln!(
-            "Filter-repo-rs was previously run on this repository {} hours ago.",
-            age_hours
-        );
-        eprintln!("The repository may be in an intermediate state.");
-        eprint!("Do you want to continue with the existing state? [y/N]: ");
-        io::stderr().flush()?;
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        let response = input.trim().to_lowercase();
-        Ok(matches!(response.as_str(), "y" | "yes"))
-    }
-
     pub fn marker_file_exists(&self) -> bool {
         self.ran_file.exists()
     }
@@ -126,14 +108,11 @@ impl AlreadyRanChecker {
 pub(super) fn check_already_ran_detection(
     repo_path: &Path,
     dry_run: bool,
-    interaction: Interaction,
+    confirm: impl FnOnce(u64) -> io::Result<bool>,
 ) -> Result<(), SanityCheckError> {
     let checker = AlreadyRanChecker::new(repo_path)?;
     if let AlreadyRanState::OldRan { age_hours } = checker.check_already_ran()? {
-        if !dry_run
-            && (interaction == Interaction::Silent
-                || !checker.prompt_user_for_old_run(age_hours)?)
-        {
+        if !dry_run && !confirm(age_hours)? {
             return Err(SanityCheckError::AlreadyRan {
                 ran_file: checker.ran_file,
                 age_hours,

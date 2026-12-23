@@ -2,6 +2,7 @@
 use std::time::{Duration, Instant};
 
 use super::preflight::{Check, Event};
+use super::repository::{ContextSummary, Observation};
 use super::{GitCommandError, SanityCheckContext, SanityCheckError};
 
 pub struct DebugOutputManager {
@@ -18,6 +19,10 @@ impl DebugOutputManager {
     }
 
     pub fn log_context_creation(&self, context: &SanityCheckContext) {
+        self.context_summary(context.into());
+    }
+
+    fn context_summary(&self, context: ContextSummary<'_>) {
         if !self.enabled {
             return;
         }
@@ -35,21 +40,21 @@ impl DebugOutputManager {
         eprintln!(
             "[DEBUG] [{:>8.2}ms]   References found: {}",
             elapsed.as_secs_f64() * 1000.0,
-            context.refs.len()
+            context.ref_count
         );
-        if !context.replace_refs.is_empty() {
+        if context.replace_ref_count != 0 {
             eprintln!(
                 "[DEBUG] [{:>8.2}ms]   Replace references: {}",
                 elapsed.as_secs_f64() * 1000.0,
-                context.replace_refs.len()
+                context.replace_ref_count
             );
         }
         eprintln!(
             "[DEBUG] [{:>8.2}ms]   Case-insensitive filesystem: {}",
             elapsed.as_secs_f64() * 1000.0,
-            context.config.ignore_case
+            context.ignore_case
         );
-        if context.config.precompose_unicode {
+        if context.precompose_unicode {
             eprintln!(
                 "[DEBUG] [{:>8.2}ms]   Unicode precomposition enabled",
                 elapsed.as_secs_f64() * 1000.0
@@ -63,22 +68,39 @@ impl DebugOutputManager {
         duration: Duration,
         result: &Result<String, GitCommandError>,
     ) {
+        self.command_status(
+            args.first().copied().unwrap_or(""),
+            duration,
+            result.is_ok(),
+        );
+    }
+
+    pub(super) fn observe_repository(&self, observation: Observation<'_>) {
+        match observation {
+            Observation::Context(context) => self.context_summary(context),
+            Observation::Command {
+                name,
+                duration,
+                succeeded,
+            } => {
+                self.command_status(name, duration, succeeded);
+            }
+        }
+    }
+
+    fn command_status(&self, name: &str, duration: Duration, succeeded: bool) {
         if !self.enabled {
             return;
         }
         let elapsed = self.start_time.elapsed();
         // Command output and arguments may contain paths or credentials.
-        let status = if result.is_ok() {
-            "succeeded"
-        } else {
-            "failed"
-        };
+        let status = if succeeded { "succeeded" } else { "failed" };
         eprintln!(
             "[DEBUG] [{:>8.2}ms] Git command {} in {:>6.2}ms: git {}",
             elapsed.as_secs_f64() * 1000.0,
             status,
             duration.as_secs_f64() * 1000.0,
-            args.first().unwrap_or(&""),
+            name,
         );
     }
 

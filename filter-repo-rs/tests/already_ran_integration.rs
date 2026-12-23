@@ -239,6 +239,8 @@ fn preflight_debug_messages_use_stderr_without_origin_url() -> Result<(), Filter
     assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("[DEBUG]"), "{stderr}");
+    assert!(stderr.contains("References found:"), "{stderr}");
+    assert!(stderr.contains("git count-objects"), "{stderr}");
     assert!(!stderr.contains("private-test-remote"));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("[DEBUG]"));

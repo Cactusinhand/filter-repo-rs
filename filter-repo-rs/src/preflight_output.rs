@@ -1,10 +1,29 @@
 //! Human diagnostics for preflight failures. Keep formatting available through
 //! the public error's Display implementation, outside the error model.
 use std::fmt;
+use std::io::{self, IsTerminal, Write};
 
 use colored::{ColoredString, Colorize};
 
 use crate::preflight_error::{ConflictType, SanityCheckError};
+
+pub(crate) fn confirm_old_run(age_hours: u64) -> io::Result<bool> {
+    // Never interpret a pipeline's data as permission to rewrite history.
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Ok(false);
+    }
+    eprintln!(
+        "Filter-repo-rs was previously run on this repository {} hours ago.",
+        age_hours
+    );
+    eprintln!("The repository may be in an intermediate state.");
+    eprint!("Do you want to continue with the existing state? [y/N]: ");
+    io::stderr().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    let response = input.trim().to_lowercase();
+    Ok(matches!(response.as_str(), "y" | "yes"))
+}
 
 fn highlight_flag(s: &str) -> ColoredString {
     s.yellow().bold()

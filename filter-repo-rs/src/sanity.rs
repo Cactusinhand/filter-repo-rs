@@ -66,6 +66,13 @@ pub use debug::DebugOutputManager;
 pub(crate) use preflight::PreflightPlan;
 pub use sensitive::SensitiveModeValidator;
 
+impl AlreadyRanChecker {
+    /// Explicit terminal prompt retained for existing callers.
+    pub fn prompt_user_for_old_run(&self, age_hours: u64) -> std::io::Result<bool> {
+        crate::preflight_output::confirm_old_run(age_hours)
+    }
+}
+
 /// Context structure to hold repository state and configuration for sanity checks
 ///
 /// This holds the configuration and refs read together during a full check.
@@ -166,7 +173,14 @@ pub(crate) fn check(
 ) -> Result<(), SanityCheckError> {
     let start = Instant::now();
     let debug = DebugOutputManager::new(debug_mode && interaction == Interaction::Terminal);
-    let repo = repository::GitRepository::new(target, &debug, interaction);
+    let observe = |event: repository::Observation<'_>| debug.observe_repository(event);
+    let repo = repository::GitRepository::new(target);
+    let repo = match interaction {
+        Interaction::Silent => repo,
+        Interaction::Terminal => {
+            repo.with_callbacks(&observe, &crate::preflight_output::confirm_old_run)
+        }
+    };
     let count = preflight::run(plan, &repo, |event| debug.observe(event))?;
     if count > 0 {
         debug.log_preflight_summary(start.elapsed(), count);
@@ -178,8 +192,7 @@ pub(crate) fn check(
 /// index and tracked worktree once more before moving the branch.
 pub(crate) fn recheck_worktree(target: &Path) -> std::io::Result<()> {
     use preflight::Repository;
-    let debug = DebugOutputManager::new(false);
-    let repo = repository::GitRepository::new(target, &debug, Interaction::Silent);
+    let repo = repository::GitRepository::new(target);
     if !repo.is_bare()? {
         repo.worktree()?.validate().map_err(|_| {
             std::io::Error::other("tracked files or the index changed during rewrite")

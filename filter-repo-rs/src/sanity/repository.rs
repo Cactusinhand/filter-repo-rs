@@ -4,16 +4,14 @@ mod reflogs;
 
 use std::io;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::already_ran::check_already_ran_detection;
 use super::checks::{RepositorySnapshot, Worktree};
 use super::preflight::Repository;
-use super::{
-    DebugOutputManager, GitCommandError, GitCommandExecutor, SanityCheckContext, SanityCheckError,
-};
+use super::{GitCommandError, GitCommandExecutor, SanityCheckContext, SanityCheckError};
 use crate::git_config::GitConfig;
-use crate::{gitutil, Interaction};
+use crate::gitutil;
 use filter_repo_core::object_id::ObjectFormat;
 
 impl SanityCheckContext {
@@ -88,21 +86,64 @@ impl From<SanityCheckContext> for RepositorySnapshot {
     }
 }
 
+/// Diagnostics need the repository path, counts and flags. Never forward
+/// remote URLs, ref names, raw arguments or command output.
+pub(super) struct ContextSummary<'a> {
+    pub repo_path: &'a Path,
+    pub is_bare: bool,
+    pub ref_count: usize,
+    pub replace_ref_count: usize,
+    pub ignore_case: bool,
+    pub precompose_unicode: bool,
+}
+
+impl<'a> From<&'a SanityCheckContext> for ContextSummary<'a> {
+    fn from(ctx: &'a SanityCheckContext) -> Self {
+        Self {
+            repo_path: &ctx.repo_path,
+            is_bare: ctx.is_bare,
+            ref_count: ctx.refs.len(),
+            replace_ref_count: ctx.replace_refs.len(),
+            ignore_case: ctx.config.ignore_case,
+            precompose_unicode: ctx.config.precompose_unicode,
+        }
+    }
+}
+
+pub(super) enum Observation<'a> {
+    Context(ContextSummary<'a>),
+    Command {
+        name: &'static str,
+        duration: Duration,
+        succeeded: bool,
+    },
+}
+
 pub(super) struct GitRepository<'a> {
     dir: &'a Path,
-    debug: &'a DebugOutputManager,
     executor: GitCommandExecutor,
-    interaction: Interaction,
+    observe: &'a dyn Fn(Observation<'_>),
+    confirm: &'a dyn Fn(u64) -> io::Result<bool>,
 }
 
 impl<'a> GitRepository<'a> {
-    pub fn new(dir: &'a Path, debug: &'a DebugOutputManager, interaction: Interaction) -> Self {
+    pub fn new(dir: &'a Path) -> Self {
         Self {
             dir,
-            debug,
             executor: GitCommandExecutor::new(dir),
-            interaction,
+            observe: &|_| {},
+            confirm: &|_| Ok(false),
         }
+    }
+
+    pub fn with_callbacks(
+        mut self,
+        observe: &'a dyn Fn(Observation<'_>),
+        confirm: &'a dyn Fn(u64) -> io::Result<bool>,
+    ) -> Self {
+        self.observe = observe;
+        self.confirm = confirm;
+        self
     }
 
     fn dirty(&self, args: &[&str], kind: &str) -> io::Result<bool> {
@@ -128,7 +169,7 @@ fn query_error(operation: &str, error: GitCommandError) -> io::Error {
 
 impl Repository for GitRepository<'_> {
     fn check_marker(&self, preview: bool) -> Result<(), SanityCheckError> {
-        check_already_ran_detection(self.dir, preview, self.interaction)
+        check_already_ran_detection(self.dir, preview, self.confirm)
     }
 
     fn verify_repository(&self) -> io::Result<()> {
@@ -154,7 +195,7 @@ impl Repository for GitRepository<'_> {
 
     fn snapshot(&self) -> io::Result<RepositorySnapshot> {
         let ctx = SanityCheckContext::new(self.dir)?;
-        self.debug.log_context_creation(&ctx);
+        (self.observe)(Observation::Context((&ctx).into()));
         Ok(ctx.into())
     }
 
@@ -184,7 +225,11 @@ impl Repository for GitRepository<'_> {
         let args = ["count-objects", "-v"];
         let start = Instant::now();
         let result = self.executor.run_command(&args);
-        self.debug.log_git_command(&args, start.elapsed(), &result);
+        (self.observe)(Observation::Command {
+            name: args[0],
+            duration: start.elapsed(),
+            succeeded: result.is_ok(),
+        });
         let output = result.map_err(|e| query_error("count objects", e))?;
         let count = |prefix: &str| {
             let mut values = output.lines().filter_map(|line| line.strip_prefix(prefix));
