@@ -17,7 +17,7 @@ fn assert_boundary(module: &str, forbidden: &[&Regex]) {
             continue;
         }
         if pending_test_module {
-            if trimmed.starts_with("mod tests") {
+            if trimmed == "mod tests {" {
                 in_test_module = true;
                 continue;
             }
@@ -87,81 +87,52 @@ fn preflight_errors_and_rules_are_independent_of_adapters() {
 #[test]
 fn rewrite_adapters_receive_only_their_own_inputs() {
     let cli = Regex::new(r"\b(?:Options|opts|parse_args|to_rewrite_plan)\b").unwrap();
-    for module in [
-        "backup",
-        "migrate",
-        "migrate/staging",
-        "path_guard",
-        "ref_guard",
-        "import",
-        "import_marks",
-        "oid",
-        "publication",
-        "inventory",
-        "artifacts/maps",
-        "artifacts/publication",
-        "git_reader/headers",
-        "git_reader/change_ids",
-        "git_reader/metadata_pack",
-        "sanity/repository/reflogs",
-        "pipes",
-        "plan",
-        "signatures",
-        "rewrite",
-        "rules",
-        "git_session",
-        "git_objects",
-        "fileutil",
-        "artifacts/layout",
-        "report_files",
-        "git_refs",
-        "git_cleanup",
-        "artifacts",
-        "message",
-        "strip_ids",
-        "reports",
-    ] {
-        assert_boundary(module, &[&cli]);
-    }
     let terminal = Regex::new(r"\b(?:e?print(?:ln)?|dbg)\s*!").unwrap();
     for module in [
-        "backup",
-        "migrate",
-        "migrate/staging",
-        "path_guard",
-        "ref_guard",
-        "import",
-        "import_marks",
-        "oid",
-        "publication",
-        "inventory",
+        "artifacts",
+        "artifacts/layout",
         "artifacts/maps",
         "artifacts/publication",
-        "git_reader/headers",
+        "backup",
+        "fileutil",
+        "git_cleanup",
+        "git_config",
+        "git_inspect",
+        "git_objects",
+        "git_reader",
         "git_reader/change_ids",
+        "git_reader/headers",
         "git_reader/metadata_pack",
-        "sanity/repository/reflogs",
+        "git_refs",
+        "git_session",
+        "gitutil",
+        "import",
+        "import_marks",
+        "inventory",
+        "message",
+        "migrate",
+        "migrate/staging",
+        "oid",
+        "path_guard",
         "pipes",
         "plan",
-        "signatures",
-        "git_session",
-        "rewrite",
-        "fileutil",
-        "artifacts/layout",
+        "plan/prepare",
+        "publication",
+        "ref_guard",
         "report_files",
-        "rules",
-        "git_cleanup",
-        "lib",
-        "git_objects",
-        "artifacts",
-        "message",
         "reports",
+        "rewrite",
+        "rules",
+        "sanity/repository/reflogs",
+        "signatures",
+        "strip_ids",
     ] {
-        assert_boundary(module, &[&terminal]);
+        assert_boundary(module, &[&cli, &terminal]);
     }
+    assert_boundary("lib", &[&terminal]);
     let legacy =
         Regex::new(r"\b(?:crate|super)\s*::\s*(?:compat|message|commit|filechange)\b").unwrap();
-    for module in ["rewrite", "rules"] {
+    for module in ["rewrite", "rules", "plan/prepare"] {
         assert_boundary(module, &[&legacy]);
     }
     let operations = Regex::new(
@@ -169,6 +140,48 @@ fn rewrite_adapters_receive_only_their_own_inputs() {
     )
     .unwrap();
     assert_boundary("lib", &[&operations]);
+}
+
+#[test]
+fn public_plan_only_exposes_immutable_inspection() {
+    let adapters = Regex::new(concat!(
+        r"\b(?:gitutil|GitCapabilities|GitSettings|pipes|sanity|PreflightPlan|RuleFiles|rules|",
+        r"StripShaLookup|strip_ids|load_policies|absolute|DerefMut|AsMut|fs|File|Command)\b",
+    ))
+    .unwrap();
+    assert_boundary("plan", &[&adapters]);
+}
+
+#[test]
+fn options_and_execution_do_not_share_transport_or_rule_loading() {
+    let transport =
+        Regex::new(r"\b(?:pipes|GitSettings|GitHistory|GitRewriteSession|load_policies)\b")
+            .unwrap();
+    assert_boundary("opts", &[&transport]);
+    let execution = Regex::new(r"\b(?:pipes|GitSettings|GitHistory|GitRewriteSession|GitRefs|git_dir|object_format|artifacts|backup|snapshot_previous_map)\b").unwrap();
+    assert_boundary("plan/prepare", &[&execution]);
+    let reload = Regex::new(
+        r"\b(?:rules|RuleFiles|load_policies|new_with_policies_prepared|validated_rewrite_plan)\b",
+    )
+    .unwrap();
+    assert_boundary("rewrite", &[&reload]);
+    let previous_results =
+        Regex::new(r"\b(?:PreviousMap|ShortHashMapper|snapshot_previous_map|artifacts)\b").unwrap();
+    assert_boundary("rules", &[&previous_results]);
+}
+
+#[test]
+fn preflight_input_binding_is_independent_of_compatibility_options() {
+    let compatibility = Regex::new(
+        r"\b(?:Options|opts|SensitiveModeValidator|GitRepository|Command|fs|File|Interaction)\b",
+    )
+    .unwrap();
+    let facade_implementation =
+        Regex::new(r"\bimpl\s+(?:PreflightPlan|SensitiveInputs)\b").unwrap();
+    for module in ["sanity", "sanity/sensitive"] {
+        assert_boundary(module, &[&facade_implementation]);
+    }
+    assert_boundary("sanity/inputs", &[&compatibility]);
 }
 
 #[test]
@@ -181,6 +194,7 @@ fn executable_plans_and_the_rewrite_engine_have_no_terminal_access() {
     .unwrap();
     for module in [
         "plan",
+        "plan/prepare",
         "rewrite",
         "rules",
         "git_session",
@@ -192,7 +206,7 @@ fn executable_plans_and_the_rewrite_engine_have_no_terminal_access() {
     }
     let processes =
         Regex::new(r"\b(?:Command|Stdio|Child|GitHistory|probe_git_capabilities)\b").unwrap();
-    for module in ["plan", "rules", "strip_ids"] {
+    for module in ["plan", "plan/prepare", "rules", "strip_ids"] {
         assert_boundary(module, &[&processes]);
     }
 }

@@ -1,4 +1,4 @@
-//! Composition root for the real repository and external rewrite rules.
+//! Bind the validated plan to the live repository and its adapters.
 use std::cell::OnceCell;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,10 +9,9 @@ use crate::git_refs::GitRefs;
 use crate::gitutil::{common_directory, git_dir, object_format};
 use crate::import::Import;
 use crate::inventory::Inventory;
-use crate::pipes::{self, GitHistory};
+use crate::pipes::{self, GitHistory, GitSettings};
 use crate::publication::{PublicationGuard, TargetSnapshot};
 use crate::report_files::FileReports;
-use crate::rules::snapshot_previous_map;
 use crate::strip_ids::StripShaLookup;
 use crate::RewriteResult;
 use crate::{
@@ -36,7 +35,13 @@ struct PreparedRewrite<'a> {
 }
 
 fn prepare(plan: &ValidatedRewritePlan) -> io::Result<PreparedRewrite<'_>> {
-    let git = plan.git();
+    let inputs = plan.inputs();
+    let git = GitSettings {
+        source: plan.source(),
+        target: plan.target(),
+        caps: &inputs.caps,
+        stream_override: inputs.stream_override.as_deref(),
+    };
     let target_git_dir = git_dir(git.target)
         .map_err(|e| io::Error::other(format!("Target {:?} is not a git repo: {e}", git.target)))?;
     let debug_dir = artifacts::directory(&target_git_dir, plan.safety_policy.dry_run);
@@ -55,16 +60,16 @@ fn prepare(plan: &ValidatedRewritePlan) -> io::Result<PreparedRewrite<'_>> {
     // their historical behavior, including ID-only size and strip filters.
     let output = &plan.output_policy;
     let wants_payloads = output.write_report || output.write_report_json || output.dump_streams;
-    let filters_by_id = plan.blob_policy.max_size.is_some() || plan.strip_ids.is_some();
+    let filters_by_id = plan.blob_policy.max_size.is_some() || inputs.strip_ids.is_some();
     let mut export = plan.export.clone();
-    export.no_data |= same_repo && !plan.text_requested && (!wants_payloads || filters_by_id);
+    export.no_data |= same_repo && !inputs.text_requested && (!wants_payloads || filters_by_id);
 
     // A failed input or capability check must not create a backup, fetch
     // into the current branch or migrate the source's remote-tracking refs.
-    if let Some(ids) = &plan.strip_ids {
+    if let Some(ids) = &inputs.strip_ids {
         ids.validate_format(format)?;
     }
-    let previous_map = snapshot_previous_map(&debug_dir)?;
+    let previous_map = artifacts::snapshot_previous_map(&debug_dir)?;
     let history = GitHistory::prepare(git, &export, &plan.scope.refs, &plan.output_policy)?
         .with_pack_defaults(same_repo);
     let original = if plan.safety_policy.dry_run {
@@ -89,10 +94,10 @@ pub(crate) fn run(
     emit: EventSink<'_>,
 ) -> FilterRepoResult<RewriteResult> {
     crate::gitutil::require_repository_environment().at(Stage::Prepare)?;
-    let git = plan.git();
+    let inputs = plan.inputs();
     sanity::check(
-        &plan.preflight,
-        git.target,
+        &inputs.preflight,
+        plan.target(),
         plan.output_policy.debug_mode,
         interaction,
     )?;
@@ -106,27 +111,16 @@ pub(crate) fn run(
         original,
     } = prepare(plan).at(Stage::Prepare)?;
     let empty = StripShaLookup::empty();
-    let strip_ids = plan.strip_ids.as_ref().unwrap_or(&empty);
-    let repo = Repository {
-        journal: RecoveryJournal::new(&debug_dir),
-        verified: OnceCell::new(),
-        plan,
-        staged: OnceCell::new(),
-        same_repo,
-        source: git.source,
-        target: git.target,
-        backup_path: plan.backup_path.as_deref(),
-        saved_backup: OnceCell::new(),
-        interaction,
-    };
+    let strip_ids = inputs.strip_ids.as_ref().unwrap_or(&empty);
+    let repo = Repository::new(plan, &debug_dir, same_repo, interaction);
     let result = application::run_with_context(plan, &repo, emit, |context, events| {
         let plan = context.plan();
         let artifacts = Artifacts::prepare(&debug_dir, plan.safety_policy.dry_run, format)
             .at(Stage::Prepare)?;
         let staged = repo.staged.get();
-        let source = staged.map_or(git.source, |s| s.path());
+        let source = staged.map_or(repo.source, |s| s.path());
         let shared = same_repo && !staged.is_some_and(migrate::FetchedRefs::fetched);
-        let inventory = git
+        let inventory = inputs
             .stream_override
             .is_none()
             .then(|| Inventory::read(source, plan, shared))
@@ -156,7 +150,7 @@ pub(crate) fn run(
                 format,
                 inventory.as_ref(),
             );
-        let live = GitRefs(git.target);
+        let live = GitRefs(repo.target);
         let refs: &dyn filter_repo_core::ports::RefStore = match &import {
             Some(staged) => staged,
             None => &live,
@@ -169,7 +163,7 @@ pub(crate) fn run(
             reports: &FileReports(&artifacts),
             cleanup: &GitCleanup {
                 git_dir: &target_git_dir,
-                target: git.target,
+                target: repo.target,
                 same_repo,
             },
             strip_ids,
@@ -201,7 +195,27 @@ struct Repository<'a> {
     interaction: Interaction,
 }
 
-impl Repository<'_> {
+impl<'a> Repository<'a> {
+    fn new(
+        plan: &'a ValidatedRewritePlan,
+        debug_dir: &'a Path,
+        same_repo: bool,
+        interaction: Interaction,
+    ) -> Self {
+        Self {
+            journal: RecoveryJournal::new(debug_dir),
+            verified: OnceCell::new(),
+            plan: plan.as_plan(),
+            staged: OnceCell::new(),
+            same_repo,
+            source: plan.source(),
+            target: plan.target(),
+            backup_path: plan.backup_path(),
+            saved_backup: OnceCell::new(),
+            interaction,
+        }
+    }
+
     fn stage(&self, staged: migrate::FetchedRefs) -> io::Result<()> {
         crate::ref_guard::validate_staged(staged.path(), self.source, self.target, self.plan)?;
         self.staged
@@ -331,19 +345,14 @@ mod tests {
         git(&["symbolic-ref", "HEAD", "refs/heads/first"]);
         let dir = repo.join("filter-repo");
         fs::create_dir(&dir).unwrap();
-        let plan = crate::Options::default().validated_rewrite_plan().unwrap();
-        let publication = Repository {
-            journal: RecoveryJournal::new(&dir),
-            verified: OnceCell::new(),
-            plan: &plan,
-            same_repo: true,
-            staged: OnceCell::new(),
-            source: repo,
-            target: repo,
-            backup_path: None,
-            saved_backup: OnceCell::new(),
-            interaction: Interaction::Silent,
-        };
+        let plan = crate::Options {
+            source: repo.into(),
+            target: repo.into(),
+            ..crate::Options::default()
+        }
+        .validated_rewrite_plan()
+        .unwrap();
+        let publication = Repository::new(&plan, &dir, true, Interaction::Silent);
         let initial = GitRefs(repo).read_target().unwrap();
         assert!(publication
             .begin(&initial, &initial.refs, initial.head.as_deref())

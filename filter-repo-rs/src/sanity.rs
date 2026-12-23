@@ -45,12 +45,12 @@ use crate::git_config::GitConfig;
 use crate::opts::Options;
 pub use crate::preflight_error::{ConflictType, SanityCheckError, UnpushedBranch};
 use crate::Interaction;
-use filter_repo_core::plan::SafetyPolicy;
 
 mod already_ran;
 mod checks;
 mod command;
 mod debug;
+mod inputs;
 mod preflight;
 mod repository;
 mod sensitive;
@@ -63,7 +63,6 @@ mod tests;
 pub use already_ran::{AlreadyRanChecker, AlreadyRanState};
 pub use command::{GitCommandError, GitCommandExecutor};
 pub use debug::DebugOutputManager;
-use preflight::Mode;
 pub(crate) use preflight::PreflightPlan;
 pub use sensitive::SensitiveModeValidator;
 
@@ -95,33 +94,6 @@ pub struct SanityCheckContext {
     pub config: GitConfig,
     pub refs: HashMap<String, String>,
     pub replace_refs: std::collections::HashSet<String>,
-}
-
-impl PreflightPlan {
-    pub(crate) fn new(
-        safety: &SafetyPolicy,
-        sensitive: bool,
-        source: &Path,
-        target: &Path,
-        override_stream: bool,
-    ) -> Self {
-        let mode = if safety.force || !safety.enforce_sanity {
-            Mode::Skip
-        } else if safety.dry_run {
-            Mode::Preview
-        } else {
-            Mode::Rewrite
-        };
-        Self {
-            mode,
-            sensitive: SensitiveModeValidator::inputs(
-                sensitive && mode != Mode::Skip,
-                source,
-                target,
-                override_stream,
-            ),
-        }
-    }
 }
 
 /// Perform comprehensive sanity checks on a Git repository before filtering

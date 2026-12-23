@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use crate::error::FilterRepoError;
 use crate::gitutil::GitCapabilities;
 use crate::pathutil::{normalize_path_bytes, PathCompatPolicy};
-use crate::pipes::GitSettings;
+use crate::plan::PlanInputs;
 use crate::rules::RuleFiles;
 use crate::ValidatedRewritePlan;
 use filter_repo_core::plan::{
@@ -439,13 +439,15 @@ impl Options {
             mailmap: self.mailmap_file.as_deref(),
             strip_ids: self.strip_blobs_with_ids.as_deref(),
         };
-        let git = GitSettings {
+        PlanInputs {
             source: &self.source,
             target: &self.target,
             caps: &self.git_caps,
             stream_override: self.fe_stream_override.as_deref(),
-        };
-        ValidatedRewritePlan::prepare(plan, git, self.backup_path.as_deref(), rules)
+            backup_path: self.backup_path.as_deref(),
+            rules,
+        }
+        .bind(plan)
     }
 
     /// Resolve paths and compile rewrite rules without starting Git or writing

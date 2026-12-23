@@ -39,7 +39,7 @@ pub struct ShortHashMapper(pub(crate) message::ShortHashMapper);
 
 impl ShortHashMapper {
     pub fn from_debug_dir(dir: &Path) -> io::Result<Option<Self>> {
-        Ok(crate::rules::load_previous_map(dir)?.map(Self))
+        Ok(crate::artifacts::load_previous_map(dir)?.map(Self))
     }
 
     pub fn rewrite(&self, data: Vec<u8>) -> Vec<u8> {

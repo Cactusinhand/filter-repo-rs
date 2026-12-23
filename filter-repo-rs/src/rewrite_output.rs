@@ -15,7 +15,7 @@ pub(crate) fn run(
     let emit = |mut notice| {
         match &mut notice {
             RewriteEvent::BackupSaved(path)
-                if !plan.backup_path.as_deref().is_some_and(Path::is_absolute) =>
+                if !plan.backup_path().is_some_and(Path::is_absolute) =>
             {
                 display_path(path, plan.source(), source);
             }

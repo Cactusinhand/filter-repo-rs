@@ -1,17 +1,16 @@
-//! Bind validated policies to the inputs owned by this Git adapter.
+//! Immutable public plan inspection and the result of a single rewrite.
+mod prepare;
+
+use prepare::ExecutionInputs;
+pub(crate) use prepare::PlanInputs;
+
 use std::fmt;
 use std::ops::Deref;
-use std::path::{absolute, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use filter_repo_core::plan::{RewritePlan, ValidatedRewritePlan as CorePlan};
 
-use crate::gitutil::GitCapabilities;
-use crate::pipes::GitSettings;
-use crate::rules::RuleFiles;
-use crate::sanity::PreflightPlan;
-use crate::strip_ids::StripShaLookup;
 use crate::{CommitMap, Preview, RefMap, RewriteStatistics, RewriteWarning, StreamSummary};
-use crate::{FilterRepoError, FilterRepoResult};
 
 /// The outcome of a successful [`crate::run_plan`] call. Preview runs have
 /// empty maps and never create a backup.
@@ -58,14 +57,7 @@ impl fmt::Debug for RewriteResult {
 /// ```
 pub struct ValidatedRewritePlan {
     intent: CorePlan,
-    source: PathBuf,
-    target: PathBuf,
-    caps: GitCapabilities,
-    stream_override: Option<PathBuf>,
-    pub(crate) preflight: PreflightPlan,
-    pub(crate) backup_path: Option<PathBuf>,
-    pub(crate) strip_ids: Option<StripShaLookup>,
-    pub(crate) text_requested: bool,
+    inputs: ExecutionInputs,
 }
 
 impl fmt::Debug for ValidatedRewritePlan {
@@ -79,49 +71,14 @@ impl fmt::Debug for ValidatedRewritePlan {
 }
 
 impl ValidatedRewritePlan {
-    pub(crate) fn prepare(
-        mut plan: RewritePlan,
-        git: GitSettings<'_>,
-        backup_path: Option<&Path>,
-        rules: RuleFiles<'_>,
-    ) -> FilterRepoResult<Self> {
-        // Sensitive mode distinguishes the default "." from an explicit
-        // custom location. Preserve that decision before binding paths.
-        let preflight = PreflightPlan::new(
-            &plan.safety_policy,
-            plan.scope.sensitive,
-            git.source,
-            git.target,
-            git.stream_override.is_some(),
-        );
-        let strip_ids = rules
-            .load_policies(&mut plan)
-            .map_err(|err| FilterRepoError::invalid_options(err.to_string()))?;
-        let intent = CorePlan::new_with_policies_prepared(plan)
-            .map_err(|err| FilterRepoError::invalid_options(err.to_string()))?;
-        Ok(Self {
-            intent,
-            source: absolute(git.source)?,
-            target: absolute(git.target)?,
-            caps: git.caps.clone(),
-            stream_override: git.stream_override.map(absolute).transpose()?,
-            preflight,
-            // Relative backup paths are resolved against the source by
-            // the backup adapter, including its destination safety checks.
-            backup_path: backup_path.map(Path::to_path_buf),
-            strip_ids,
-            text_requested: rules.text.is_some(),
-        })
-    }
-
     /// Absolute location from which Git history will be read.
     pub fn source(&self) -> &Path {
-        &self.source
+        &self.inputs.source
     }
 
     /// Absolute location whose refs and artifacts will be updated.
     pub fn target(&self) -> &Path {
-        &self.target
+        &self.inputs.target
     }
 
     /// Inspect the normalized policies without granting mutable access.
@@ -140,13 +97,12 @@ impl ValidatedRewritePlan {
         self.intent.policies_prepared()
     }
 
-    pub(crate) fn git(&self) -> GitSettings<'_> {
-        GitSettings {
-            source: &self.source,
-            target: &self.target,
-            caps: &self.caps,
-            stream_override: self.stream_override.as_deref(),
-        }
+    pub(crate) fn backup_path(&self) -> Option<&Path> {
+        self.inputs.backup_path.as_deref()
+    }
+
+    pub(crate) fn inputs(&self) -> &ExecutionInputs {
+        &self.inputs
     }
 }
 

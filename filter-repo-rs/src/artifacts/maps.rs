@@ -1,10 +1,44 @@
 //! Disk formats for published rewrite maps.
-use std::io::{self, BufWriter, Write};
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 
 use crate::fileutil::create_file;
+use filter_repo_core::message::ShortHashMapper;
 use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::plan::{CommitMap, RefMap};
+use filter_repo_core::ports::PreviousMap;
+
+fn previous_map_file(dir: &Path) -> io::Result<Option<File>> {
+    match File::open(dir.join("commit-map")) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn load_previous_map(dir: &Path) -> io::Result<Option<ShortHashMapper>> {
+    match previous_map_file(dir)? {
+        Some(file) => ShortHashMapper::from_reader(BufReader::new(file)),
+        None => Ok(None),
+    }
+}
+
+// Validate the complete input before any side effects. A private snapshot
+// isolates subsequent lookups from changes to the published map while
+// avoiding an in-memory index for histories without message references.
+pub(crate) fn snapshot_previous_map(dir: &Path) -> io::Result<PreviousMap> {
+    let Some(mut file) = previous_map_file(dir)? else {
+        return Ok(PreviousMap::Prepared(None));
+    };
+    if file.metadata()?.len() < 1024 * 1024 {
+        return ShortHashMapper::from_reader(BufReader::new(file)).map(PreviousMap::Prepared);
+    }
+    let mut snapshot = tempfile::tempfile()?;
+    io::copy(&mut file, &mut snapshot)?;
+    snapshot.rewind()?;
+    Ok(PreviousMap::Deferred(Box::new(BufReader::new(snapshot))))
+}
 
 pub(super) fn write_maps(dir: &Path, commits: &CommitMap, refs: &RefMap) -> io::Result<()> {
     if !refs.is_empty() {
@@ -85,5 +119,28 @@ mod tests {
             fs::read(dir.join("ref-map")).unwrap(),
             b"refs/heads/\xff refs/heads/\xfe\n"
         );
+    }
+
+    #[test]
+    fn large_previous_map_uses_a_private_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("commit-map");
+        let mut file = io::BufWriter::new(File::create(&path).unwrap());
+        for i in 1..=13_000 {
+            writeln!(file, "{i:040x} {:040x}", i + 1).unwrap();
+        }
+        file.flush().unwrap();
+        drop(file);
+        let PreviousMap::Deferred(reader) = snapshot_previous_map(temp.path()).unwrap() else {
+            panic!("expected a large map to be deferred");
+        };
+        std::fs::write(path, b"").unwrap();
+        let mapper = ShortHashMapper::from_reader(reader).unwrap().unwrap();
+        for n in [1, 6_500, 13_000] {
+            assert_eq!(
+                mapper.rewrite(format!("{n:040x}").into_bytes()),
+                format!("{:040x}", n + 1).as_bytes()
+            );
+        }
     }
 }

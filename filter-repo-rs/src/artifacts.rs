@@ -16,6 +16,7 @@ use filter_repo_core::ports::{ArtifactStore, EventSink, RewriteEvent, StreamDump
 use tempfile::TempDir;
 
 pub(crate) use layout::ReportFile;
+pub(crate) use maps::{load_previous_map, snapshot_previous_map};
 pub(crate) use publication::{RecoveryJournal, SavedMarker};
 
 const TARGET_MARKS: &str = "target-marks";

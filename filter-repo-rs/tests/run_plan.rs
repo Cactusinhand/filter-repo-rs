@@ -28,6 +28,36 @@ fn fixture() -> tempfile::TempDir {
 }
 
 #[test]
+fn inspecting_normalized_policies_never_opens_the_bound_repositories() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("private-source");
+    let target = temp.path().join("private-target");
+    let mut options = Options {
+        source: source.clone(),
+        target: target.clone(),
+        paths: vec![br"src\".to_vec()],
+        refs: vec!["refs/heads/feature".into()],
+        ..Options::default()
+    };
+    let plan = options.validated_rewrite_plan().unwrap();
+    options.source.clear();
+    options.target.clear();
+    options.refs.clear();
+    options.paths.clear();
+    assert_eq!(plan.source(), source);
+    assert_eq!(plan.target(), target);
+    assert!(plan.policies_prepared());
+    assert!(std::ptr::eq(plan.as_plan(), plan.as_ref()));
+    assert!(std::ptr::eq(plan.as_plan(), &*plan));
+    assert!(!format!("{plan:?}").contains("private-"));
+    let policies = plan.into_inner();
+    assert!(policies.scope.partial);
+    assert_eq!(policies.scope.refs, ["refs/heads/feature"]);
+    assert_eq!(policies.path_policy.paths, [b"src/"]);
+    assert!(!source.exists() && !target.exists());
+}
+
+#[test]
 fn executes_the_validated_policies_and_returns_the_published_maps() {
     let _: fn(ValidatedRewritePlan) -> FilterRepoResult<RewriteResult> = run_plan;
     let dir = fixture();
@@ -208,6 +238,17 @@ fn library_calls_are_silent_and_bind_relative_paths_before_changing_directory() 
     .unwrap();
     assert!(dir.path().join("detected-secrets.txt").is_file());
     let preview = preview.validated_rewrite_plan().unwrap();
+    let mut replay = Options {
+        debug_mode: true,
+        dry_run: true,
+        fe_stream_override: Some(".git/input.stream".into()),
+        ..Options::default()
+    };
+    let bound = replay.validated_rewrite_plan().unwrap();
+    replay.fe_stream_override = None;
+    drop(replay);
+    // Bind the file name at validation and read its contents at execution.
+    fs::write(".git/input.stream", b"done\n").unwrap();
     let rewrite = Options {
         paths: vec![b"src/".to_vec()],
         force: true,
@@ -218,6 +259,7 @@ fn library_calls_are_silent_and_bind_relative_paths_before_changing_directory() 
     .validated_rewrite_plan()
     .unwrap();
     std::env::set_current_dir(other.path()).unwrap();
+    assert_eq!(run_plan(bound).unwrap().statistics.commits_processed, 0);
     assert_eq!(run_plan(preview).unwrap().preview.unwrap().selected, 1);
     let backup = run_plan(rewrite).unwrap().backup_path.unwrap();
     assert_eq!(

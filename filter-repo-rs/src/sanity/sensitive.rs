@@ -1,5 +1,4 @@
 //! Translate compatibility options and report the original CLI spelling.
-use std::path::Path;
 
 use super::checks::{SensitiveConflict, SensitiveInputs};
 use super::SanityCheckError;
@@ -9,7 +8,7 @@ pub struct SensitiveModeValidator;
 
 impl SensitiveModeValidator {
     pub fn validate_options(opts: &Options) -> Result<(), SanityCheckError> {
-        Self::inputs(
+        SensitiveInputs::from_paths(
             opts.sensitive && !opts.force,
             &opts.source,
             &opts.target,
@@ -17,23 +16,6 @@ impl SensitiveModeValidator {
         )
         .validate()
         .map_err(Into::into)
-    }
-
-    pub(super) fn inputs(
-        enabled: bool,
-        source: &Path,
-        target: &Path,
-        override_stream: bool,
-    ) -> SensitiveInputs {
-        if !enabled {
-            return SensitiveInputs::default();
-        }
-        let custom_path = |p: &Path| (p != Path::new(".")).then(|| p.display().to_string());
-        SensitiveInputs {
-            override_stream,
-            custom_source: custom_path(source),
-            custom_target: custom_path(target),
-        }
     }
 }
 
