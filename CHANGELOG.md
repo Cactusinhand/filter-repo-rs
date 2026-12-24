@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Use `--keep-last-small-blob` with `--max-blob-size` to skip oversized updates and keep the rewritten first parent's version. Default deletion and explicit ID exclusions are unchanged. Sensitive rewrites and previews reject the fallback.
+- Reports expose `summary.oversize_updates_skipped` when applicable. Rust callers constructing exhaustive struct literals need to include `Options.keep_last_small_blob` and `StreamSummary.oversize_updates_skipped`, or use default updates.
+
+### Changed
+
+- In-place reports can count distinct source blobs without exporting their contents. Analysis uses private temporary files and compact object IDs to reduce peak memory.
+
+### Fixed
+
+- Collapse empty merges whose filtered side branches now point into the first parent's history. Preserve independent history, explicit keep modes and merge changes.
+- Update unambiguous numeric commit citations in commit and annotated tag messages, including commit links and quoted IDs.
+- Reject truncated analysis inventories and unexpected trailing Git batch responses before publishing a report.
+
 ## [1.3.0] - 2026-12-22
 
 Rust callers can validate a rewrite, inspect its scope and execute it once without parsing terminal output. The CLI keeps its interactive workflow.
