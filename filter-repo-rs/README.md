@@ -54,7 +54,7 @@ The plan binds repository locations, replacement and identity rules, mailmaps an
 
 Each plan runs once. The repository, previous commit map and any debug stream contents are read at execution. The result includes maps, statistics, a summary, warnings and the actual backup path when present. A pruned commit maps to `None`. Preview maps are empty.
 
-`run(&Options)` prepares a fresh plan for each rewrite. Both library entry points run silently and refuse operations that require confirmation. Requested reports and drafts are still written. Library cleanup defaults to off. Use `analysis::generate_report` and `detect::generate_report` to retrieve reports without creating files.
+`run(&Options)` prepares a fresh plan for each rewrite. Both library entry points run silently and refuse operations that require confirmation. Requested reports and drafts are still written. Library cleanup defaults to off. Use `analysis::generate_report` and `detect::generate_report` to inspect a repository without publishing reports or drafts. Both readers use private temporary files for batch requests.
 
 ## Rewrite safely
 
@@ -84,10 +84,12 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 
 每份计划只能执行一次。仓库现状、已有的提交映射和可选调试流的内容在执行时读取。返回结果包括映射、统计、摘要、警告和实际备份路径。被裁剪的提交对应 `None`，预演时映射为空。
 
-`run(&Options)` 每次改写都会重新建计划。两个库入口都保持静默，遇到需要确认的操作会停止，显式请求的报告和草稿仍会写入文件。库默认关闭清理。只读查询可使用 `analysis::generate_report` 和 `detect::generate_report`。
+`run(&Options)` 每次改写都会重新建计划。两个库入口都保持静默，遇到需要确认的操作会停止，显式请求的报告和草稿仍会写入文件。库默认关闭清理。只读查询可使用 `analysis::generate_report` 和 `detect::generate_report`，两者都使用私有临时文件保存批量查询请求，不会在仓库中生成报告或草稿。
 
 从 1.2.0 起，工具支持配置检测上限并记录恢复信息。请先运行 `filter-repo-rs --version` 核对版本，再在独立完整克隆中运行已有脚本。
 
+- `--max-blob-size` 默认删除超限更新的路径。配合 `--keep-last-small-blob` 或设置 `Options.keep_last_small_blob`，可以沿用改写后首父提交中的版本。此前已删除的文件不会恢复。按 ID 排除仍会删除路径，敏感清理和相应预演禁止回退。
+- 路径剪枝后，若所有侧分支都已包含在首父历史中，空合并可以折叠到首父提交。用 `--prune-degenerate never` 保留退化合并。
 - `--detect-secrets` 扫描本地所有可达历史，拒绝按引用或路径筛选。即使带上 `--dry-run`，也会创建私有草稿 `detected-secrets.txt`，不会覆盖已有草稿。请移到克隆外私下审核，并保留头部注释，以完整清除重叠匹配的内容。
 - 自定义正则优先取第一捕获组，未定义捕获组时取整个匹配。捕获组未参与匹配、捕获值或整个匹配为空、匹配值超过 4,096 字节时，扫描停止且不生成新草稿。赋值规则检查完整值，分块读取不改变规则优先级。
 - 检测默认上限为每个对象 128 MiB。超限时停止扫描，不生成新草稿。内存充足时，可设置 `FRRS_DETECT_MAX_OBJECT_SIZE=256M` 后重试。正则和 glob 替换另有 500 MiB 上限。

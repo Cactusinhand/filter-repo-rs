@@ -6,7 +6,7 @@ use std::io;
 
 use serde::Serialize;
 
-use crate::inspection::{Inventory, Object, RepositoryReader};
+use crate::inspection::{HistoryVisitor, Object, RepositoryReader};
 
 #[derive(Debug, Clone)]
 pub struct AnalyzeThresholds {
@@ -153,7 +153,6 @@ pub fn run(
 ) -> io::Result<AnalysisReport> {
     progress(AnalysisStage::Start);
     progress(AnalysisStage::Inventory);
-    let inventory = repo.inventory()?;
     let footprint = repo.footprint()?;
     let mut metrics = RepositoryMetrics {
         workdir: Some(repo.workdir()),
@@ -175,14 +174,15 @@ pub fn run(
             metrics.refs_other += 1;
         }
     }
-    summarize_objects(&inventory, &plan, &mut metrics);
-    progress(AnalysisStage::History);
-    collect_history(
-        repo,
-        &inventory,
-        plan.thresholds.warn_commit_msg_bytes,
-        &mut metrics,
-    )?;
+    repo.visit_history(&mut History {
+        metrics: &mut metrics,
+        plan: &plan,
+        rankings: Rankings::default(),
+        progress: &mut progress,
+    })?;
+    metrics
+        .oversized_commit_messages
+        .sort_by(|a, b| b.length.cmp(&a.length).then_with(|| a.oid.cmp(&b.oid)));
     progress(AnalysisStage::Checkout);
     collect_checkout(repo, &mut metrics)?;
     let warnings = evaluate_warnings(&metrics, plan.thresholds);
@@ -191,28 +191,25 @@ pub fn run(
 }
 
 // Size, then OID, then the first known path.
-type RankedObject<'a> = Reverse<(u64, &'a str, Option<&'a str>)>;
+type RankedObject = Reverse<(u64, String, Option<String>)>;
 
-/// Keep only the top entries, borrowing their original paths rather than
-/// building another path index for the entire inventory.
+/// Clone an ID or path only when it enters a top list.
 #[derive(Default)]
-struct Largest<'a>(BinaryHeap<RankedObject<'a>>);
+struct Largest(BinaryHeap<RankedObject>);
 
-impl<'a> Largest<'a> {
-    fn consider(&mut self, object: &'a Object, limit: usize) {
+impl Largest {
+    fn consider(&mut self, object: &Object, limit: usize) {
         if limit == 0 {
             return;
         }
-        let entry = Reverse((
-            object.size,
-            object.oid.as_str(),
-            object.paths.first().map(String::as_str),
-        ));
+        let path = object.paths.first();
+        let entry = || Reverse((object.size, object.oid.clone(), path.cloned()));
         if self.0.len() < limit {
-            self.0.push(entry);
+            self.0.push(entry());
         } else if let Some(mut smallest) = self.0.peek_mut() {
-            if entry < *smallest {
-                *smallest = entry;
+            let Reverse((size, oid, first)) = &*smallest;
+            if (object.size, &object.oid, path) > (*size, oid, first.as_ref()) {
+                *smallest = entry();
             }
         }
     }
@@ -221,30 +218,29 @@ impl<'a> Largest<'a> {
         self.0
             .into_sorted_vec()
             .into_iter()
-            .map(|Reverse((size, oid, path))| ObjectStat {
-                oid: oid.to_owned(),
-                size,
-                path: path.map(str::to_owned),
-            })
+            .map(|Reverse((size, oid, path))| ObjectStat { oid, size, path })
             .collect()
     }
 }
 
-fn summarize_objects(
-    inventory: &Inventory,
-    plan: &AnalyzePlan<'_>,
-    metrics: &mut RepositoryMetrics,
-) {
-    let mut commits = Largest::default();
-    let mut trees = Largest::default();
-    let mut tags = Largest::default();
-    let mut blobs = Largest::default();
-    let mut hits = Largest::default();
-    let mut files = HashMap::<&str, (u64, &str, usize)>::new();
+#[derive(Default)]
+struct Rankings {
+    commits: Largest,
+    trees: Largest,
+    tags: Largest,
+    blobs: Largest,
+    hits: Largest,
+    files: HashMap<String, (u64, String, usize)>,
+}
 
-    // Headline totals cover reachable objects, not all objects on disk.
-    metrics.total_objects = inventory.objects.len() as u64;
-    for object in &inventory.objects {
+impl Rankings {
+    fn observe(
+        &mut self,
+        object: &Object,
+        plan: &AnalyzePlan<'_>,
+        metrics: &mut RepositoryMetrics,
+    ) {
+        metrics.total_objects += 1;
         let size = object.size;
         *metrics.object_types.entry(object.kind.clone()).or_default() += 1;
         *metrics
@@ -253,66 +249,82 @@ fn summarize_objects(
             .or_default() += size;
         metrics.total_size_bytes = metrics.total_size_bytes.saturating_add(size);
         match object.kind.as_str() {
-            "commit" => commits.consider(object, plan.top),
+            "commit" => self.commits.consider(object, plan.top),
             "tree" => {
                 metrics.tree_total_size_bytes = metrics.tree_total_size_bytes.saturating_add(size);
-                trees.consider(object, plan.top);
+                self.trees.consider(object, plan.top);
             }
-            "tag" => tags.consider(object, plan.top),
+            "tag" => self.tags.consider(object, plan.top),
             "blob" if !object.paths.is_empty() && plan.top > 0 => {
-                blobs.consider(object, plan.top);
+                self.blobs.consider(object, plan.top);
                 if size >= plan.thresholds.warn_blob_bytes {
-                    hits.consider(object, plan.top);
+                    self.hits.consider(object, plan.top);
                 }
                 for path in &object.paths {
-                    let file = files.entry(path).or_insert((size, &object.oid, 0));
-                    if (size, object.oid.as_str()) > (file.0, file.1) {
-                        file.0 = size;
-                        file.1 = &object.oid;
+                    if let Some(file) = self.files.get_mut(path) {
+                        if (size, &object.oid) > (file.0, &file.1) {
+                            file.0 = size;
+                            file.1.clone_from(&object.oid);
+                        }
+                        file.2 += 1;
+                    } else {
+                        self.files
+                            .insert(path.clone(), (size, object.oid.clone(), 1));
                     }
-                    file.2 += 1;
                 }
             }
             _ => {}
         }
     }
-    metrics.largest_commits = commits.finish();
-    metrics.largest_trees = trees.finish();
-    metrics.largest_tags = tags.finish();
-    metrics.largest_blobs = blobs.finish();
-    metrics.blobs_over_threshold = hits.finish();
-    let mut ranked: Vec<_> = files.into_iter().collect();
-    ranked.sort_unstable_by_key(|(path, (size, _, _))| (Reverse(*size), *path));
-    metrics.largest_files = ranked
-        .into_iter()
-        .take(plan.top)
-        .map(|(path, (size, oid, versions))| FileStat {
-            path: path.to_owned(),
-            size,
-            largest_oid: oid.to_owned(),
-            versions,
-        })
-        .collect();
+    fn finish(self, limit: usize, metrics: &mut RepositoryMetrics) {
+        metrics.largest_commits = self.commits.finish();
+        metrics.largest_trees = self.trees.finish();
+        metrics.largest_tags = self.tags.finish();
+        metrics.largest_blobs = self.blobs.finish();
+        metrics.blobs_over_threshold = self.hits.finish();
+        let mut ranked: Vec<_> = self
+            .files
+            .into_iter()
+            .map(|(path, (size, oid, versions))| FileStat {
+                path,
+                size,
+                largest_oid: oid,
+                versions,
+            })
+            .collect();
+        let compare =
+            |a: &FileStat, b: &FileStat| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path));
+        if limit < ranked.len() {
+            ranked.select_nth_unstable_by(limit, compare);
+            ranked.truncate(limit);
+            ranked.shrink_to_fit();
+        }
+        ranked.sort_unstable_by(compare);
+        metrics.largest_files = ranked;
+    }
 }
 
-fn collect_history(
-    repo: &dyn RepositoryReader,
-    inventory: &Inventory,
-    threshold: usize,
-    metrics: &mut RepositoryMetrics,
-) -> io::Result<()> {
-    // Only commits and trees need payloads. Fold both in one pass.
-    let objects: Vec<_> = inventory
-        .objects
-        .iter()
-        .filter(|object| matches!(object.kind.as_str(), "commit" | "tree"))
-        .collect();
-    if objects.is_empty() {
-        return Ok(());
+struct History<'a> {
+    metrics: &'a mut RepositoryMetrics,
+    plan: &'a AnalyzePlan<'a>,
+    rankings: Rankings,
+    progress: &'a mut dyn FnMut(AnalysisStage),
+}
+
+impl HistoryVisitor for History<'_> {
+    fn select(&mut self, object: &Object) -> bool {
+        self.rankings.observe(object, self.plan, self.metrics);
+        matches!(object.kind.as_str(), "commit" | "tree")
     }
-    repo.visit_objects(&objects, &mut |object, payload| {
+    fn begin_payloads(&mut self) {
+        std::mem::take(&mut self.rankings).finish(self.plan.top, self.metrics);
+        (self.progress)(AnalysisStage::History);
+    }
+    fn payload(&mut self, object: &Object, payload: &[u8]) {
+        let metrics = &mut self.metrics;
+        let threshold = self.plan.thresholds.warn_commit_msg_bytes;
         if object.kind == "tree" {
-            let entries = count_tree_entries(&payload, object.oid.len() / 2);
+            let entries = count_tree_entries(payload, object.oid.len() / 2);
             metrics.total_tree_entries = metrics.total_tree_entries.saturating_add(entries);
             // Two trees can have the same entry count. Use the OID as
             // a tie-breaker instead of depending on inventory iteration order.
@@ -327,9 +339,9 @@ fn collect_history(
         } else {
             metrics.max_commit_parents = metrics
                 .max_commit_parents
-                .max(count_commit_parents(&payload));
+                .max(count_commit_parents(payload));
             if threshold > 0 {
-                let length = commit_message_len(&payload);
+                let length = commit_message_len(payload);
                 if length >= threshold {
                     metrics.oversized_commit_messages.push(CommitMessageStat {
                         oid: object.oid.clone(),
@@ -338,11 +350,7 @@ fn collect_history(
                 }
             }
         }
-    })?;
-    metrics
-        .oversized_commit_messages
-        .sort_by(|a, b| b.length.cmp(&a.length).then_with(|| a.oid.cmp(&b.oid)));
-    Ok(())
+    }
 }
 
 /// Count `parent ` header lines in a raw commit object (the parent count, which
@@ -586,7 +594,7 @@ fn to_gib(bytes: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inspection::{CheckoutEntry, Footprint, ObjectReader};
+    use crate::inspection::{CheckoutEntry, Footprint, Inventory, ObjectReader};
 
     fn sha1_tree_entry(mode: &str, name: &str, hash: [u8; 20]) -> Vec<u8> {
         let mut entry = Vec::new();
@@ -861,14 +869,15 @@ mod tests {
             largest.consider(obj, 1);
         }
         assert_eq!(largest.finish()[0].oid, "c".repeat(40));
-        summarize_objects(
-            &inventory,
-            &AnalyzePlan {
-                top: 1,
-                thresholds: &AnalyzeThresholds::default(),
-            },
-            &mut metrics,
-        );
+        let mut rankings = Rankings::default();
+        let plan = AnalyzePlan {
+            top: 1,
+            thresholds: &AnalyzeThresholds::default(),
+        };
+        for obj in &inventory.objects {
+            rankings.observe(obj, &plan, &mut metrics);
+        }
+        rankings.finish(plan.top, &mut metrics);
         assert_eq!(metrics.largest_files[0].path, "a");
         assert_eq!(metrics.largest_blobs[0].path.as_deref(), Some("c"));
     }

@@ -400,7 +400,7 @@ filter-repo-rs --path-regex "^temp/.*\.tmp$" --invert-paths
 filter-repo-rs --analyze --analyze-json
 ```
 
-可达性说明：分析输出中对象/路径相关的指标仅统计从 refs 可达的对象。
+分析时每个可达对象只统计一次，保留 Git 返回的路径。分析大仓库时，请为对象 ID、路径和批量查询元数据预留临时磁盘空间。私有临时文件会在查询结束后释放。工具只读取提交和目录树的对象内容。
 
 在 `.filter-repo-rs.toml` 配置阈值：
 

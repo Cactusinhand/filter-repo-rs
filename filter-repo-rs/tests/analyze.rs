@@ -593,6 +593,72 @@ fn analyze_report_does_not_include_placeholder_blob_ids() {
 }
 
 #[test]
+fn analysis_rejects_extra_metadata_after_the_last_requested_object() {
+    let repo = init_repo();
+    let (code, ids, _) = run_git(&repo, &["rev-list", "--objects", "--all"]);
+    assert_eq!(code, 0);
+    let mut replies = String::new();
+    for row in ids.lines() {
+        let oid = row.split_whitespace().next().unwrap();
+        let (kind_ok, kind, _) = run_git(&repo, &["cat-file", "-t", oid]);
+        let (size_ok, size, _) = run_git(&repo, &["cat-file", "-s", oid]);
+        assert_eq!((kind_ok, size_ok), (0, 0));
+        replies.push_str(&format!("{oid} {} {}\n", kind.trim(), size.trim()));
+    }
+    replies.push_str("unexpected extra metadata\n");
+    let (out, _) = run_cli_with_git_fault(
+        &repo,
+        &["--analyze-json", "--write-report-json"],
+        "cat-file --batch-check=",
+        0,
+        &replies,
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(!repo.join(".git/filter-repo/report.json").exists());
+}
+
+#[test]
+fn analysis_rejects_an_unterminated_inventory_before_writing_a_report() {
+    let repo = init_repo();
+    let id = run_git(&repo, &["rev-parse", "HEAD"]).1;
+    let (out, _) = run_cli_with_git_fault(
+        &repo,
+        &["--analyze-json", "--write-report-json"],
+        "rev-list --objects --all",
+        0,
+        id.trim(),
+    );
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(!repo.join(".git/filter-repo/report.json").exists());
+}
+
+#[test]
+fn analysis_counts_one_shared_object_and_retains_all_reported_paths() {
+    let repo = init_repo();
+    let (code, id, _) = run_git(&repo, &["rev-parse", "HEAD:README.md"]);
+    assert_eq!(code, 0);
+    let id = id.trim();
+    let records = format!("{id} first path\n{id} second path\n");
+    let (out, _) = run_cli_with_git_fault(
+        &repo,
+        &["--analyze-json"],
+        "rev-list --objects --all",
+        0,
+        &records,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let metrics = &json["metrics"];
+    assert_eq!(metrics["total_objects"], 1);
+    assert_eq!(metrics["total_size_bytes"], 5);
+    assert_eq!(metrics["largest_files"][0]["path"], "first path");
+    assert_eq!(metrics["largest_files"][1]["path"], "second path");
+    assert_eq!(metrics["largest_blobs"][0]["path"], "first path");
+}
+
+#[test]
 fn analyze_report_excludes_unreachable_blobs_from_top_lists() {
     let repo = init_repo();
     write_file(&repo, "src/reachable.txt", "reachable\n");

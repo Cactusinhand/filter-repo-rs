@@ -11,7 +11,8 @@ pub use filter_repo_core::analyze::{
     RepositoryMetrics, Warning, WarningLevel,
 };
 
-/// Generate a report without rendering progress, printing or creating files.
+/// Return the report silently without publishing files in the repository.
+/// The Git reader uses private temporary storage for object requests.
 pub fn generate_report(opts: &Options) -> io::Result<AnalysisReport> {
     analyze_with(opts, false, |_| {})
 }

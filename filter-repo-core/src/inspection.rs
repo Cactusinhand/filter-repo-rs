@@ -108,7 +108,33 @@ pub struct CheckoutEntry<'a> {
     pub path: &'a str,
 }
 
+/// Two passes in traversal order. Only objects selected during the first
+/// pass need payloads. A reader may release each record after the callback.
+pub trait HistoryVisitor {
+    fn select(&mut self, object: &Object) -> bool;
+    fn begin_payloads(&mut self);
+    fn payload(&mut self, object: &Object, data: &[u8]);
+}
+
 pub trait RepositoryReader: ObjectReader {
+    /// Existing in-memory readers can use the inventory directly. Large
+    /// sources can stream the same records and spool just the selected IDs.
+    fn visit_history(&self, visitor: &mut dyn HistoryVisitor) -> io::Result<()> {
+        let inventory = self.inventory()?;
+        let selected: Vec<_> = inventory
+            .objects
+            .iter()
+            .filter(|o| visitor.select(o))
+            .collect();
+        visitor.begin_payloads();
+        if !selected.is_empty() {
+            self.visit_objects(&selected, &mut |object, data| {
+                visitor.payload(object, &data)
+            })?;
+        }
+        Ok(())
+    }
+
     fn workdir(&self) -> String;
     fn footprint(&self) -> io::Result<Footprint>;
     fn refs(&self) -> io::Result<Vec<String>>;

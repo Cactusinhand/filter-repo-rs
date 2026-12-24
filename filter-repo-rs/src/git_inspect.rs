@@ -4,9 +4,13 @@ use std::process::Command;
 
 use crate::git_reader::GitReader;
 use crate::gitutil;
-use filter_repo_core::inspection::{CheckoutEntry, Footprint, RepositoryReader};
+use filter_repo_core::inspection::{CheckoutEntry, Footprint, HistoryVisitor, RepositoryReader};
 
 impl RepositoryReader for GitReader<'_> {
+    fn visit_history(&self, visitor: &mut dyn HistoryVisitor) -> io::Result<()> {
+        self.visit_analysis(visitor)
+    }
+
     fn workdir(&self) -> String {
         self.repo.display().to_string()
     }

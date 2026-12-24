@@ -403,7 +403,7 @@ filter-repo-rs --path-regex "^temp/.*\.tmp$" --invert-paths
 filter-repo-rs --analyze --analyze-json
 ```
 
-Reachability note: object/path-heavy metrics in analyze output only consider objects reachable from refs.
+Analysis counts reachable objects once and retains their reported paths. On large repositories, allow temporary disk space for object IDs, paths and batch metadata. The private files are released when the queries finish. Only commits and trees need payloads.
 
 Configure thresholds in `.filter-repo-rs.toml`:
 

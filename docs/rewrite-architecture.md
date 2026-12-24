@@ -408,8 +408,13 @@ session. `inspection.rs` defines their shared read-only contracts.
   in one pass, and returns an `AnalysisReport`. Physical storage and checkout
   counts stay separate from reachable totals. Tied objects use their ID as
   a tie-breaker, and equally ranked paths use lexical order.
+- `RepositoryReader::visit_history` defaults to the in-memory inventory.
+  The Git adapter deduplicates full binary IDs and keeps ordered requests in
+  anonymous files. It releases the ID index before the metadata pass, selects
+  commits and trees, and reuses one payload buffer. Top lists keep only
+  ranked entries. Per-path version counts still scale with distinct paths.
 - `analysis::generate_report` reads the repository without rendering progress
-  or writing files. `analysis::run` can write reports in the target repository's
+  or publishing files. `analysis::run` can write reports in the target repository's
   metadata directory. The CLI also presents progress, tables or JSON.
 - `scanner::scan` takes an `ObjectReader` and compiled `DetectPlan`. It scans
   blob bytes and commit and tag messages in batches of up to 256 payloads

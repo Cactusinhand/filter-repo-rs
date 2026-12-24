@@ -8,8 +8,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 
 use crate::gitutil::ChildGuard;
-use filter_repo_core::inspection::{Inventory, Object, ObjectReadError, ObjectReader};
-use filter_repo_core::object_id::ObjectFormat;
+use filter_repo_core::inspection::{
+    HistoryVisitor, Inventory, Object, ObjectReadError, ObjectReader,
+};
+use filter_repo_core::object_id::{ObjectFormat, ObjectIdSet};
 
 mod change_ids;
 mod headers;
@@ -104,6 +106,52 @@ impl Requests {
         self.catalog.write_all(b"\n")
     }
 
+    fn push_payload(&mut self, object: &Object, path: &[u8]) -> io::Result<()> {
+        writeln!(self.ids, "{}", object.oid)?;
+        write!(
+            self.catalog,
+            "{} {} {} ",
+            object.oid, object.kind, object.size
+        )?;
+        self.catalog.write_all(path)?;
+        self.catalog.write_all(b"\n")
+    }
+
+    fn payloads(
+        self,
+        source: &GitReader<'_>,
+        missing: MissingObject,
+        visit: &mut dyn FnMut(&Object, &mut dyn BufRead) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut line = String::new();
+        self.query(source, Query::Contents, |reader, oid, record| {
+            let mut parts = record.splitn(3, |&b| b == b' ');
+            let invalid = || io::Error::other("invalid object catalog");
+            let kind =
+                std::str::from_utf8(parts.next().ok_or_else(invalid)?).map_err(|_| invalid())?;
+            let size = std::str::from_utf8(parts.next().ok_or_else(invalid)?)
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(invalid)?;
+            let path = parts.next().ok_or_else(invalid)?;
+            let obj = Object {
+                oid: oid.to_owned(),
+                kind: kind.to_owned(),
+                size,
+                paths: if path.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![String::from_utf8_lossy(path).into_owned()]
+                },
+            };
+            let result = with_payload(reader, &mut line, &obj, |payload| visit(&obj, payload))?;
+            if result.is_none() && matches!(missing, MissingObject::Reject) {
+                return Err(missing_object());
+            }
+            Ok(())
+        })
+    }
+
     fn query(
         self,
         source: &GitReader<'_>,
@@ -148,6 +196,11 @@ fn split_object(record: &[u8]) -> io::Result<(&str, &[u8])> {
         std::str::from_utf8(oid).expect("hex ID"),
         parts.next().unwrap_or_default(),
     ))
+}
+
+enum MissingObject {
+    Skip,
+    Reject,
 }
 
 fn missing_object() -> io::Error {
@@ -219,6 +272,10 @@ impl<'a> GitReader<'a> {
             .args(query.args())
             .stdout(Stdio::piped())
             .stderr(self.diagnostics());
+        if self.mode != Mode::Detection && matches!(query, Query::Metadata | Query::Contents) {
+            // All requests are available before we read the first response.
+            cmd.arg("--buffer");
+        }
         let mut child = ChildGuard::new(cmd.spawn()?);
         let stdin = child.child_mut().stdin.take();
         let stdout = child
@@ -413,14 +470,72 @@ impl GitReader<'_> {
             if select(&object)? {
                 // Store the expected, validated metadata as well as the first
                 // path. Reading payloads rechecks the identity, kind and size.
-                writeln!(selected.ids, "{oid}")?;
-                write!(selected.catalog, "{oid} {kind} {size} ")?;
-                selected.catalog.write_all(path)?;
-                selected.catalog.write_all(b"\n")?;
+                selected.push_payload(&object, path)?;
             }
             Ok(())
         })?;
         Ok(selected)
+    }
+
+    /// Spool the traversal in order. Retain only compact IDs for deduplication
+    /// and the extra names of objects repeated under more than one path.
+    pub(crate) fn visit_analysis(&self, visitor: &mut dyn HistoryVisitor) -> io::Result<()> {
+        let mut all = Requests::new()?;
+        let mut extra = HashMap::<String, Vec<String>>::new();
+        self.query(Query::Reachable, std::iter::empty(), |reader| {
+            let mut ids = ObjectIdSet::default();
+            let mut line = String::new();
+            while reader.read_line(&mut line)? != 0 {
+                if !line.ends_with('\n') {
+                    return Err(io::Error::other("incomplete rev-list record"));
+                }
+                let (oid, path) = split_object(line.trim_end().as_bytes())?;
+                if ids.insert_hex(oid.as_bytes())? {
+                    all.push(oid, path)?;
+                } else if !path.is_empty() {
+                    extra
+                        .entry(oid.into())
+                        .or_default()
+                        .push(String::from_utf8_lossy(path).into_owned());
+                }
+                line.clear();
+            }
+            Ok(())
+        })?;
+        let mut selected = Requests::new()?;
+        let mut header = String::new();
+        let mut any = false;
+        all.query(self, Query::Metadata, |reader, oid, path| {
+            let Some((kind, size)) = read_header(reader, &mut header, oid, Query::Metadata)? else {
+                // Analysis tolerates explicit missing entries, unlike detection.
+                return Ok(());
+            };
+            let mut paths = extra.remove(oid).unwrap_or_default();
+            if !path.is_empty() {
+                paths.insert(0, String::from_utf8_lossy(path).into_owned());
+            }
+            let object = Object {
+                oid: oid.into(),
+                kind: kind.into(),
+                size,
+                paths,
+            };
+            if visitor.select(&object) {
+                selected.push_payload(&object, b"")?;
+                any = true;
+            }
+            Ok(())
+        })?;
+        visitor.begin_payloads();
+        if any {
+            let mut data = Vec::new();
+            selected.payloads(self, MissingObject::Skip, &mut |object, reader| {
+                read_payload_into(reader, object.size, &mut data)?;
+                visitor.payload(object, &data);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -441,31 +556,8 @@ impl ObjectReader for GitReader<'_> {
         visit: &mut dyn FnMut(&Object, &mut dyn BufRead) -> io::Result<()>,
     ) -> Result<(), ObjectReadError> {
         let selected = self.selected(select).map_err(ObjectReadError::Inventory)?;
-        let mut line = String::new();
         selected
-            .query(self, Query::Contents, |reader, oid, record| {
-                let mut parts = record.splitn(3, |&b| b == b' ');
-                let invalid = || io::Error::other("invalid scan catalog");
-                let kind = std::str::from_utf8(parts.next().ok_or_else(invalid)?)
-                    .map_err(|_| invalid())?;
-                let size = std::str::from_utf8(parts.next().ok_or_else(invalid)?)
-                    .ok()
-                    .and_then(|n| n.parse().ok())
-                    .ok_or_else(invalid)?;
-                let path = parts.next().ok_or_else(invalid)?;
-                let obj = Object {
-                    oid: oid.to_owned(),
-                    kind: kind.to_owned(),
-                    size,
-                    paths: if path.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![String::from_utf8_lossy(path).into_owned()]
-                    },
-                };
-                with_payload(reader, &mut line, &obj, |payload| visit(&obj, payload))?
-                    .ok_or_else(missing_object)
-            })
+            .payloads(self, MissingObject::Reject, visit)
             .map_err(ObjectReadError::Scan)
     }
 
@@ -710,13 +802,18 @@ fn read_framed_payload<T>(
 }
 
 fn read_payload(reader: &mut dyn BufRead, size: u64) -> io::Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    read_payload_into(reader, size, &mut payload)?;
+    Ok(payload)
+}
+
+fn read_payload_into(reader: &mut dyn BufRead, size: u64, payload: &mut Vec<u8>) -> io::Result<()> {
     let size =
         usize::try_from(size).map_err(|_| io::Error::other("invalid cat-file object size"))?;
-    let mut payload = Vec::new();
+    payload.clear();
     payload.try_reserve_exact(size).map_err(io::Error::other)?;
     payload.resize(size, 0);
-    reader.read_exact(&mut payload)?;
-    Ok(payload)
+    reader.read_exact(payload)
 }
 
 #[cfg(test)]

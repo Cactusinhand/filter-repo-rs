@@ -1,4 +1,37 @@
 //! Full Git object IDs. Abbreviated revisions are resolved separately.
+use std::collections::HashSet;
+use std::io;
+
+/// Exact deduplication for large object walks. A single-format history
+/// allocates only the table matching its binary object width.
+#[derive(Default)]
+pub struct ObjectIdSet {
+    sha1: HashSet<[u8; 20]>,
+    sha256: HashSet<[u8; 32]>,
+}
+
+impl ObjectIdSet {
+    pub fn insert_hex(&mut self, id: &[u8]) -> io::Result<bool> {
+        if let Some(key) = parse_sha_bytes::<20>(id) {
+            Ok(self.sha1.insert(key))
+        } else if let Some(key) = parse_sha_bytes::<32>(id) {
+            Ok(self.sha256.insert(key))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid object ID",
+            ))
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.sha1.len() + self.sha256.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sha1.is_empty() && self.sha256.is_empty()
+    }
+}
 
 /// Decode an exact-width hexadecimal object name into its compact binary form.
 pub fn parse_sha_bytes<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
@@ -42,5 +75,26 @@ impl ObjectFormat {
             _ => return None,
         };
         id.iter().all(u8::is_ascii_hexdigit).then_some(format)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplication_uses_full_binary_ids_and_distinguishes_both_widths() {
+        let mut ids = ObjectIdSet::default();
+        assert!(ids.is_empty());
+        assert!(ids.insert_hex(&[b'a'; 40]).unwrap());
+        assert!(!ids.insert_hex(&[b'A'; 40]).unwrap());
+        let mut long = [b'a'; 64];
+        assert!(ids.insert_hex(&long).unwrap());
+        long[63] = b'b';
+        assert!(ids.insert_hex(&long).unwrap());
+        long[63] = b'z';
+        assert!(ids.insert_hex(&long).is_err());
+        assert!(ids.insert_hex(&long[..7]).is_err());
+        assert_eq!(ids.len(), 3);
     }
 }
