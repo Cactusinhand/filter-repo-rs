@@ -850,6 +850,42 @@ D \"app/file three\"\n\ndone\n"
 }
 
 #[test]
+fn oversize_fallback_keeps_inline_payloads_in_frame_without_emitting_a_delete() {
+    let memory = Memory {
+        input: b"commit refs/heads/main\nmark :2\ndata 0\n\
+M 100644 inline src/oversize\ndata 5\n12345\
+M 100644 inline src/next\ndata 3\nab\n\ndone\n",
+        ..Default::default()
+    };
+    let mut plan = plan();
+    plan.blob_policy.max_size = Some(3);
+    plan.blob_policy.keep_last_small_blob = true;
+    let result = execute(&plan, memory.ports(), None).unwrap();
+    assert_eq!(
+        memory.imported.0.borrow().as_slice(),
+        b"commit refs/heads/main\nmark :2\ndata 0\n\
+M 100644 inline app/next\ndata 3\nab\n\ndone\n"
+    );
+    assert_eq!(result.summary.stripped_by_size, 1);
+    assert_eq!(result.summary.oversize_updates_skipped, 1);
+}
+
+#[test]
+fn standalone_streams_and_repository_runs_reject_unsafe_oversize_fallback_before_effects() {
+    for sensitive in [false, true] {
+        let memory = Memory::default();
+        let mut plan = plan();
+        plan.blob_policy.max_size = sensitive.then_some(8);
+        plan.blob_policy.keep_last_small_blob = true;
+        plan.scope.sensitive = sensitive;
+        assert!(execute(&plan, memory.ports(), None).is_err());
+        assert!(crate::application::run(&plan, &memory, &|_| {}, |_, _| unreachable!()).is_err());
+        assert!(crate::plan::ValidatedRewritePlan::new(plan).is_err());
+        assert!(memory.stages.borrow().is_empty());
+    }
+}
+
+#[test]
 fn missing_inline_payload_aborts_even_if_path_is_excluded() {
     let memory = Memory {
         input: b"commit refs/heads/main\nmark :2\ndata 0\nM 100644 inline ignored/file\ndone\n",

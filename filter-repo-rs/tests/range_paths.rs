@@ -66,6 +66,67 @@ fn reject(repo: &Path, args: &[&str], expected: &str) {
 }
 
 #[test]
+fn oversize_update_at_the_range_boundary_retains_and_renames_the_original_small_file() {
+    let dir = setup();
+    let repo = dir.path();
+    write_file(repo, "old/a", &"x".repeat(100));
+    commit(repo, "grow");
+    rewrite(
+        repo,
+        &[
+            "--ref",
+            "HEAD^..HEAD",
+            "--path-rename",
+            "old/:new/",
+            "--max-blob-size",
+            "10",
+            "--keep-last-small-blob",
+        ],
+    );
+    assert_eq!(
+        git(repo, &["ls-tree", "-r", "--name-only", "HEAD"]),
+        "keep\nnew/a"
+    );
+    assert_eq!(git(repo, &["show", "HEAD:new/a"]), "v1");
+}
+
+#[test]
+fn skipped_updates_still_check_inherited_text_and_keep_path_ownership() {
+    let dir = setup();
+    let repo = dir.path();
+    write_file(repo, "old/a", &"x".repeat(100));
+    commit(repo, "grow");
+    let rules = tempfile::NamedTempFile::new().unwrap();
+    fs::write(rules.path(), "v1==>removed\n").unwrap();
+    reject(
+        repo,
+        &[
+            "--ref",
+            "HEAD^..HEAD",
+            "--max-blob-size",
+            "10",
+            "--keep-last-small-blob",
+            "--replace-text",
+            rules.path().to_str().unwrap(),
+        ],
+        "inherited",
+    );
+    write_file(repo, "new/a", "conflict");
+    commit(repo, "occupy destination");
+    reject(
+        repo,
+        &[
+            "--max-blob-size",
+            "10",
+            "--keep-last-small-blob",
+            "--path-rename",
+            "old/:new/",
+        ],
+        "path conflict",
+    );
+}
+
+#[test]
 fn inherited_modified_and_deleted_paths_are_projected_at_the_boundary() {
     let dir = setup();
     let repo = dir.path();
@@ -651,6 +712,11 @@ fn a_later_size_filtered_gitmodules_cannot_orphan_an_inherited_gitlink() {
     git(repo, &["add", ".gitmodules"]);
     git(repo, &["commit", "--no-gpg-sign", "-qm", "update config"]);
     reject(repo, &["--max-blob-size", "100"], ".gitmodules");
+    reject(
+        repo,
+        &["--max-blob-size", "100", "--keep-last-small-blob"],
+        ".gitmodules",
+    );
     reject(
         repo,
         &["--ref", "HEAD^..HEAD", "--max-blob-size", "100"],

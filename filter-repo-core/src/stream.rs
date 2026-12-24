@@ -300,10 +300,10 @@ impl BlobTracker {
         id: &[u8],
         path: &[u8],
         lookups: &mut BlobLookups<'_>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Option<Suppression>> {
         if id.starts_with(b":") {
             let Some(mark) = commit::parse_mark_value(id, 1) else {
-                return Ok(false);
+                return Ok(None);
             };
             if self.modified_marks.contains_key(&mark) {
                 add_sample(&mut self.summary.modified_samples, path);
@@ -316,7 +316,7 @@ impl BlobTracker {
             if by_id && !by_size {
                 add_sample(&mut self.summary.sha_samples, path);
             }
-            return Ok(by_size || by_id);
+            return Ok(reference_suppression(by_id, by_size));
         }
         if ObjectFormat::from_hex(id).is_none() {
             return Err(io::Error::new(
@@ -335,7 +335,15 @@ impl BlobTracker {
         } else if by_id {
             add_sample(&mut self.summary.sha_samples, path);
         }
-        Ok(by_id || by_size)
+        Ok(reference_suppression(by_id, by_size))
+    }
+}
+
+fn reference_suppression(by_id: bool, by_size: bool) -> Option<Suppression> {
+    if by_id {
+        Some(Suppression::Id)
+    } else {
+        by_size.then_some(Suppression::Size)
     }
 }
 
@@ -351,14 +359,15 @@ impl BlobLookups<'_> {
         size: u64,
         oid: Option<&[u8]>,
     ) -> io::Result<Option<Suppression>> {
-        if policy.exceeds_limit(size) {
+        let oversized = policy.exceeds_limit(size);
+        if oversized && !policy.keep_last_small_blob {
             return Ok(Some(Suppression::Size));
         }
         let excluded = oid
             .map(|id| self.strip_ids.contains_hex(id))
             .transpose()?
             .unwrap_or(false);
-        Ok(excluded.then_some(Suppression::Id))
+        Ok(reference_suppression(excluded, oversized))
     }
 }
 
@@ -383,6 +392,11 @@ struct CommitContext<'a> {
 }
 
 impl CommitContext<'_> {
+    fn skip_oversize(&mut self, source: &[u8], change: &[u8]) -> io::Result<()> {
+        self.blobs.summary.oversize_updates_skipped += 1;
+        self.paths.retain_previous(source, change)
+    }
+
     fn push(
         &mut self,
         commit: &mut Commit,
@@ -467,15 +481,21 @@ impl CommitContext<'_> {
             }
             // A gitlink names a commit which need not exist locally.
             if let Some(change) = change {
-                let drop_blob = mode != b"160000"
-                    && self.blobs.suppress_reference(id, path, &mut self.lookups)?;
+                let reason = if mode == b"160000" {
+                    None
+                } else {
+                    self.blobs.suppress_reference(id, path, &mut self.lookups)?
+                };
+                if reason == Some(Suppression::Size) && self.plan.blob_policy.keep_last_small_blob {
+                    return self.skip_oversize(path, change);
+                }
                 if !self
                     .paths
-                    .modify(commit.header.len(), path, change, !drop_blob)?
+                    .modify(commit.header.len(), path, change, reason.is_none())?
                 {
                     return Ok(());
                 }
-                if drop_blob {
+                if reason.is_some() {
                     return delete_destination(commit, change);
                 }
             }
@@ -497,8 +517,14 @@ impl CommitContext<'_> {
         path: &[u8],
         data: Vec<u8>,
     ) -> io::Result<()> {
-        let summary = &mut self.blobs.summary;
         let rewrite = self.plan.blob_policy.rewrite(data, false)?;
+        if let BlobRewrite::Drop(Suppression::Size) = rewrite {
+            self.blobs.summary.stripped_by_size += 1;
+            add_sample(&mut self.blobs.summary.size_samples, path);
+            if self.plan.blob_policy.keep_last_small_blob {
+                return self.skip_oversize(path, change);
+            }
+        }
         let emit = self.paths.modify(
             commit.header.len(),
             path,
@@ -510,14 +536,12 @@ impl CommitContext<'_> {
                 if emit {
                     delete_destination(commit, change)?;
                 }
-                summary.stripped_by_size += 1;
-                add_sample(&mut summary.size_samples, path);
             }
             BlobRewrite::Keep { data, modified } => {
                 commit.push_change(change);
                 write_data(&mut commit.header, &data)?;
                 if modified {
-                    add_sample(&mut summary.modified_samples, path);
+                    add_sample(&mut self.blobs.summary.modified_samples, path);
                     self.blobs.modified_inline.insert(path.to_vec());
                 }
             }
@@ -954,6 +978,12 @@ pub(crate) fn process(
                         context
                             .lookups
                             .suppression(&plan.blob_policy, size, oid.as_deref())?;
+                    // An explicit ID deletion takes precedence over skipping
+                    // the update, but the object still counts for both rules.
+                    if suppression == Some(Suppression::Id) && plan.blob_policy.exceeds_limit(size)
+                    {
+                        context.blobs.by_size.record(mark, oid.clone());
+                    }
                     let rewrite = input.transfer_blob(
                         size,
                         suppression,

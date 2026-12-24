@@ -4,6 +4,13 @@ use crate::ports::{EventSink, PreviousMap, RewriteEvent, RewritePorts, RewriteRe
 use crate::rewrite_error::{ApplicationError, AtStage, Stage};
 use crate::stream::{self, StreamOutcome};
 
+// Low-level callers can supply a raw plan without using a validated façade.
+fn check_blob_policy(plan: &RewritePlan) -> Result<(), ApplicationError> {
+    plan.validate_blob_policy()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+        .at(Stage::Prepare)
+}
+
 /// Compatibility entry point for custom callbacks that return their own result.
 /// Use [run_with_context] when the callback publishes reports during execution.
 pub fn run(
@@ -34,6 +41,7 @@ pub fn run_with_context(
     events: EventSink<'_>,
     rewrite: impl FnOnce(RewriteContext<'_>, EventSink<'_>) -> Result<RewriteResult, ApplicationError>,
 ) -> Result<RewriteResult, ApplicationError> {
+    check_blob_policy(plan)?;
     repository
         .validate_refs(&plan.scope.refs)
         .at(Stage::ValidateRefs)?;
@@ -85,6 +93,7 @@ pub fn execute(
     ports: RewritePorts<'_>,
     previous_map: impl Into<PreviousMap>,
 ) -> Result<RewriteResult, ApplicationError> {
+    check_blob_policy(plan)?;
     RewriteContext {
         plan,
         warnings: Vec::new(),

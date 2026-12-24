@@ -161,6 +161,11 @@ fn dispatch(opts: &Options, interaction: Interaction) -> FilterRepoResult<()> {
                 Interaction::Terminal => rewrite_output::run(&plan, &opts.source, &opts.target),
             }
         }
-        Mode::Analyze => Ok(analysis::run_with(opts, interaction)?),
+        Mode::Analyze => {
+            if opts.keep_last_small_blob {
+                opts.validate_blob_inputs()?;
+            }
+            Ok(analysis::run_with(opts, interaction)?)
+        }
     }
 }

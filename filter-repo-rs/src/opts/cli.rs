@@ -61,7 +61,7 @@ fn resolve(
     if opts.detect_secrets {
         opts.validate_detection()?;
         opts.validate_detection_target(explicit_target)?;
-    } else if opts.mode == Mode::Filter {
+    } else if opts.mode == Mode::Filter || opts.keep_last_small_blob {
         opts.validate_blob_inputs()?;
     }
     overrides.apply(&mut opts.analyze);

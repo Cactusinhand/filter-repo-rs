@@ -145,6 +145,7 @@ pub enum PlanValidationError {
     EmptyRefs,
     EmptyRefName,
     PreviewRequiresDryRun,
+    UnsafeSizeFallback,
 }
 
 impl fmt::Display for PlanValidationError {
@@ -153,11 +154,25 @@ impl fmt::Display for PlanValidationError {
             Self::EmptyRefs => "rewrite plan requires at least one ref",
             Self::EmptyRefName => "rewrite plan contains an empty ref",
             Self::PreviewRequiresDryRun => "selector preview requires dry-run filter mode",
+            Self::UnsafeSizeFallback => {
+                "keeping the previous blob requires a size limit and a non-sensitive rewrite"
+            }
         })
     }
 }
 
 impl std::error::Error for PlanValidationError {}
+
+impl RewritePlan {
+    pub(crate) fn validate_blob_policy(&self) -> Result<(), PlanValidationError> {
+        if self.blob_policy.keep_last_small_blob
+            && (self.scope.sensitive || self.blob_policy.max_size.is_none())
+        {
+            return Err(PlanValidationError::UnsafeSizeFallback);
+        }
+        Ok(())
+    }
+}
 
 /// A plan that has passed domain-level invariants and can cross the
 /// compatibility façade into the application layer.
@@ -185,6 +200,7 @@ impl ValidatedRewritePlan {
         if plan.output_policy.preview_json && !plan.safety_policy.dry_run {
             return Err(PlanValidationError::PreviewRequiresDryRun);
         }
+        plan.validate_blob_policy()?;
         Ok(Self(plan, policies_prepared))
     }
 
@@ -396,6 +412,8 @@ pub struct PathCompatStats {
 pub struct StreamSummary {
     pub blob_tags_removed: usize,
     pub stripped_by_size: usize,
+    /// File updates skipped by size, including new files with no previous entry.
+    pub oversize_updates_skipped: usize,
     pub stripped_by_sha: usize,
     pub modified: usize,
     pub size_samples: Vec<Vec<u8>>,

@@ -103,6 +103,9 @@ pub struct Options {
     pub tag_rename: Option<(Vec<u8>, Vec<u8>)>,
     pub branch_rename: Option<(Vec<u8>, Vec<u8>)>,
     pub max_blob_size: Option<usize>,
+    /// With a size limit, skip oversized updates instead of deleting their paths.
+    /// Cannot be used during sensitive data removal.
+    pub keep_last_small_blob: bool,
     pub strip_blobs_with_ids: Option<PathBuf>,
     pub write_report: bool,
     pub write_report_json: bool,
@@ -168,6 +171,7 @@ impl Default for Options {
             tag_rename: None,
             branch_rename: None,
             max_blob_size: None,
+            keep_last_small_blob: false,
             strip_blobs_with_ids: None,
             write_report: false,
             write_report_json: false,
@@ -285,6 +289,7 @@ impl Options {
             || self.invert_paths
             || self.no_data
             || self.max_blob_size.is_some()
+            || self.keep_last_small_blob
             || self.strip_blobs_with_ids.is_some()
         {
             return Err(FilterRepoError::invalid_options(
@@ -311,7 +316,19 @@ impl Options {
     }
 
     // Called both by argument resolution and by direct library users.
-    fn validate_blob_inputs(&self) -> Result<(), FilterRepoError> {
+    pub(crate) fn validate_blob_inputs(&self) -> Result<(), FilterRepoError> {
+        if self.keep_last_small_blob {
+            if self.sensitive {
+                return Err(FilterRepoError::invalid_options(
+                    "--keep-last-small-blob cannot be combined with --sensitive because earlier contents may remain",
+                ));
+            }
+            if self.max_blob_size.is_none() || self.mode != Mode::Filter {
+                return Err(FilterRepoError::invalid_options(
+                    "--keep-last-small-blob requires --max-blob-size in filter mode",
+                ));
+            }
+        }
         if self.no_data && self.replace_text_file.is_some() {
             return Err(FilterRepoError::invalid_options(
                 "--no-data cannot be combined with --replace-text because replacement requires blob contents",
@@ -405,11 +422,13 @@ impl Options {
                 "selector preview requires dry-run filter mode",
             ));
         }
+        let mut blob_policy = filter_repo_core::plan::BlobPolicy::new(self.max_blob_size);
+        blob_policy.keep_last_small_blob = self.keep_last_small_blob;
         let plan = filter_repo_core::plan::RewritePlan {
             ref_policy: self.ref_policy(),
             commit_policy: self.commit_policy(),
             date_policy: self.date_policy(),
-            blob_policy: filter_repo_core::plan::BlobPolicy::new(self.max_blob_size),
+            blob_policy,
             message_policy: Default::default(),
             identity_policy: Default::default(),
             export: self.export_policy()?,

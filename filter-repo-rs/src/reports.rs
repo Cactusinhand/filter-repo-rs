@@ -10,6 +10,8 @@ const REPORT_SCHEMA_VERSION: u8 = 1;
 #[derive(Serialize)]
 struct Summary {
     blobs_stripped_by_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oversize_updates_skipped: Option<std::num::NonZeroUsize>,
     blobs_stripped_by_sha: usize,
     blobs_modified: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,6 +108,7 @@ pub(crate) fn build_report(result: &RewriteResult, timestamp: String) -> ReportD
         schema_version: REPORT_SCHEMA_VERSION,
         summary: Summary {
             blobs_stripped_by_size: summary.stripped_by_size,
+            oversize_updates_skipped: std::num::NonZeroUsize::new(summary.oversize_updates_skipped),
             blobs_stripped_by_sha: summary.stripped_by_sha,
             blobs_modified: summary.modified,
             blob_tags_removed: std::num::NonZeroUsize::new(summary.blob_tags_removed),
@@ -185,6 +188,9 @@ impl ReportData {
             "Blobs modified by replace-text: {}",
             self.summary.blobs_modified
         )?;
+        if let Some(count) = self.summary.oversize_updates_skipped {
+            writeln!(out, "Oversized file updates skipped: {count}")?;
+        }
         if let Some(count) = self.summary.blob_tags_removed {
             writeln!(out, "Blob tags removed: {count}")?;
         }

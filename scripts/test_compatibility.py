@@ -307,6 +307,19 @@ class Compatibility(unittest.TestCase):
             self.assertEqual(git(repo, "ls-tree", "--name-only", "HEAD"), b"small")
         self.assert_same_refs(rust, python)
 
+    def test_C4_opt_in_skips_oversized_updates_without_restoring_deleted_paths(self):
+        self.commit("small", {"grows": b"abc", "gone": b"yes"})
+        self.commit("delete", {"gone": None})
+        self.commit("large", {"grows": b"abcd", "gone": b"again", "new": b"huge"})
+        self.commit("again", {"grows": b"abcde", "other": b"ok"})
+        rust, python = self.pair()
+        self.rewrite(rust, "--max-blob-size", "3", "--keep-last-small-blob")
+        self.rewrite(python, "--strip-blobs-bigger-than", "3")
+        for repo in (rust, python):
+            self.assertEqual(git(repo, "ls-tree", "--name-only", "HEAD"), b"grows\nother")
+            self.assertEqual(git(repo, "show", "HEAD:grows"), b"abc")
+        self.assert_same_refs(rust, python)
+
     def test_C5_commit_and_ref_map_formats(self):
         old = self.commit("keep", {"src/file": b"data", "notes": b"omit"})
         pruned = self.commit("notes", {"notes": b"changed"})

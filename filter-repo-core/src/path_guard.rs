@@ -311,7 +311,7 @@ impl PathGuard {
     pub(crate) fn new(plan: &RewritePlan, strip_ids: bool) -> Self {
         let text_check = if !plan.blob_policy.has_replacements() {
             TextCheck::None
-        } else if plan.scope.sensitive {
+        } else if plan.scope.sensitive || plan.blob_policy.keep_last_small_blob {
             TextCheck::Retained
         } else {
             TextCheck::Moved
@@ -454,6 +454,21 @@ impl PathGuard {
                 // require an unambiguous pre-change source in the new tree.
                 FileChange::Copy { .. } | FileChange::Rename { .. } => return Err(conflict()),
             }
+        }
+        Ok(())
+    }
+
+    /// A skipped M is an unchanged entry. At a range boundary the original
+    /// path still needs projection and inherited-content checks.
+    pub(crate) fn retain_previous(&mut self, source: &[u8], change: &[u8]) -> io::Result<()> {
+        if self.boundary.is_some() {
+            let path = crate::file_changes::final_path(source).ok_or_else(invalid)?;
+            self.touched.remove(path.as_slice());
+        }
+        let (_, _, dest) = modify_fields(change).ok_or_else(invalid)?;
+        if crate::file_changes::final_path(dest).ok_or_else(invalid)? == b".gitmodules" {
+            // Never silently keep stale configuration for active submodules.
+            self.modules.dropped_config = true;
         }
         Ok(())
     }

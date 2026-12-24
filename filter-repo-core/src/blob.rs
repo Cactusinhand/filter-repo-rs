@@ -9,6 +9,8 @@ use crate::message::{
 #[derive(Default)]
 pub struct BlobPolicy {
     pub max_size: Option<usize>,
+    /// Skip size-only updates, leaving the rewritten first-parent entry intact.
+    pub keep_last_small_blob: bool,
     literal: LiteralMatcher,
     pairs: Vec<LiteralRule>,
     patterns: Vec<RegexRule>,
@@ -35,13 +37,18 @@ impl BlobPolicy {
     }
 
     pub fn from_bytes(max_size: Option<usize>, rules: &[u8]) -> io::Result<Self> {
+        let mut policy = Self::new(max_size);
+        policy.set_replacements(rules)?;
+        Ok(policy)
+    }
+
+    /// Compile replacement rules without resetting size policy.
+    pub fn set_replacements(&mut self, rules: &[u8]) -> io::Result<()> {
         let (literal, pairs) = LiteralMatcher::try_compile_policy(rules)?;
-        Ok(Self {
-            max_size,
-            literal,
-            pairs,
-            patterns: parse_regex_rules(rules, true)?,
-        })
+        self.patterns = parse_regex_rules(rules, true)?;
+        self.literal = literal;
+        self.pairs = pairs;
+        Ok(())
     }
 
     pub fn has_replacements(&self) -> bool {

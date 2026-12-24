@@ -235,6 +235,7 @@ pub(super) fn parse(
                 })?;
                 opts.max_blob_size = Some(n);
             }
+            "--keep-last-small-blob" => opts.keep_last_small_blob = true,
             "--strip-blobs-with-ids" => {
                 let p = require_arg_value(&mut it, "--strip-blobs-with-ids requires FILE")?;
                 opts.strip_blobs_with_ids = Some(PathBuf::from(p));

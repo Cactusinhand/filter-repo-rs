@@ -224,11 +224,18 @@ only to the current import. The original file-based constructors live in
   prefix index bounds the search without approximating matches.
 - `BlobPolicy` checks the original size and excluded ID before replacements.
   The stream selects and rewrites the destination once. A suppressed update
-  emits a deletion at that destination. An excluded inline change consumes
-  its payload without emitting it. Gitlinks skip blob lookup.
+  emits a deletion by default. With `keep_last_small_blob`, a size-only
+  exclusion leaves the first-parent entry unchanged. A range must still
+  project and check that entry. An explicit ID exclusion always deletes it.
+  Both repository and stream entry points reject this fallback in sensitive
+  mode or without a size limit. An excluded inline change consumes its
+  payload without emitting it. Gitlinks skip blob lookup.
   In-place path and metadata changes can reuse object IDs. Separate targets
-  and fetched sources transfer payloads. Raw dumps and reports preserve their
-  historical stream semantics. The adapter primes fast-import's alternate
+  and fetched sources transfer payloads. Raw dumps retain replayable contents.
+  In-place reports count distinct binary blob IDs before path filtering,
+  including annotated targets and excluding gitlinks. Explicit ID-only
+  exports and ID-based size and strip filters retain their zero payload count.
+  The adapter primes fast-import's alternate
   lookup before data transfer to avoid repacking unchanged objects.
 - Large literal replacements use ordered passes over private spools with an
   8 MiB in-memory threshold and a per-pass limit of the larger of 500 MiB or

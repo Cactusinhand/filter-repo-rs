@@ -280,7 +280,14 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                 },
                 HelpOption {
                     name: "--max-blob-size BYTES".to_string(),
-                    description: vec!["Drop blobs larger than BYTES".to_string()],
+                    description: vec!["Drop blobs larger than BYTES and delete their paths by default".to_string()],
+                },
+                HelpOption {
+                    name: "--keep-last-small-blob".to_string(),
+                    description: vec![
+                        "With --max-blob-size, skip oversized updates and keep the previous version.".to_string(),
+                        "Unavailable with --sensitive. Explicit blob ID removals still delete paths.".to_string(),
+                    ],
                 },
                 HelpOption {
                     name: "--strip-blobs-with-ids FILE".to_string(),

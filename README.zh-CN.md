@@ -333,6 +333,9 @@ filter-repo-rs --author-rewrite author-rules.txt \
 # 按大小阈值
 filter-repo-rs --max-blob-size 5M --write-report
 
+# 跳过超限更新，保留上一版小文件
+filter-repo-rs --max-blob-size 5M --keep-last-small-blob --write-report-json
+
 # 按指定 blob ID
 filter-repo-rs --strip-blobs-with-ids big-oids.txt --write-report
 ```
@@ -340,6 +343,10 @@ filter-repo-rs --strip-blobs-with-ids big-oids.txt --write-report
 每行填写一个完整的 blob ID。SHA-1 仓库使用 40 位十六进制，SHA-256 仓库使用 64 位。源仓库和目标仓库的对象格式必须一致。若 Git 无法提供过滤所需的对象大小，工具会停止执行。
 
 工具先筛选路径，再处理被过滤的文件更新。例如传入 `--path-rename src/:app/` 时，如果 `src/data` 的新版本超限，工具会在该提交中删除之前的 `app/data`。被排除的路径不会影响目标文件。
+
+默认删除超过上限的文件路径，刚好等于上限的文件会保留。要沿用 Python git-filter-repo 的大小过滤行为，可加 `--keep-last-small-blob`（Rust 中设置 `Options.keep_last_small_blob`）。工具会跳过超限更新，沿用改写后首父提交中的文件版本。新建或此前已删除的路径仍然不存在。显式删除和 `--strip-blobs-with-ids` 仍会删除路径，选中范围内指向超限文件对象的标签也会移除。
+
+该选项需要同时指定 `--max-blob-size`。由于历史内容可能继续可见，`--sensitive` 模式和相应预演均禁止使用。若跳过了文件更新，报告中的 `summary.oversize_updates_skipped` 会显示次数。多次更新可能引用同一个文件对象。
 
 </details>
 

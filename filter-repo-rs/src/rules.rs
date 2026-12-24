@@ -5,7 +5,7 @@ use std::io::{self, BufReader};
 use std::path::Path;
 
 use filter_repo_core::identity;
-use filter_repo_core::plan::{BlobPolicy, IdentityPolicy, MessagePolicy, RewritePlan};
+use filter_repo_core::plan::{IdentityPolicy, MessagePolicy, RewritePlan};
 
 use crate::strip_ids::StripShaLookup;
 
@@ -34,8 +34,8 @@ impl RuleFiles<'_> {
             )?;
         }
         if let Some(path) = self.text {
-            plan.blob_policy = load_rules(path, "--replace-text", sensitive, |bytes| {
-                BlobPolicy::from_bytes(plan.blob_policy.max_size, bytes)
+            load_rules(path, "--replace-text", sensitive, |bytes| {
+                plan.blob_policy.set_replacements(bytes)
             })?;
         }
         let author_rules = |path: Option<&Path>, flag: &str| {
