@@ -94,6 +94,12 @@ pub trait AbbreviationLookup {
 }
 
 pub trait HistorySource {
+    /// The exporter substituted object IDs for blob records for this report.
+    /// Count distinct source objects, including those on filtered paths.
+    fn count_blob_ids(&self) -> bool {
+        false
+    }
+
     /// Drained after the exporter exits and metadata checks have completed.
     fn take_signature_warnings(&self) -> Vec<SignatureWarning> {
         Vec::new()

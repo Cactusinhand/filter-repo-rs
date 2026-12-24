@@ -440,6 +440,9 @@ Real runs use `.git/filter-repo/`. Filter previews write optional reports under 
 - `report.txt` or `report.json` — optional summary with sample paths
 - `report.json` uses top-level `schema_version: 1`. `statistics.refs_rewritten`
   counts reference-name mappings in `ref-map`.
+- `statistics.blobs_processed` counts exported blobs before path filtering.
+  In-place reports can count distinct original IDs without exporting file contents.
+  Explicit `--no-data` and ID-only size or strip filters still report zero payloads.
 - In 1.3.0, the optional `warnings` array in a filter's `report.json` uses stable codes.
   `partial_sensitive` applies to scoped sensitive previews and rewrites.
   `missing_origin` appears only when a real sensitive rewrite would fetch but has no origin.

@@ -51,6 +51,7 @@ pub(crate) struct GitHistory<'a> {
     import_dir: Option<PathBuf>,
     import_format: Option<ObjectFormat>,
     policy: ExportPolicy,
+    report_blob_ids: bool,
     refs: &'a [String],
     quiet: bool,
     warnings: crate::signatures::Warnings,
@@ -58,6 +59,10 @@ pub(crate) struct GitHistory<'a> {
 }
 
 impl HistorySource for GitHistory<'_> {
+    fn count_blob_ids(&self) -> bool {
+        self.report_blob_ids && self.policy.no_data
+    }
+
     fn take_signature_warnings(&self) -> Vec<SignatureWarning> {
         self.warnings.take()
     }
@@ -251,6 +256,7 @@ impl<'a> GitHistory<'a> {
             import_dir: None,
             import_format: None,
             policy: policy.clone(),
+            report_blob_ids: false,
             refs,
             quiet: output.quiet,
             warnings: Default::default(),
@@ -266,6 +272,17 @@ impl<'a> GitHistory<'a> {
             crate::git_config::PackDefaults::read(self.git.target)
         };
         self
+    }
+
+    /// Full dumps need replayable contents. Explicit ID-only exports and
+    /// ID/size filters already reported zero exported payloads.
+    pub fn reuse_blob_ids(&mut self, output: &OutputPolicy, filters_by_id: bool) {
+        if !output.dump_streams || filters_by_id {
+            self.report_blob_ids = !self.policy.no_data
+                && !filters_by_id
+                && (output.write_report || output.write_report_json);
+            self.policy.no_data = true;
+        }
     }
 
     /// Attach the current run's private marks file only when opening the stream.

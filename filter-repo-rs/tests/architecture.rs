@@ -371,7 +371,6 @@ fn git_transports_do_not_depend_on_higher_level_rewrite_operations() {
         "git_inspect",
         "git_objects",
         "git_session",
-        "oid",
     ] {
         assert_boundary(module, &[&orchestration]);
     }

@@ -437,6 +437,9 @@ git -C restored-repo.git fsck --full
 - `report.txt` 或 `report.json` — 可选摘要及路径样本
 - `report.json` 顶层包含 `schema_version: 1`。`statistics.refs_rewritten`
   表示 `ref-map` 中的引用名称映射数量。
+- `statistics.blobs_processed` 表示路径筛选前导出的文件对象数。
+  原地改写生成报告时，可以直接对原始对象 ID 去重计数，无需导出文件内容。
+  显式使用 `--no-data` 或仅按 ID 处理大小和排除列表时，导出内容数仍记为零。
 - 1.3.0 的过滤报告 `report.json` 中，可选的 `warnings` 数组使用稳定代码。
   部分范围的敏感预演和正式改写都会记录 `partial_sensitive`。
   只有正式敏感改写需要拉取远端却找不到 origin 时，才会记录 `missing_origin`。

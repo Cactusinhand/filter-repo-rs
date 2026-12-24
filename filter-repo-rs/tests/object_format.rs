@@ -46,6 +46,27 @@ fn cli(repo: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn report_counts_only_new_blob_records_across_a_range_in_both_object_formats() {
+    for format in ["sha1", "sha256"] {
+        let Some(dir) = fixture(format) else { continue };
+        let repo = dir.path();
+        write_file(repo, "change", "new");
+        write_file(repo, "duplicate", "new");
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "only one new object"]);
+        cli(
+            repo,
+            &["--dry-run", "--ref", "HEAD^..HEAD", "--write-report-json"],
+        );
+        let report: serde_json::Value = serde_json::from_slice(
+            &fs::read(repo.join(".git/filter-repo/preview/report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["statistics"]["blobs_processed"], 1, "{format}");
+    }
+}
+
+#[test]
 fn detector_matches_real_sha256_blobs_and_preserves_preview() {
     let Some(dir) = fixture("sha256") else { return };
     let repo = dir.path();

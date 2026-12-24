@@ -46,14 +46,84 @@ fn different_paths_to_the_same_repository_still_reuse_ids() {
 }
 
 #[test]
-fn stream_dumps_and_blob_count_reports_keep_their_original_payloads() {
-    for flag in ["--write-report", "--write-report-json", "--dump-streams"] {
+fn reports_count_distinct_exported_blobs_before_path_filtering_without_reading_contents() {
+    for flag in ["--write-report", "--write-report-json"] {
         let repo = init_repo();
-        let (out, log) = run_cli_with_git_spy(&repo, &["--dry-run", flag]);
+        write_file(&repo, "copy", "hello");
+        write_file(&repo, "ignored", "other");
+        assert_eq!(run_git(&repo, &["add", "."]).0, 0);
+        assert_eq!(run_git(&repo, &["commit", "-qm", "two paths"]).0, 0);
+        let (out, log) = run_cli_with_git_spy(&repo, &["--dry-run", "--path", "README.md", flag]);
         assert!(out.status.success(), "{flag}: {out:?}");
+        let dir = repo.join(".git/filter-repo/preview");
+        if flag == "--write-report" {
+            let report = std::fs::read_to_string(dir.join("report.txt")).unwrap();
+            assert!(report.contains("Total blobs processed: 2"), "{report}");
+        } else {
+            let report: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+            assert_eq!(report["statistics"]["blobs_processed"], 2);
+        }
         let cmds = git_commands_for_repo(&repo, &log);
         let export = find_git_command(&cmds, "fast-export").unwrap();
-        assert!(!has_arg(export, "--no-data"), "{flag}: {export:?}");
+        assert!(has_arg(export, "--no-data"), "{flag}: {export:?}");
+    }
+}
+
+#[test]
+fn id_reports_match_payload_counts_for_annotated_and_lightweight_blob_tags() {
+    let repo = init_repo();
+    for (name, annotated) in [("solo", true), ("light", false)] {
+        write_file(&repo, name, name);
+        let (code, id, _) = run_git(&repo, &["hash-object", "-w", name]);
+        assert_eq!(code, 0);
+        let mut args = vec!["tag", name, id.trim()];
+        if annotated {
+            args.extend(["-a", "-m", name]);
+        }
+        assert_eq!(run_git(&repo, &args).0, 0);
+    }
+    assert_eq!(
+        run_git(
+            &repo,
+            &["tag", "-a", "duplicate", "HEAD:README.md", "-m", "tag"]
+        )
+        .0,
+        0
+    );
+    for dump in [true, false] {
+        let mut args = vec!["--dry-run", "--write-report-json"];
+        if dump {
+            args.push("--dump-streams");
+        }
+        let (out, log) = run_cli_with_git_spy(&repo, &args);
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(repo.join(".git/filter-repo/preview/report.json")).unwrap(),
+        )
+        .unwrap();
+        // Git exports the annotated target and the regular file once each.
+        // A lightweight blob tag alone produces no blob record.
+        assert_eq!(report["statistics"]["blobs_processed"], 2);
+        let cmds = git_commands_for_repo(&repo, &log);
+        let export = find_git_command(&cmds, "fast-export").unwrap();
+        assert_eq!(has_arg(export, "--no-data"), !dump, "{export:?}");
+    }
+}
+
+#[test]
+fn explicitly_id_only_and_size_filtered_reports_still_count_zero_payloads() {
+    for extra in [&["--no-data"][..], &["--max-blob-size", "100"]] {
+        let repo = init_repo();
+        let mut args = vec!["--dry-run", "--write-report-json"];
+        args.extend_from_slice(extra);
+        let (out, _) = run_cli_with_git_spy(&repo, &args);
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(repo.join(".git/filter-repo/preview/report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["statistics"]["blobs_processed"], 0);
     }
 }
 

@@ -8,7 +8,7 @@ use crate::file_changes::{
     compatible_gitlink, final_path, handle_file_change_with_policy, modify_fields, submodule_error,
 };
 use crate::message::{MessagePolicy, ShortHashMapper};
-use crate::object_id::ObjectFormat;
+use crate::object_id::{parse_sha_bytes, ObjectFormat};
 use crate::plan::{
     PathCompatStats, PathPolicy, Preview, RefChanges, RewritePlan, RewriteResult,
     RewriteStatistics, RewriteWarning, StreamSummary,
@@ -211,8 +211,33 @@ impl Suppressed {
     }
 }
 
+/// Store exact binary names only for reports substituting IDs for payloads.
+/// One set stays empty in a single-format repository.
+#[derive(Default)]
+struct ReportedBlobs {
+    sha1: HashSet<[u8; 20]>,
+    sha256: HashSet<[u8; 32]>,
+}
+
+impl ReportedBlobs {
+    fn record(&mut self, id: &[u8]) -> io::Result<()> {
+        if let Some(key) = parse_sha_bytes::<20>(id) {
+            self.sha1.insert(key);
+        } else if let Some(key) = parse_sha_bytes::<32>(id) {
+            self.sha256.insert(key);
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid blob object ID in export",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct BlobTracker {
+    reported_ids: Option<ReportedBlobs>,
     by_size: Suppressed,
     by_id: Suppressed,
     // Only index objects that are actually pinned by a tag. The number of
@@ -407,6 +432,11 @@ impl CommitContext<'_> {
         }
         let change = outcome.line.as_deref();
         if let Some((mode, id, path)) = modify_fields(line) {
+            if mode != b"160000" {
+                if let Some(ids) = &mut self.blobs.reported_ids {
+                    ids.record(id)?;
+                }
+            }
             if mode == b"160000" {
                 let source = final_path(path).ok_or_else(submodule_error)?;
                 let target = change
@@ -645,6 +675,15 @@ pub(crate) fn process(
     };
     context.blobs.summary.path_compat.policy =
         plan.path_policy.path_compat_policy.as_str().to_string();
+    if ports.history.count_blob_ids() {
+        let mut ids = ReportedBlobs::default();
+        // Git emits a blob record for annotated targets even without a
+        // matching file change. Lightweight tags alone emit no such record.
+        for tag in ports.history.tagged_blobs().iter().filter(|t| t.annotated) {
+            ids.record(&tag.oid)?;
+        }
+        context.blobs.reported_ids = Some(ids);
+    }
     let mut tags =
         crate::tagged_blobs::BlobTags::prepare(ports.history, &plan.blob_policy, strip_sha_lookup)?;
     context.blobs.by_id.ids = std::mem::take(&mut tags.by_id);
@@ -1038,6 +1077,9 @@ pub(crate) fn process(
     )?;
     if done {
         output.write_all(b"done\n")?;
+    }
+    if let Some(ids) = context.blobs.reported_ids.take() {
+        statistics.blobs_processed = ids.sha1.len() + ids.sha256.len();
     }
     let summary = context.blobs.finish();
     let mut excluded_blobs = context.blobs.by_id.ids;

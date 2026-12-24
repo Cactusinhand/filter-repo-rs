@@ -5,8 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::oid::parse_sha_bytes;
-use filter_repo_core::object_id::ObjectFormat;
+use filter_repo_core::object_id::{parse_sha_bytes, ObjectFormat};
 use filter_repo_core::ports::StripIds;
 use tempfile::NamedTempFile;
 

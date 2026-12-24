@@ -56,21 +56,13 @@ fn prepare(plan: &ValidatedRewritePlan) -> io::Result<PreparedRewrite<'_>> {
 
     let same_repo = git.source == git.target
         || git_dir(git.source)?.canonicalize()? == target_git_dir.canonicalize()?;
-    // Reports count exported payloads and raw dumps may be replayed. Preserve
-    // their historical behavior, including ID-only size and strip filters.
-    let output = &plan.output_policy;
-    let wants_payloads = output.write_report || output.write_report_json || output.dump_streams;
-    let filters_by_id = plan.blob_policy.max_size.is_some() || inputs.strip_ids.is_some();
-    let mut export = plan.export.clone();
-    export.no_data |= same_repo && !inputs.text_requested && (!wants_payloads || filters_by_id);
-
     // A failed input or capability check must not create a backup, fetch
     // into the current branch or migrate the source's remote-tracking refs.
     if let Some(ids) = &inputs.strip_ids {
         ids.validate_format(format)?;
     }
     let previous_map = artifacts::snapshot_previous_map(&debug_dir)?;
-    let history = GitHistory::prepare(git, &export, &plan.scope.refs, &plan.output_policy)?
+    let history = GitHistory::prepare(git, &plan.export, &plan.scope.refs, &plan.output_policy)?
         .with_pack_defaults(same_repo);
     let original = if plan.safety_policy.dry_run {
         None
@@ -142,14 +134,16 @@ pub(crate) fn run(
             })
             .transpose()
             .at(Stage::Prepare)?;
-        let history = history
-            .with_source(source, shared)
-            .with_marks(artifacts.marks_path())
-            .with_import(
-                import.as_ref().map(Import::path),
-                format,
-                inventory.as_ref(),
-            );
+        let mut history = history.with_source(source, shared);
+        if shared && !inputs.text_requested && inventory.is_some() {
+            let filters_by_id = plan.blob_policy.max_size.is_some() || inputs.strip_ids.is_some();
+            history.reuse_blob_ids(&plan.output_policy, filters_by_id);
+        }
+        let history = history.with_marks(artifacts.marks_path()).with_import(
+            import.as_ref().map(Import::path),
+            format,
+            inventory.as_ref(),
+        );
         let live = GitRefs(repo.target);
         let refs: &dyn filter_repo_core::ports::RefStore = match &import {
             Some(staged) => staged,
