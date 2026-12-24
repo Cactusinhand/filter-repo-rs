@@ -63,7 +63,7 @@ pub(crate) struct Commit {
     pub has_changes: bool,
     pub had_file_changes: bool,
     pub name: Vec<u8>,
-    oid: Option<Vec<u8>>,
+    pub(crate) oid: Option<Vec<u8>>,
     parents: Vec<ParentLine>,
 }
 

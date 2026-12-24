@@ -206,6 +206,8 @@ fn decimal_git_citations_survive_rename_without_rewriting_issue_numbers_and_coun
             "Introduced in {short}.\n\nRegression introduced by {short} (v1).\n\
          Compare {short}...abcdef12 and abcdef12..{short}.\n\
          In {short} (sample 46, 2023-11-14)\n\
+         As of {short} (sample\n46), not 82402537 (sample 47).\n\
+         Issue 82402537 (sample 46) is still an issue.\n\
          Follow-up to {short}. Merge commit '{short}'.\n\
          https://example.invalid/project/commit/{short}#commitcomment-82402537\n\
          {short} (sample 46, 2023-11-14)\n\

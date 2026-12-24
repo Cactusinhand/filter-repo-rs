@@ -544,6 +544,7 @@ type PriorMap = BTreeMap<Box<[u8]>, Option<Box<[u8]>>>;
 pub struct ShortHashMapper {
     lookup: PriorMap,
     regex: Regex,
+    numeric_subjects: BTreeMap<Box<[u8]>, Box<[u8]>>,
 }
 
 enum Destination<'a> {
@@ -586,35 +587,28 @@ fn has_revision_peer(before: &[u8], after: &[u8]) -> bool {
 
 // Git reference titles can contain balanced parentheses and line breaks.
 // Stop at the matching close so the date of a later citation cannot leak in.
-fn dated_reference(after: &[u8]) -> bool {
-    let Some(body) = after[..after.len().min(512)]
+const TITLE_LIMIT: usize = 512;
+
+fn reference_title(after: &[u8]) -> Option<&[u8]> {
+    let body = after[..after.len().min(TITLE_LIMIT)]
         .trim_ascii_start()
-        .strip_prefix(b"(")
-    else {
-        return false;
-    };
-    static TITLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?s-u)\A(?:.+(?:,| -)\s+[0-9]{4}-[0-9]{2}-[0-9]{2}",
-            r"|[0-9]{4}-[0-9]{2}-[0-9]{2},\s+.+)\z"
-        ))
-        .expect("valid reference format")
-    });
+        .strip_prefix(b"(")?;
     let mut depth = 0;
     for (end, &byte) in body.iter().enumerate() {
         match byte {
             b'(' => depth += 1,
-            b')' if depth == 0 => return TITLE.is_match(&body[..end]),
+            b')' if depth == 0 => return Some(body[..end].trim_ascii()),
             b')' => depth -= 1,
             _ => {}
         }
     }
-    false
+    None
 }
 
 // Digits alone are often issue numbers or generated counters. In a
 // streamed message require an explicit cue or the corresponding full ID.
 fn decimal_reference(
+    mapper: &ShortHashMapper,
     before: &[u8],
     key: &[u8],
     after: &[u8],
@@ -629,7 +623,8 @@ fn decimal_reference(
         }
     }
     let range = has_revision_peer(before, after);
-    let title = before.last().is_none_or(u8::is_ascii_whitespace) && dated_reference(after);
+    let title = before.last().is_none_or(u8::is_ascii_whitespace)
+        && reference_title(after).is_some_and(|title| mapper.matches_title(key, title));
     let before = before.trim_ascii_end();
     if before.ends_with(b"/commit/") || before.ends_with(b"/commits/") {
         return true;
@@ -693,6 +688,50 @@ fn decimal_reference(
 }
 
 impl ShortHashMapper {
+    // Only IDs beginning with seven digits can need this disambiguation.
+    // Keep the bounded subject, never the rest of a commit or an extra Git
+    // process per citation. Actual ID resolution still checks for ambiguity.
+    pub(crate) fn remember_numeric_subject(&mut self, id: &[u8], data: &[u8]) {
+        if !id
+            .get(..MIN_SHORT_HASH_LEN)
+            .is_some_and(|prefix| prefix.iter().all(u8::is_ascii_digit))
+        {
+            return;
+        }
+        let sample = &data[..data.len().min(TITLE_LIMIT + 1)];
+        let subject = sample.split(|&c| c == b'\n').next().unwrap_or_default();
+        if !subject.trim_ascii().is_empty() && subject.len() <= TITLE_LIMIT {
+            self.numeric_subjects.insert(id.into(), subject.into());
+        }
+    }
+
+    fn matches_title(&self, key: &[u8], title: &[u8]) -> bool {
+        static DATED: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"(?s-u)\A(?:.+(?:,| -)\s+[0-9]{4}-[0-9]{2}-[0-9]{2}",
+                r"|[0-9]{4}-[0-9]{2}-[0-9]{2},\s+.+)\z"
+            ))
+            .expect("valid reference format")
+        });
+        if DATED.is_match(title) {
+            return true;
+        }
+        fn words(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+            let trimmed = text.trim_ascii();
+            trimmed
+                .strip_suffix(b".")
+                .unwrap_or(trimmed)
+                .split(u8::is_ascii_whitespace)
+                .filter(|word| !word.is_empty())
+        }
+        self.numeric_subjects
+            .range::<[u8], _>((Included(key), Unbounded))
+            .next()
+            .is_some_and(|(oid, subject)| {
+                oid.starts_with(key) && !title.is_empty() && words(subject).eq(words(title))
+            })
+    }
+
     pub fn from_reader(rdr: impl BufRead) -> io::Result<Option<Self>> {
         let mut mapper = Self::empty()?;
         mapper.read_rows(rdr)?;
@@ -725,6 +764,7 @@ impl ShortHashMapper {
         Ok(Self {
             lookup: BTreeMap::new(),
             regex,
+            numeric_subjects: BTreeMap::new(),
         })
     }
 
@@ -822,7 +862,13 @@ impl ShortHashMapper {
             if streamed
                 && key.len() < ObjectFormat::Sha1.hex_len()
                 && key.iter().all(u8::is_ascii_digit)
-                && !decimal_reference(&data[..hit.start()], key, &data[hit.end()..], last_full)
+                && !decimal_reference(
+                    self,
+                    &data[..hit.start()],
+                    key,
+                    &data[hit.end()..],
+                    last_full,
+                )
             {
                 return false;
             }
@@ -1188,6 +1234,26 @@ mod tests {
                 .unwrap(),
             b"dddddddd"
         );
+    }
+
+    #[test]
+    fn undated_numeric_titles_need_the_matching_original_subject() {
+        let mut mapper = ShortHashMapper::empty().unwrap();
+        let id = b"656482830d000000000000000000000000000000";
+        let title = b"git-send-email: Generalize auto-cc recipient mechanism.\n\nnot indexed";
+        let reference =
+            b"done in 6564828 (git-send-email:\nGeneralize auto-cc recipient mechanism)";
+        assert!(!mapper.has_candidate(reference, true));
+        mapper.remember_numeric_subject(id, title);
+        assert!(mapper.has_candidate(reference, true));
+        assert!(!mapper.has_candidate(b"6564828 (not indexed)", true));
+        assert!(!mapper.has_candidate(b"6564828 (git-send-email: wrong title)", true));
+        mapper.remember_numeric_subject(b"badcafe000000000000000000000000000000000", title);
+        mapper.remember_numeric_subject(
+            b"1234567000000000000000000000000000000000",
+            &vec![b'x'; TITLE_LIMIT + 1],
+        );
+        assert_eq!(mapper.numeric_subjects.len(), 1);
     }
 
     #[test]

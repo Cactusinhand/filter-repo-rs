@@ -215,8 +215,11 @@ only to the current import. The original file-based constructors live in
   require an explicit commit cue or the matching full ID. Numeric cues
   include Git commit URLs, quoted commit references, revision ranges with
   a non-decimal hex peer and dated titles such as `--pretty=reference` output.
-  Phrases such as `introduced by` exclude
-  date-shaped numbers. Forward references
+  An undated parenthetical title can identify a reference if its words
+  match the source subject. Store only first lines up to 512 bytes for IDs
+  beginning with seven digits. The title check ignores whitespace and a
+  trailing period. Phrases such as `introduced by` exclude date-shaped numbers.
+  Forward references
   may remain unchanged. Query the live importer only for a matching mark,
   before framing the message or tag.
   Preserve the byte ranges and target marks of live references, including

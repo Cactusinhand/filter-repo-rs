@@ -387,6 +387,11 @@ impl CommitContext<'_> {
 
         if line.starts_with(b"data ") {
             let payload = input.read_data(line)?;
+            if output.import.is_some() {
+                if let (Some(mapper), Some(id)) = (&mut output.mapper, &commit.oid) {
+                    mapper.remember_numeric_subject(id, &payload);
+                }
+            }
             let message =
                 output.rewrite_message(&self.plan.message_policy, payload, commit.mark)?;
             return write_data(&mut commit.header, &message);
