@@ -632,6 +632,48 @@ fn embedded_merge_tags_warn_without_echoing_the_envelope() {
 }
 
 #[test]
+fn a_closed_metadata_pipe_preserves_the_incomplete_cat_file_diagnostic() {
+    let dir = fixture();
+    let repo = dir.path();
+    // More than 1 MiB of IDs. The test reader exits successfully without
+    // consuming any input, so the writer can fail before we observe EOF.
+    let mut importer = Command::new("git")
+        .current_dir(repo)
+        .args(["fast-import", "--quiet", "--done"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = std::io::BufWriter::new(importer.stdin.take().unwrap());
+    for _ in 0..32768 {
+        writeln!(
+            input,
+            "commit refs/heads/batch\ncommitter {ACTOR}\ndata 1\nx\n"
+        )
+        .unwrap();
+    }
+    writeln!(input, "done").unwrap();
+    input.flush().unwrap();
+    drop(input);
+    assert!(importer.wait().unwrap().success());
+    assert_eq!(git(repo, &["rev-list", "--count", "batch"]), "32768");
+    let before = git(repo, &["show-ref", "--head"]);
+    let (out, _) = run_cli_with_git_fault(
+        repo,
+        &["--force", "--dry-run", "--write-report-json"],
+        "cat-file --buffer --batch",
+        0,
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("incomplete cat-file batch response"),
+        "{out:?}"
+    );
+    assert_eq!(git(repo, &["show-ref", "--head"]), before);
+    assert!(!repo.join(".git/filter-repo/preview/report.json").exists());
+}
+
+#[test]
 fn a_short_metadata_batch_or_failed_reader_cannot_publish() {
     let temp = fixture();
     let p = temp.path();
@@ -645,8 +687,13 @@ fn a_short_metadata_batch_or_failed_reader_cannot_publish() {
             "",
         );
         assert!(!out.status.success(), "{out:?}");
+        let expected = if status == 0 {
+            "incomplete cat-file batch response"
+        } else {
+            "git cat-file --buffer --batch failed"
+        };
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("cat-file"),
+            String::from_utf8_lossy(&out.stderr).contains(expected),
             "{out:?}"
         );
         assert_eq!(git(p, &["show-ref", "--head"]), refs);

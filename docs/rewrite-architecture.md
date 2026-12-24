@@ -452,7 +452,10 @@ session. `inspection.rs` defines their shared read-only contracts.
   Each batch row must match the requested ID. An explicit `missing` record
   consumes one response for analysis and aborts detection. Truncated,
   mismatched or malformed rows fail before
-  the presenter can publish partial results.
+  the presenter can publish partial results. On premature EOF, wait for
+  Git and join the writer. An unsuccessful Git exit takes precedence.
+  With a successful exit, report the short response before a secondary
+  broken input pipe. A complete response still requires a successful write.
   `git_inspect.rs` supplies ref names, disk usage and checkout entries.
 
 ## Compatibility and packaging

@@ -325,8 +325,12 @@ impl<'a> GitReader<'a> {
                     query.label()
                 )));
             }
+            // A child that closes both pipes early can cause EOF and EPIPE
+            // in either order. Once Git has exited successfully, retain the
+            // protocol diagnostic. Still require a complete write on success.
+            let value = result?;
             written?;
-            result
+            Ok(value)
         })
     }
 }
