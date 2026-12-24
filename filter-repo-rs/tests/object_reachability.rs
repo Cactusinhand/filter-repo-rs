@@ -317,7 +317,7 @@ fn size_limits_apply_to_originals_even_when_the_replacement_is_larger() {
 
 #[test]
 fn sensitive_path_removal_cannot_silently_leave_a_tag_on_the_original() {
-    for mode in ["id", "payload", "miss", "same", "preview"] {
+    for mode in ["id", "report", "payload", "miss", "same", "preview"] {
         let (dir, oid) = fixture(true);
         let p = dir.path();
         let before = git(p, &["show-ref", "--head"]);
@@ -330,7 +330,8 @@ fn sensitive_path_removal_cannot_silently_leave_a_tag_on_the_original() {
             "--invert-paths",
         ];
         match mode {
-            "payload" => args.push("--write-report"),
+            "report" => args.push("--write-report"),
+            "payload" => args.push("--dump-streams"),
             "miss" | "same" => {
                 fs::write(
                     rules.path(),

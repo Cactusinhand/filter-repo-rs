@@ -312,6 +312,10 @@ fn linked_success_marker_or_input_map_aborts_before_migration_even_with_force() 
 fn ambiguous_or_incomplete_marks_do_not_replace_the_last_valid_file() {
     let temp = fixture();
     let repo = temp.path().join("work tree");
+    // A real replacement requires a blob before the commit. Reports alone
+    // can reuse IDs, in which case mark 1 would already be the commit.
+    let rules = temp.path().join("rules");
+    fs::write(&rules, "test content==>rewritten\n").unwrap();
     let meta = repo.join(".git/filter-repo");
     fs::create_dir(&meta).unwrap();
     let prior = meta.join("target-marks");
@@ -325,13 +329,13 @@ fn ambiguous_or_incomplete_marks_do_not_replace_the_last_valid_file() {
         format!(":1 {id}\n:2 {id}"),
     ] {
         fs::write(&prior, b"prior run").unwrap();
-        let (out, _) = common::run_cli_with_git_fault(
+        let (out, log) = common::run_cli_with_git_fault(
             &repo,
-            // The report requests blob data. Mark 1 is a blob and mark 2
-            // is the required commit, so a lone mark 1 is incomplete.
             &[
                 "--partial",
                 "--force",
+                "--replace-text",
+                rules.to_str().unwrap(),
                 "--write-report",
                 "--path-rename",
                 "old:new",
@@ -340,6 +344,9 @@ fn ambiguous_or_incomplete_marks_do_not_replace_the_last_valid_file() {
             0,
             &replacement,
         );
+        let cmds = common::git_commands_for_repo(&repo, &log);
+        let export = common::find_git_command(&cmds, "fast-export").unwrap();
+        assert!(!export.iter().any(|arg| arg == "--no-data"), "{export:?}");
         assert_eq!(out.status.code(), Some(1), "{replacement}: {out:?}");
         assert!(
             String::from_utf8_lossy(&out.stderr).contains("target-marks"),
