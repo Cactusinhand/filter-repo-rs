@@ -204,6 +204,8 @@ fn decimal_git_citations_survive_rename_without_rewriting_issue_numbers_and_coun
     let message = |short: &str| {
         format!(
             "Introduced in {short}.\n\nRegression introduced by {short} (v1).\n\
+         Compare {short}...abcdef12 and abcdef12..{short}.\n\
+         In {short} (sample 46, 2023-11-14)\n\
          Follow-up to {short}. Merge commit '{short}'.\n\
          https://example.invalid/project/commit/{short}#commitcomment-82402537\n\
          {short} (sample 46, 2023-11-14)\n\

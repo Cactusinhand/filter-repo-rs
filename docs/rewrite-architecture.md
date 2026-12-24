@@ -213,8 +213,9 @@ only to the current import. The original file-based constructors live in
   collisions with objects exported later. Only a historical mapping may
   resolve an abbreviation missing from the source. Bare decimal counters
   require an explicit commit cue or the matching full ID. Numeric cues
-  include Git commit URLs, quoted commit references and line-leading
-  `--pretty=reference` output. Phrases such as `introduced by` exclude
+  include Git commit URLs, quoted commit references, revision ranges with
+  a non-decimal hex peer and dated titles such as `--pretty=reference` output.
+  Phrases such as `introduced by` exclude
   date-shaped numbers. Forward references
   may remain unchanged. Query the live importer only for a matching mark,
   before framing the message or tag.

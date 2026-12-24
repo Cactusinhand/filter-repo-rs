@@ -559,6 +559,59 @@ struct Resolution<'map, 'id> {
 
 type CheckAbbreviation<'a> = &'a mut dyn FnMut(&[u8], &[u8], bool) -> io::Result<bool>;
 
+// Require at least one A-F digit on the other side of a Git range.
+// Two decimal endpoints are indistinguishable from a counter interval.
+fn has_revision_peer(before: &[u8], after: &[u8]) -> bool {
+    let is_peer = |s: &[u8]| {
+        (MIN_SHORT_HASH_LEN..=ObjectFormat::Sha256.hex_len()).contains(&s.len())
+            && s.iter().all(u8::is_ascii_hexdigit)
+            && s.iter().any(u8::is_ascii_alphabetic)
+    };
+    let separator = |b: &u8| !b.is_ascii_alphanumeric() && *b != b'_';
+    for dots in [b"...".as_slice(), b".."] {
+        if before
+            .strip_suffix(dots)
+            .and_then(|s| s.rsplit(separator).next())
+            .is_some_and(is_peer)
+            || after
+                .strip_prefix(dots)
+                .and_then(|s| s.split(separator).next())
+                .is_some_and(is_peer)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Git reference titles can contain balanced parentheses and line breaks.
+// Stop at the matching close so the date of a later citation cannot leak in.
+fn dated_reference(after: &[u8]) -> bool {
+    let Some(body) = after[..after.len().min(512)]
+        .trim_ascii_start()
+        .strip_prefix(b"(")
+    else {
+        return false;
+    };
+    static TITLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?s-u)\A(?:.+(?:,| -)\s+[0-9]{4}-[0-9]{2}-[0-9]{2}",
+            r"|[0-9]{4}-[0-9]{2}-[0-9]{2},\s+.+)\z"
+        ))
+        .expect("valid reference format")
+    });
+    let mut depth = 0;
+    for (end, &byte) in body.iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return TITLE.is_match(&body[..end]),
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
 // Digits alone are often issue numbers or generated counters. In a
 // streamed message require an explicit cue or the corresponding full ID.
 fn decimal_reference(
@@ -575,21 +628,8 @@ fn decimal_reference(
             return true;
         }
     }
-    // Recognize Git's "--pretty=reference" form even when a citation
-    // starts a line. Keep the search local to this number in long messages.
-    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?-u)\A \([^()\r\n]+, [0-9]{4}-[0-9]{2}-[0-9]{2}\)")
-            .expect("valid reference format")
-    });
-    if after.starts_with(b" (")
-        && before[before.len().saturating_sub(64)..]
-            .rsplit(|&b| b == b'\n')
-            .next()
-            .is_some_and(|line| matches!(line.trim_ascii(), b"" | b"-" | b"*"))
-        && REFERENCE.is_match(&after[..after.len().min(512)])
-    {
-        return true;
-    }
+    let range = has_revision_peer(before, after);
+    let title = before.last().is_none_or(u8::is_ascii_whitespace) && dated_reference(after);
     let before = before.trim_ascii_end();
     if before.ends_with(b"/commit/") || before.ends_with(b"/commits/") {
         return true;
@@ -604,6 +644,21 @@ fn decimal_reference(
         .rsplit(|c| !c.is_ascii_alphanumeric())
         .next()
         .unwrap_or_default();
+    if (range || title)
+        && !before.ends_with(b"#")
+        && ![
+            b"issue".as_slice(),
+            b"ticket",
+            b"job",
+            b"chore",
+            b"build",
+            b"counter",
+        ]
+        .iter()
+        .any(|word| cue.eq_ignore_ascii_case(word))
+    {
+        return true;
+    }
     if [
         b"commit".as_slice(),
         b"hash",
@@ -1133,6 +1188,33 @@ mod tests {
                 .unwrap(),
             b"dddddddd"
         );
+    }
+
+    #[test]
+    fn numeric_ranges_require_a_hex_peer_and_reference_titles_can_wrap() {
+        let mapper = ShortHashMapper::empty().unwrap();
+        for (text, expected) in [
+            ("89719209...262a6ef7", vec!["89719209", "262a6ef7"]),
+            ("262a6ef7..89719209", vec!["262a6ef7", "89719209"]),
+            ("In 1234567 (move f() to\nfoo, 2008-09-26)", vec!["1234567"]),
+            ("Since 1234567 (2016-02-29, move f())", vec!["1234567"]),
+            ("[2] 1234567 (move f() - 2016-02-29)", vec!["1234567"]),
+            ("tickets 1234567...7654321", vec![]),
+            ("from 1234567..7654321", vec![]),
+            ("range 1234567...v1", vec![]),
+            ("issue 1234567 (move f(), 2008-09-26)", vec![]),
+            ("abc1234x..1234567", vec![]),
+            (
+                "CI 1234567 (still running) see cc12345 (update, 2021-01-01)",
+                vec!["cc12345"],
+            ),
+        ] {
+            let found: Vec<_> = mapper
+                .candidates(text.as_bytes(), true)
+                .map(|m| std::str::from_utf8(m.as_bytes()).unwrap())
+                .collect();
+            assert_eq!(found, expected, "{text}");
+        }
     }
 
     #[test]
