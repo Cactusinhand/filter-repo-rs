@@ -15,6 +15,60 @@ use filter_repo_core::object_id::ObjectFormat;
 use filter_repo_core::plan::{RefSnapshot, RefUpdates, RewritePlan};
 use filter_repo_core::ports::{RefStore, StripIds};
 
+fn loose_directory(name: &[u8]) -> bool {
+    name.len() == 2 && name.iter().all(u8::is_ascii_hexdigit)
+}
+
+fn check_object_directory(dir: &Path) -> io::Result<()> {
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("linked object directory"));
+    }
+    Ok(())
+}
+
+/// Git maintenance can prune an empty loose-object directory between
+/// enumeration and publication. Recreate only that single component and
+/// recheck the destination. A missing source or pack stays an error.
+fn link_object(src: &Path, dst: &Path) -> io::Result<()> {
+    let dir = dst
+        .parent()
+        .ok_or_else(|| io::Error::other("missing object directory"))?;
+    let link = || {
+        check_object_directory(dir)?;
+        match fs::hard_link(src, dst) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && dst.symlink_metadata()?.is_file() =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match link() {
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && dir
+                    .file_name()
+                    .is_some_and(|n| loose_directory(n.as_encoded_bytes()))
+                && src.symlink_metadata()?.is_file() =>
+        {
+            check_object_directory(
+                dir.parent()
+                    .ok_or_else(|| io::Error::other("missing object store"))?,
+            )?;
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            link()
+        }
+        result => result,
+    }
+}
+
 pub(crate) struct Import<'a, G> {
     target: &'a Path,
     publication: &'a G,
@@ -254,6 +308,7 @@ impl<'a, G: PublicationGuard> Import<'a, G> {
     fn promote_objects(&self) -> io::Result<()> {
         // The temporary Git directory is a sibling of the marks file on
         // the target filesystem. Publish pack contents before their indices.
+        check_object_directory(&self.objects)?;
         let mut files = Vec::new();
         for entry in fs::read_dir(self.path.join("objects"))? {
             let entry = entry?;
@@ -262,15 +317,13 @@ impl<'a, G: PublicationGuard> Import<'a, G> {
             if key == b"info" {
                 continue;
             }
-            if !entry.file_type()?.is_dir()
-                || !(key == b"pack" || (key.len() == 2 && key.iter().all(u8::is_ascii_hexdigit)))
-            {
+            if !entry.file_type()?.is_dir() || !(key == b"pack" || loose_directory(key)) {
                 return Err(io::Error::other("unexpected staged object directory"));
             }
-            let dst = self.objects.join(name);
-            fs::create_dir_all(&dst)?;
-            if !dst.symlink_metadata()?.is_dir() {
-                return Err(io::Error::other("linked object directory"));
+            let dst = self.objects.join(&name);
+            if key == b"pack" {
+                fs::create_dir_all(&dst)?;
+                check_object_directory(&dst)?;
             }
             for item in fs::read_dir(entry.path())? {
                 let item = item?;
@@ -282,13 +335,7 @@ impl<'a, G: PublicationGuard> Import<'a, G> {
         }
         files.sort_by_key(|(path, _)| path.extension().is_some_and(|e| e == "idx"));
         for (src, dst) in files {
-            match fs::hard_link(&src, &dst) {
-                Ok(()) => {}
-                Err(e)
-                    if e.kind() == io::ErrorKind::AlreadyExists
-                        && dst.symlink_metadata()?.is_file() => {}
-                Err(e) => return Err(e),
-            }
+            link_object(&src, &dst)?;
         }
         Ok(())
     }
@@ -441,6 +488,55 @@ impl<G: PublicationGuard> RefStore for Import<'_, G> {
 mod tests {
     use super::*;
     use crate::strip_ids::StripShaLookup;
+
+    #[test]
+    fn promotion_recreates_a_loose_object_directory_pruned_after_inventory() {
+        let repo = tempfile::tempdir().unwrap();
+        let object = repo.path().join("staged");
+        fs::write(&object, b"staged object").unwrap();
+        let fanout = repo.path().join("ab");
+        let dest = fanout.join("1".repeat(38));
+        fs::create_dir(&fanout).unwrap();
+        // Concurrent Git maintenance unlinks packed objects and removes
+        // their empty directories while the private import is still open.
+        fs::remove_dir(&fanout).unwrap();
+        link_object(&object, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"staged object");
+        link_object(&object, &dest).unwrap();
+        assert_eq!(fs::read(&object).unwrap(), b"staged object");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promotion_rejects_a_redirected_fanout_directory() {
+        let repo = tempfile::tempdir().unwrap();
+        let elsewhere = repo.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let object = repo.path().join("staged");
+        fs::write(&object, b"staged object").unwrap();
+        let target = repo.path().join("ab");
+        std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
+        assert!(link_object(&object, &target.join("1".repeat(38))).is_err());
+        assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn missing_sources_stores_and_packs_are_not_recovered_as_loose_directories() {
+        let repo = tempfile::tempdir().unwrap();
+        let src = repo.path().join("staged");
+        let fanout = repo.path().join("ab");
+        assert_eq!(
+            link_object(&src, &fanout.join("x")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!fanout.exists());
+        fs::write(&src, b"object").unwrap();
+        for name in ["missing/ab", "pack", "zz"] {
+            let dir = repo.path().join(name);
+            assert!(link_object(&src, &dir.join("x")).is_err());
+            assert!(!dir.exists());
+        }
+    }
 
     struct Guard<'a> {
         target: &'a Path,

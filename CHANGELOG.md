@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Collapse empty merges whose filtered side branches now point into the first parent's history. Preserve independent history, explicit keep modes and merge changes.
 - Update unambiguous numeric commit citations in commit and annotated tag messages, including commit links and quoted IDs.
 - Reject truncated analysis inventories and unexpected trailing Git batch responses before publishing a report.
+- Recheck object directories during import and recover once if Git maintenance removes an empty loose-object directory. Missing staged objects and redirected directories still stop publication.
 
 ## [1.3.0] - 2026-12-22
 

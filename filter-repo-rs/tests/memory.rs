@@ -3,6 +3,13 @@ use filter_repo_rs as fr;
 mod common;
 use common::*;
 
+fn commit_files(repo: &std::path::Path, message: &str) {
+    for args in [&["add", "-A"][..], &["commit", "-qm", message]] {
+        let (code, _, err) = run_git(repo, args);
+        assert_eq!(code, 0, "git {args:?}: {err}");
+    }
+}
+
 #[test]
 fn memory_management_path_filtering_memory() {
     let repo = init_repo();
@@ -13,10 +20,9 @@ fn memory_management_path_filtering_memory() {
             let content = format!("content for dir {} file {}", dir, file);
             let file_path = dir_path.join(format!("file_{}.txt", file));
             std::fs::write(file_path, content).unwrap();
-            run_git(&repo, &["add", &format!("dir_{}/file_{}.txt", dir, file)]);
         }
     }
-    run_git(&repo, &["commit", "-m", "nested directories"]);
+    commit_files(&repo, "nested directories");
 
     let mut paths = Vec::new();
     for dir in 0..5 {
@@ -31,8 +37,8 @@ fn memory_management_path_filtering_memory() {
         force: true, // Use --force to bypass sanity checks for memory tests
         ..Default::default()
     };
-    let _result = fr::run(&opts);
-    let (_c, tree, _e) = run_git(
+    fr::run(&opts).expect("rewrite the thousand-file history");
+    let (code, tree, err) = run_git(
         &repo,
         &[
             "-c",
@@ -43,8 +49,12 @@ fn memory_management_path_filtering_memory() {
             "HEAD",
         ],
     );
-    let files: Vec<&str> = tree.split_whitespace().collect();
-    assert!(!files.is_empty() && files.len() < 1000);
+    assert_eq!(code, 0, "read rewritten tree: {err}");
+    let mut expected: Vec<_> = (0..5)
+        .flat_map(|dir| (0..100).map(move |file| format!("dir_{dir}/file_{file}.txt")))
+        .collect();
+    expected.sort();
+    assert_eq!(tree.lines().collect::<Vec<_>>(), expected);
 }
 
 #[test]
@@ -56,12 +66,8 @@ fn memory_management_blob_size_precomputation_stress() {
             let content = "x".repeat(size);
             let file_path = repo.join(format!("commit{}_file{}.txt", commit, file));
             std::fs::write(file_path, content).unwrap();
-            run_git(
-                &repo,
-                &["add", &format!("commit{}_file{}.txt", commit, file)],
-            );
         }
-        run_git(&repo, &["commit", "-m", &format!("commit {}", commit)]);
+        commit_files(&repo, &format!("commit {commit}"));
     }
     run_tool_expect_success(&repo, |o| {
         o.max_blob_size = Some(1000);
@@ -88,9 +94,8 @@ fn memory_management_repeated_operations_same_repository() {
         let size = 100 + (i * 15) % 3000;
         let content = "x".repeat(size);
         std::fs::write(repo.join(format!("file_{}.txt", i)), content).unwrap();
-        run_git(&repo, &["add", &format!("file_{}.txt", i)]);
     }
-    run_git(&repo, &["commit", "-m", "initial commit"]);
+    commit_files(&repo, "initial commit");
 
     for iteration in 0..50 {
         let threshold = 500 + (iteration * 50) % 2500;
@@ -102,9 +107,9 @@ fn memory_management_repeated_operations_same_repository() {
             force: true, // Use --force to bypass sanity checks for memory tests
             ..Default::default()
         };
-        let _result = fr::run(&opts);
+        fr::run(&opts).unwrap_or_else(|e| panic!("rewrite {iteration}: {e}"));
         if iteration % 10 == 0 {
-            let (_c, _tree, _e) = run_git(
+            let (code, tree, err) = run_git(
                 &repo,
                 &[
                     "-c",
@@ -115,6 +120,8 @@ fn memory_management_repeated_operations_same_repository() {
                     "HEAD",
                 ],
             );
+            assert_eq!(code, 0, "git ls-tree: {err}");
+            assert!(tree.lines().any(|p| p == "README.md"));
         }
     }
 }

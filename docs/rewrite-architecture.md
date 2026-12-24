@@ -333,7 +333,12 @@ Raw debug streams precede these corrections.
    proposed checkout paths against ignored and untracked files, including
    new backups. Case-insensitive comparisons use full Unicode folding and
    account for normalization. Recheck target refs and HEAD.
-4. Make the required objects available in the target and submit all direct
+4. Make the required objects available in the target. Recheck the object
+   directory before linking each staged file. If concurrent Git maintenance
+   removes an empty two-hex-digit directory, verify the source and object
+   store, recreate that one directory and retry once. Missing source
+   objects, linked directories or unresolved failures stop publication.
+   Publish packs before their indexes. Submit all direct
    ref edits, including tracking-ref retirement, in one `update-ref --stdin`
    transaction with expected old IDs. First claim `recovery.json` exclusively
    with the original and proposed refs and HEAD, then move any prior success
