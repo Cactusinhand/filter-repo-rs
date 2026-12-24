@@ -212,7 +212,10 @@ only to the current import. The original file-based constructors live in
   `git cat-file --batch-check` process and an 8,192-entry cache. This catches
   collisions with objects exported later. Only a historical mapping may
   resolve an abbreviation missing from the source. Bare decimal counters
-  require an explicit commit cue or the matching full ID. Forward references
+  require an explicit commit cue or the matching full ID. Numeric cues
+  include Git commit URLs, quoted commit references and line-leading
+  `--pretty=reference` output. Phrases such as `introduced by` exclude
+  date-shaped numbers. Forward references
   may remain unchanged. Query the live importer only for a matching mark,
   before framing the message or tag.
   Preserve the byte ranges and target marks of live references, including

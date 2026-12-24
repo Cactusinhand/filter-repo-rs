@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::io::{self, BufRead, Write};
 use std::ops::Bound::{Included, Unbounded};
+use std::sync::LazyLock;
 
 use aho_corasick::AhoCorasick;
 use regex::bytes::{Captures, NoExpand, Regex, RegexBuilder};
@@ -563,6 +564,7 @@ type CheckAbbreviation<'a> = &'a mut dyn FnMut(&[u8], &[u8], bool) -> io::Result
 fn decimal_reference(
     before: &[u8],
     key: &[u8],
+    after: &[u8],
     last_full: Option<regex::bytes::Match<'_>>,
 ) -> bool {
     if let Some(id) = last_full {
@@ -573,14 +575,36 @@ fn decimal_reference(
             return true;
         }
     }
+    // Recognize Git's "--pretty=reference" form even when a citation
+    // starts a line. Keep the search local to this number in long messages.
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?-u)\A \([^()\r\n]+, [0-9]{4}-[0-9]{2}-[0-9]{2}\)")
+            .expect("valid reference format")
+    });
+    if after.starts_with(b" (")
+        && before[before.len().saturating_sub(64)..]
+            .rsplit(|&b| b == b'\n')
+            .next()
+            .is_some_and(|line| matches!(line.trim_ascii(), b"" | b"-" | b"*"))
+        && REFERENCE.is_match(&after[..after.len().min(512)])
+    {
+        return true;
+    }
     let before = before.trim_ascii_end();
+    if before.ends_with(b"/commit/") || before.ends_with(b"/commits/") {
+        return true;
+    }
+    let before = match before.last() {
+        Some(b'\'' | b'"' | b'`' | b'(' | b'[') => before[..before.len() - 1].trim_ascii_end(),
+        _ => before,
+    };
     let cue = before
         .strip_suffix(b":")
         .unwrap_or(before)
         .rsplit(|c| !c.is_ascii_alphanumeric())
         .next()
         .unwrap_or_default();
-    [
+    if [
         b"commit".as_slice(),
         b"hash",
         b"short",
@@ -592,6 +616,25 @@ fn decimal_reference(
     ]
     .iter()
     .any(|word| cue.eq_ignore_ascii_case(word))
+    {
+        return true;
+    }
+    // "in", "by" and "to" alone are too common in dates and issue
+    // descriptions. Require a complete phrase and leave issue markers alone.
+    if key.len() == 8 && matches!(&key[..2], b"19" | b"20") {
+        let pair = |i: usize| (key[i] - b'0') * 10 + (key[i + 1] - b'0');
+        if (1..=12).contains(&pair(4)) && (1..=31).contains(&pair(6)) {
+            return false;
+        }
+    }
+    static PHRASE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i-u)\b(?:(?:introduced|fixed|added|removed|broken|reverted)\s+(?:in|by)",
+            r"|follow[-\s]up(?:\s+commit)?\s+to(?:\s+parent)?|bisects\s+to|commit\s*#)\z"
+        ))
+        .expect("valid commit cue")
+    });
+    PHRASE.is_match(&before[before.len().saturating_sub(64)..])
 }
 
 impl ShortHashMapper {
@@ -724,7 +767,7 @@ impl ShortHashMapper {
             if streamed
                 && key.len() < ObjectFormat::Sha1.hex_len()
                 && key.iter().all(u8::is_ascii_digit)
-                && !decimal_reference(&data[..hit.start()], key, last_full)
+                && !decimal_reference(&data[..hit.start()], key, &data[hit.end()..], last_full)
             {
                 return false;
             }
@@ -1090,6 +1133,36 @@ mod tests {
                 .unwrap(),
             b"dddddddd"
         );
+    }
+
+    #[test]
+    fn decimal_cues_leave_calendar_dates_and_issue_descriptions_alone() {
+        let mapper = ShortHashMapper::empty().unwrap();
+        for example in [
+            "introduced in 20240418",
+            "Fixed in 20220807",
+            "issue 82402537 (overview, 2024-12-01)",
+            "build 82402537 (stable, 2024-12-01)",
+            "Follow-up to #82402537",
+            "ticket #82402537 (migration, 2024-12-01)",
+            "https://example.invalid/pull/82402537",
+            "https://example.invalid/commit/abc#commitcomment-82402537",
+            "in 82402537",
+        ] {
+            assert!(!mapper.has_candidate(example.as_bytes(), true), "{example}");
+        }
+        for example in [
+            "commit 20240418",
+            "Introduced in 4802426.",
+            "introduced by 7471743 (v1)",
+            "Merge commit '74359821'",
+            "follow-up commit to 5823179",
+            "https://example.invalid/commit/4520534",
+            "https://example.invalid/commits/4520534",
+            "82402537 (sample 46, 2023-11-14)",
+        ] {
+            assert!(mapper.has_candidate(example.as_bytes(), true), "{example}");
+        }
     }
 
     #[test]

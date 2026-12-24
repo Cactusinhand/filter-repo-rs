@@ -195,6 +195,34 @@ fn seeded_map_does_not_turn_decimal_counters_into_references() {
 }
 
 #[test]
+fn decimal_git_citations_survive_rename_without_rewriting_issue_numbers_and_counters() {
+    let dir = fixture();
+    let repo = dir.path();
+    let tree = git(repo, &["write-tree"]);
+    let id = object_commit(repo, &tree, &[], "", "sample 46", "refs/heads/main");
+    assert_eq!(&id[..8], "82402537");
+    let message = |short: &str| {
+        format!(
+            "Introduced in {short}.\n\nRegression introduced by {short} (v1).\n\
+         Follow-up to {short}. Merge commit '{short}'.\n\
+         https://example.invalid/project/commit/{short}#commitcomment-82402537\n\
+         {short} (sample 46, 2023-11-14)\n\
+         chore 82402537, fixes #82402537, issue 82402537, in 82402537, build 82402537"
+        )
+    };
+    let old = message(&id[..8]);
+    object_commit(repo, &tree, &[&id], "", &old, "refs/heads/main");
+    git(repo, &["tag", "-a", "release", "-m", &old]);
+    let out = run(repo, &["--path-rename", "old:new"]);
+    assert!(out.status.success(), "{out:?}");
+    let new = git(repo, &["rev-parse", "HEAD^"]);
+    assert_ne!(new, id);
+    let expected = message(&new[..8]);
+    assert_eq!(git(repo, &["log", "-1", "--format=%B"]), expected);
+    assert!(git(repo, &["cat-file", "tag", "release"]).ends_with(&expected));
+}
+
+#[test]
 fn historical_message_ids_follow_the_current_import_and_custom_ref_tips() {
     let dir = fixture();
     let p = dir.path();
