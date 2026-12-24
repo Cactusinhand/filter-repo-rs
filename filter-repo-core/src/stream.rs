@@ -732,6 +732,12 @@ pub(crate) fn process(
     }
     let mut state = ParseState::Idle;
     let mut emitted_marks = HashSet::new();
+    // A pure rename never needs a second graph. Only selectors and skipped
+    // updates can empty an entire side of a merge under automatic pruning.
+    let mut ancestry = (!plan.commit_policy.keep_degenerate
+        && !plan.commit_policy.keep_empty
+        && (plan.path_policy.has_selectors() || plan.blob_policy.keep_last_small_blob))
+        .then(commit::Ancestry::default);
     let mut ref_renames = BTreeSet::new();
     let mut annotated_tag_refs = BTreeSet::new();
     let mut updated_branch_refs = BTreeSet::new();
@@ -1029,6 +1035,7 @@ pub(crate) fn process(
                         &emitted_marks,
                         &mut output.links,
                         &mut output.commits.pairs,
+                        &mut ancestry,
                     );
                     output.write_all(&bytes)?;
                     if let Some(mark) = mark {

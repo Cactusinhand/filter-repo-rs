@@ -207,6 +207,23 @@ class Compatibility(unittest.TestCase):
             self.assertEqual(changes(repo, "other"), 0)
         self.assert_same_refs(rust, python)
 
+    def test_C2_newly_redundant_side_collapses_to_surviving_parent(self):
+        self.commit("base", {"src/f": b"old"})
+        git(self.seed, "branch", "side")
+        self.commit("first", {"src/f": b"latest"})
+        git(self.seed, "checkout", "-q", "side")
+        self.commit("ignored", {"old": b"unrelated"})
+        git(self.seed, "checkout", "-q", "main")
+        git(self.seed, "merge", "-q", "--no-ff", "-m", "merge", "side")
+        git(self.seed, "tag", "-a", "merged", "-m", "merged")
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(repo, "--path", "src/")
+            self.assertEqual(git(repo, "rev-list", "--count", "--all"), b"2")
+            self.assertEqual(git(repo, "log", "-1", "--format=%s", "HEAD"), b"first")
+            self.assertEqual(git(repo, "show", "merged:src/f"), b"latest")
+        self.assert_same_refs(rust, python)
+
     def test_C3_annotated_and_lightweight_tags_and_branches(self):
         self.commit("base", {"src/f": b"old"})
         git(self.seed, "tag", "-a", "release-1", "-m", "release")
@@ -316,7 +333,9 @@ class Compatibility(unittest.TestCase):
         self.rewrite(rust, "--max-blob-size", "3", "--keep-last-small-blob")
         self.rewrite(python, "--strip-blobs-bigger-than", "3")
         for repo in (rust, python):
-            self.assertEqual(git(repo, "ls-tree", "--name-only", "HEAD"), b"grows\nother")
+            self.assertEqual(
+                git(repo, "ls-tree", "--name-only", "HEAD"), b"grows\nother"
+            )
             self.assertEqual(git(repo, "show", "HEAD:grows"), b"abc")
         self.assert_same_refs(rust, python)
 

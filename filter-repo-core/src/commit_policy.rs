@@ -1,5 +1,8 @@
 //! Commit framing and parent resolution. The stream owns the transport;
 //! the policy decides whether the resulting commit belongs in the history.
+mod ancestry;
+pub(crate) use ancestry::Ancestry;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::plan::{CommitPolicy, ImportLinks, RefPolicy};
@@ -115,15 +118,32 @@ impl Commit {
         emitted: &HashSet<u32>,
         links: &mut ImportLinks,
         pairs: &mut Vec<(Vec<u8>, Option<u32>)>,
+        ancestry: &mut Option<Ancestry>,
     ) -> Vec<u8> {
         let was_merge = self.parents.len() >= 2;
-        let parents = resolve_parents(
+        if ancestry.as_mut().is_some_and(|g| g.record(&self).is_none()) {
+            *ancestry = None;
+        }
+        let start = links.parents.len();
+        let mut parents = resolve_parents(
             &mut self.header,
             &self.parents,
             emitted,
             &links.aliases,
             &mut links.parents,
         );
+        if parents.count > 1
+            && !policy.keep_degenerate
+            && !self.has_changes
+            && ancestry
+                .as_ref()
+                .is_some_and(|g| g.redundant_sides(&self, &links.aliases) == Some(true))
+        {
+            // No projected changes: aliasing to the first parent preserves
+            // both the exact tree and every surviving side's reachability.
+            parents.count = 1;
+            links.parents.truncate(start + 1);
+        }
         links.ends.push(links.parents.len());
         if let Some(mark) = self.mark {
             links.tip(&self.name, mark);
@@ -389,6 +409,7 @@ mod tests {
             &emitted,
             &mut links,
             &mut pairs,
+            &mut None,
         );
         assert!(kept.ends_with(b"from :1\n\n"));
         assert_eq!(pairs.pop(), Some((b"abc".to_vec(), Some(4))));
@@ -401,6 +422,7 @@ mod tests {
             &emitted,
             &mut links,
             &mut pairs,
+            &mut None,
         );
         assert_eq!(
             alias,

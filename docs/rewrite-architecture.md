@@ -280,6 +280,11 @@ only to the current import. The original file-based constructors live in
   `CommitPolicy` decides whether an empty or degenerate merge survives.
   Automatic pruning preserves originally empty commits. A tag reset without
   a parent clears importer state before the next independent root.
+  Path selection and skipped oversized updates can leave a side pointing
+  to an ancestor of the first parent. A run-length index of the original
+  graph checks that this redundancy arose during pruning. Collapse an empty
+  merge only if every side is covered. Keep the merge on incomplete graph
+  evidence, including external range parents. Pure renames skip this index.
   `RefPolicy` uses byte prefixes for commit, reset and annotated-tag names.
 
 ## Post-import order

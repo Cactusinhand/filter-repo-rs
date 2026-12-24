@@ -148,6 +148,133 @@ fn auto_pruning_keeps_a_preexisting_empty_release_commit_but_drops_newly_empty_c
 }
 
 #[test]
+fn path_pruning_collapses_only_newly_redundant_merge_parents() {
+    for (extra, prune) in [
+        (&[][..], true),
+        (&["--prune-degenerate", "always"], true),
+        (&["--prune-degenerate", "never"], false),
+        (&["--no-ff"], false),
+    ] {
+        let dir = fixture();
+        let repo = dir.path();
+        let root = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "-qb", "side"]);
+        write_file(repo, "drop", "off scope");
+        let hidden = commit(repo, "hidden side");
+        git(repo, &["checkout", "-q", "main"]);
+        write_file(repo, "main.txt", "still here");
+        let first = commit(repo, "survives");
+        git(repo, &["merge", "--no-ff", "-qm", "merge side", "side"]);
+        let merge = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["tag", "-a", "point", "-m", "merged"]);
+        git(repo, &["branch", "also"]);
+        let out = cli_command()
+            .current_dir(repo)
+            .args(["--force", "--path", "main.txt"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{extra:?} {out:?}");
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let zero = "0".repeat(merge.len());
+        assert_eq!(mapped(repo, &hidden), zero);
+        assert_eq!(git(repo, &["rev-parse", "side"]), mapped(repo, &root));
+        if prune {
+            assert_eq!(mapped(repo, &merge), zero, "{extra:?}");
+            assert_eq!(head, mapped(repo, &first));
+        } else {
+            assert_eq!(mapped(repo, &merge), head);
+            assert_eq!(
+                git(repo, &["show", "-s", "--format=%P", "HEAD"]),
+                format!("{} {}", mapped(repo, &first), mapped(repo, &root))
+            );
+        }
+        assert_eq!(git(repo, &["rev-parse", "point^{}"]), head);
+        assert_eq!(git(repo, &["rev-parse", "also"]), head);
+        assert_eq!(git(repo, &["show", "HEAD:main.txt"]), "still here");
+        git(repo, &["fsck", "--full", "--no-dangling"]);
+    }
+}
+
+#[test]
+fn an_unchanged_tree_does_not_discard_a_side_with_independent_history() {
+    let dir = fixture();
+    let repo = dir.path();
+    git(repo, &["checkout", "-qb", "side"]);
+    write_file(repo, "main.txt", "side");
+    let kept = commit(repo, "independent side change");
+    write_file(repo, "unselected", "last change disappears");
+    commit(repo, "side noise");
+    git(repo, &["checkout", "-q", "main"]);
+    write_file(repo, "main.txt", "first");
+    let first = commit(repo, "main survives");
+    git(
+        repo,
+        &["merge", "-s", "ours", "-qm", "intentional merge", "side"],
+    );
+    let merge = git(repo, &["rev-parse", "HEAD"]);
+    let out = cli_command()
+        .current_dir(repo)
+        .args(["--force", "--path", "main.txt"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), mapped(repo, &merge));
+    assert_eq!(
+        git(repo, &["show", "-s", "--format=%P", "HEAD"]),
+        format!("{} {}", mapped(repo, &first), mapped(repo, &kept))
+    );
+    assert_eq!(git(repo, &["show", "HEAD:main.txt"]), "first");
+    assert_eq!(git(repo, &["show", "HEAD^2:main.txt"]), "side");
+}
+
+#[test]
+fn octopus_pruning_requires_every_side_to_be_covered_by_the_first_parent() {
+    for independent in [false, true] {
+        let dir = fixture();
+        let repo = dir.path();
+        let root = git(repo, &["rev-parse", "HEAD"]);
+        let mut sides = Vec::new();
+        for side in ["one", "two"] {
+            git(repo, &["checkout", "-qb", side, &root]);
+            if independent && side == "two" {
+                write_file(repo, "main.txt", "side");
+                commit(repo, "independent");
+            }
+            write_file(repo, side, "ignored");
+            sides.push(commit(repo, "ignored change"));
+            git(repo, &["checkout", "-q", "main"]);
+        }
+        write_file(repo, "main.txt", "first");
+        let first = commit(repo, "survives");
+        git(
+            repo,
+            &["merge", "-s", "ours", "-qm", "octopus", "one", "two"],
+        );
+        let merge = git(repo, &["rev-parse", "HEAD"]);
+        let out = cli_command()
+            .current_dir(repo)
+            .args(["--force", "--path", "main.txt", "--write-report-json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let zero = "0".repeat(merge.len());
+        assert!(sides.iter().all(|old| mapped(repo, old) == zero));
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        if independent {
+            assert_eq!(mapped(repo, &merge), head);
+            assert_eq!(git(repo, &["show", "two:main.txt"]), "side");
+            git(repo, &["merge-base", "--is-ancestor", "two", "HEAD"]);
+        } else {
+            assert_eq!(mapped(repo, &merge), zero);
+            assert_eq!(head, mapped(repo, &first));
+        }
+        assert_eq!(git(repo, &["show", "HEAD:main.txt"]), "first");
+        git(repo, &["fsck", "--full", "--no-dangling"]);
+    }
+}
+
+#[test]
 fn output_ref_lock_leaves_every_original_ref_and_head_untouched() {
     let seed = fixture();
     let p = seed.path();

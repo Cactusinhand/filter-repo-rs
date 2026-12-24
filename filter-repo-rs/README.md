@@ -69,6 +69,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - Filter previews leave rewrite maps and markers untouched. Optional reports use `.git/filter-repo/preview/`.
 - Leave out `--no-data` when using `--replace-text`. Store one full blob ID per line for `--strip-blobs-with-ids`, matching the repository format. Use the same object format for both repositories.
 - Rust callers selecting specific `Options.refs` get a partial rewrite. The default `["--all"]` means a full rewrite unless `partial` is set.
+- Path pruning can collapse an empty merge when each filtered side becomes redundant with the first parent's history. Use `--prune-degenerate never` to retain degenerate merges.
 - Only `--dump-streams` writes raw debug exports. They can contain removed data. Inspect reports, old exports, backups and detection drafts before sharing.
 - In a range, `--replace-text` checks unchanged inherited files that move. With `--sensitive` it checks all retained inherited files. Include the parent history if a rule matches. A selected tag that still exposes removed content stops a sensitive rewrite.
 - Repeat rewrites make a private temporary copy of a previous `commit-map` of 1 MiB or more. Reserve disk space for it. The index is built only for potential message references.

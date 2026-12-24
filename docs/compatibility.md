@@ -3,7 +3,7 @@
 [中文](#zh-cn)
 
 The comparison uses this checkout and Python git-filter-repo
-2.47.0 (`a40bce548d2c`) with Git 2.55.0 on macOS ARM64. The 18 cases cover the
+2.47.0 (`a40bce548d2c`) with Git 2.55.0 on macOS ARM64. The 19 cases cover the
 examples below. A passing comparison includes the documented differences.
 
 **Review literal file selectors before a destructive rewrite.** In the test
@@ -16,7 +16,7 @@ in other names. Use a trailing slash for directories.
 | Group | Cases | Observed behavior |
 | --- | ---: | --- |
 | C1 · Paths | 5 | Rust uses byte prefixes for literal selection and renaming. Python leaves the same-prefix sibling alone. The anchored regex, glob inversion and directory rename examples agree. |
-| C2 · Pruning | 1 | Automatic pruning removes a notes-only file change and keeps both ordered merge parents. |
+| C2 · Pruning | 2 | Both preserve ordered independent parents. A side pruned back to an ancestor of the first parent also loses its empty merge. Rust preserves independent roots and originally empty single-parent commits. |
 | C3 · Refs | 2 | Both preserve the checked-out branch, migrate a topic branch, and rename lightweight and annotated tags in the fixtures. The branch rename compares Rust's `--branch-rename` with a fixed Python refname callback. |
 | C4 · Content and identities | 3 | Both allow a blob exactly at the limit. Rust normally deletes a path that grows too large. Add `--keep-last-small-blob` to skip that update as Python does. Sensitive mode rejects this fallback. Rust retains the original annotated tagger under `--mailmap`. Python remaps it, changing the tag ID. Audit taggers separately when removing personal data. |
 | C5 · Maps | 1 | Both encode a pruned commit with a zero ID. Rust writes a headerless `commit-map` and only emits `ref-map` for name changes, as old/new names. Python includes headers and reports old/new IDs per original ref. |
@@ -46,7 +46,7 @@ The comparison is optional and separate from the Rust test suites.
 ## 与 Python git-filter-repo 的兼容性
 
 对照使用 macOS ARM64、Git 2.55.0、当前工作分支及 Python
-git-filter-repo 2.47.0（`a40bce548d2c`）。18 个用例只覆盖表中场景，已知差异也有明确断言。
+git-filter-repo 2.47.0（`a40bce548d2c`）。19 个用例只覆盖表中场景，已知差异也有明确断言。
 
 **清理单个文件前，先确认路径范围。** 测试里的 `docs/name.bak` 曾被添加，随后删除。
 执行 `--path docs/name --invert-paths` 后，两个工具的最终文件树相同，但 Rust 还会移除
@@ -56,7 +56,7 @@ git-filter-repo 2.47.0（`a40bce548d2c`）。18 个用例只覆盖表中场景�
 | 组别 | 用例 | 实测结果 |
 | --- | ---: | --- |
 | C1 · 路径 | 5 | Rust 按字节前缀选择和改名，Python 保留上述同前缀文件。锚定正则、glob 反选和目录改名的结果一致。 |
-| C2 · 剪枝 | 1 | 自动剪枝移除只改动无关文件的提交，保留合并的两个父节点及顺序。 |
+| C2 · 剪枝 | 2 | 两边都保留独立的父节点及其顺序。侧分支裁剪后只剩首父的祖先时，空合并也会被裁掉。Rust 会保留独立根和原本为空的单父提交。 |
 | C3 · 引用 | 2 | 当前分支、主题分支、轻量标签和附注标签结果一致。分支改名使用 Rust 的 `--branch-rename` 与 Python 固定回调对照。 |
 | C4 · 内容与身份 | 3 | 两边都保留恰好达到大小上限的对象。文件增大到超限时，Rust 默认删除路径，加 `--keep-last-small-blob` 后与 Python 一样跳过本次更新。敏感模式禁止该选项。使用 `--mailmap` 时 Rust 保留原 tagger，Python 会改写，标签 ID 因此不同。清理个人信息时需单独检查附注标签的签署人信息。 |
 | C5 · 映射 | 1 | 两边都用全零 ID 表示被裁剪的提交。Rust 的 `commit-map` 没有表头，`ref-map` 仅在改名时写入旧名和新名。Python 有表头，按原引用记录新旧 ID。 |

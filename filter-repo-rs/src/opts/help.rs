@@ -377,8 +377,8 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                     name: "--prune-degenerate {always|auto|never}".to_string(),
                     description: vec![
                         "Control pruning of empty degenerate merges (default: auto)".to_string(),
-                        "  Degenerate merge: Merge that becomes <2 parents after filtering"
-                            .to_string(),
+                        "  Duplicate parents count once. A pruned side may become an ancestor".to_string(),
+                        "  of the first parent. Keep independent sides and merge changes.".to_string(),
                         "  always: Always prune degenerate merges".to_string(),
                         "  auto: Prune degenerate merges unless --no-ff is set".to_string(),
                         "  never: Keep all degenerate merges".to_string(),
