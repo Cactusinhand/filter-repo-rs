@@ -54,15 +54,40 @@ ENV.update(
 )
 
 
-def git(repo, *args, data=b""):
-    return subprocess.run(
+def git(repo, *args, data=b"", raw=False):
+    output = subprocess.run(
         ["git", *args],
         cwd=repo,
         env=ENV,
         input=data,
         capture_output=True,
         check=True,
-    ).stdout.rstrip(b"\n")
+    ).stdout
+    return output if raw else output.rstrip(b"\n")
+
+
+def changed_fields(before, after):
+    """Identify message edits separately from propagated parent or target IDs."""
+
+    def split(payload):
+        header, sep, body = payload.partition(b"\n\n")
+        if not sep:
+            raise InvalidHistory("missing object header separator")
+        fields = {"message": body}
+        for line in header.split(b"\n"):
+            key = line.partition(b" ")[0]
+            name = (
+                key.decode()
+                if key in (b"tree", b"parent", b"object", b"tag")
+                else "other_headers"
+            )
+            fields.setdefault(name, []).append(line)
+        return fields
+
+    left, right = split(before), split(after)
+    return {
+        key for key in left.keys() | right.keys() if left.get(key) != right.get(key)
+    }
 
 
 @contextmanager

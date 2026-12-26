@@ -8,7 +8,7 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 
-from history_benchmark import ENV, git, workspace
+from history_benchmark import ENV, changed_fields, git, workspace
 
 
 def invoke(repo, executable, *args):
@@ -66,11 +66,12 @@ class Compatibility(unittest.TestCase):
         git(self.seed, "commit", "-qm", subject)
         return git(self.seed, "rev-parse", "HEAD")
 
-    def pair(self):
+    def pair(self, group="."):
         original = snapshot(self.seed)
         repos = []
         for name in ("rust", "python"):
-            repo = self.root / name
+            repo = self.root / group / name
+            repo.parent.mkdir(exist_ok=True)
             git(self.root, "clone", "--quiet", "--no-local", self.seed, repo)
             self.assertEqual(
                 git(repo, "rev-parse", "HEAD"), git(self.seed, "rev-parse", "HEAD")
@@ -189,6 +190,31 @@ class Compatibility(unittest.TestCase):
             self.assertEqual(changes(repo, "docs/name"), 2)
         self.assert_same_refs(rust, python)
 
+    def test_C1_id_only_dumps_still_expose_names_and_subjects(self):
+        self.commit("private subject", {"docs/private": b"private bytes"})
+        rust, python = self.pair()
+        before = snapshot(rust)
+        args = ("--dry-run", "--path-rename", "docs/:copy/")
+        self.rewrite(rust, *args)
+        debug = rust / ".git/filter-repo/preview/debug"
+        self.assertFalse(debug.exists())
+        self.rewrite(rust, *args, "--dump-streams")
+        for dump in ("fast-export.original", "fast-export.filtered"):
+            self.assertIn(b"private bytes", (debug / dump).read_bytes())
+        self.rewrite(rust, *args, "--dump-streams", "--no-data")
+        self.rewrite(python, *args)
+        for suffix, name in [
+            ("original", b"docs/private"),
+            ("filtered", b"copy/private"),
+        ]:
+            filename = "fast-export." + suffix
+            for directory in (debug, python / ".git/filter-repo"):
+                ids = (directory / filename).read_bytes()
+                self.assertIn(name, ids)
+                self.assertIn(b"private subject", ids)
+                self.assertNotIn(b"private bytes", ids)
+        self.assertEqual(snapshot(rust), before)
+
     def test_C2_prune_an_irrelevant_commit_but_keep_ordered_merge_parents(self):
         self.commit("root", {"src/base": b"base"})
         self.commit("pruned", {"other": b"omit"})
@@ -223,6 +249,105 @@ class Compatibility(unittest.TestCase):
             self.assertEqual(git(repo, "log", "-1", "--format=%s", "HEAD"), b"first")
             self.assertEqual(git(repo, "show", "merged:src/f"), b"latest")
         self.assert_same_refs(rust, python)
+
+    def test_C2_retained_merge_resolution_includes_the_surviving_side(self):
+        # Reduced from Redis. Both tips lose a source-only change. The merge
+        # still has its own resolution and must also include the side's files.
+        self.commit("root", {"doc": b"root", "src/a": b"old"})
+        git(self.seed, "branch", "side")
+        self.commit("pruned main", {"src/a": b"main"})
+        git(self.seed, "checkout", "-q", "side")
+        self.commit("side change", {"doc": b"side", "also": b"new"})
+        self.commit("pruned side", {"src/b": b"side"})
+        git(self.seed, "checkout", "-q", "main")
+        git(self.seed, "merge", "--no-commit", "--no-ff", "side")
+        self.commit("resolution", {"extra": b"merged"})
+        git(self.seed, "tag", "-a", "joined", "-m", "joined")
+        root = git(self.seed, "commit-tree", "HEAD^{tree}", data=b"other\n")
+        git(self.seed, "update-ref", "refs/heads/history", root)
+        modes = {
+            "auto": (),
+            "no-ff": ("--no-ff",),
+            "never": ("--prune-empty", "never", "--prune-degenerate", "never"),
+        }
+        for mode, options in modes.items():
+            with self.subTest(mode=mode):
+                rust, python = self.pair(mode)
+                for repo in (rust, python):
+                    self.rewrite(repo, "--path", "src/", "--invert-paths", *options)
+                    self.assertEqual(changes(repo, "src/"), 0)
+                    self.assertEqual(
+                        git(repo, "rev-parse", "HEAD^2"), git(repo, "rev-parse", "side")
+                    )
+                    first = b"pruned main" if mode == "never" else b"root"
+                    self.assertEqual(
+                        git(repo, "log", "-1", "--format=%s", "HEAD^1"), first
+                    )
+                    self.assertEqual(
+                        git(repo, "rev-parse", "joined^{}"),
+                        git(repo, "rev-parse", "HEAD"),
+                    )
+                    self.assertEqual(
+                        git(repo, "rev-list", "--all", "--count", "--max-parents=0"),
+                        b"2",
+                    )
+                    self.assertEqual(git(repo, "show", "HEAD:extra"), b"merged")
+                    if repo == python and mode == "auto":
+                        self.assertEqual(git(repo, "show", "HEAD:doc"), b"root")
+                        self.assertEqual(git(repo, "ls-tree", "HEAD", "also"), b"")
+                    else:
+                        # The unrelated root has exactly the intended projected tree.
+                        self.assertEqual(
+                            git(repo, "rev-parse", "HEAD^{tree}"),
+                            git(repo, "rev-parse", "history^{tree}"),
+                        )
+                        self.assertEqual(git(repo, "show", "HEAD:doc"), b"side")
+                        self.assertEqual(git(repo, "show", "HEAD:also"), b"new")
+                if mode != "auto":
+                    self.assert_same_refs(rust, python)
+
+    def test_C3_distinguish_numeric_messages_parent_propagation_and_tag_aliases(self):
+        # Fixed identity, timestamp and contents give this SHA-1 prefix.
+        original = self.commit("input 111", {"src/name": b"root"})
+        self.assertEqual(original[:8], b"84026077")
+        self.commit("chore 84026077", {"src/name": b"one"})
+        self.commit("commit 84026077", {"src/name": b"two"})
+        self.commit("unchanged", {"src/name": b"three"})
+        message = "chore 84026077\n\ncommit 84026077"
+        git(self.seed, "tag", "-a", "release", "-m", message)
+        git(
+            self.seed,
+            "update-ref",
+            "refs/tags/alias",
+            git(self.seed, "rev-parse", "release"),
+        )
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(repo, "--path-rename", "src/:dst/")
+        new = git(rust, "rev-parse", "HEAD~3")[:8]
+        self.assertNotEqual(new, original[:8])
+        self.assertEqual(
+            git(rust, "log", "-1", "--format=%s", "HEAD~2"), b"chore 84026077"
+        )
+        self.assertEqual(
+            git(python, "log", "-1", "--format=%s", "HEAD~2"), b"chore " + new
+        )
+        self.assertEqual(
+            git(rust, "log", "-1", "--format=%s", "HEAD~1"), b"commit " + new
+        )
+        for depth, fields in enumerate([{"parent"}, {"parent"}, {"message"}, set()]):
+            pair = [
+                git(repo, "cat-file", "commit", f"HEAD~{depth}", raw=True)
+                for repo in (rust, python)
+            ]
+            self.assertEqual(changed_fields(*pair), fields)
+        tags = [
+            git(repo, "cat-file", "tag", "alias", raw=True) for repo in (rust, python)
+        ]
+        self.assertEqual(changed_fields(*tags), {"object", "tag", "message"})
+        self.assertIn(b"\ntag release\n", tags[0])
+        self.assertTrue(tags[0].endswith(b"chore 84026077\n\ncommit " + new + b"\n"))
+        self.assertIn(b"\ntag alias\n", tags[1])
 
     def test_C3_annotated_and_lightweight_tags_and_branches(self):
         self.commit("base", {"src/f": b"old"})
@@ -315,6 +440,54 @@ class Compatibility(unittest.TestCase):
             tag.replace(before, after), git(python, "cat-file", "tag", "v1")
         )
 
+    def test_C4_replacement_can_match_binary_bytes(self):
+        binary = b"\x00\xffcurl_easy_\n"
+        self.commit("binary", {"binary": binary, "text": b"curl_easy_"})
+        self.commit("descendant", {"another": b"unchanged"})
+        rules = self.root / "rules"
+        rules.write_bytes(b"curl_easy_==>sample_easy_\n")
+        for mode in ["default", "all-bytes"]:
+            rust, python = self.pair(mode)
+            self.rewrite(rust, "--replace-text", rules)
+            if mode == "default":
+                self.rewrite(python, "--replace-text", rules)
+            else:
+                self.rewrite(
+                    python,
+                    "--blob-callback",
+                    'blob.data = blob.data.replace(b"curl_easy_", b"sample_easy_")',
+                )
+                self.assert_same_refs(rust, python)
+            for repo in (rust, python):
+                expected = (
+                    binary
+                    if mode == "default" and repo == python
+                    else b"\x00\xffsample_easy_\n"
+                )
+                for rev in ["HEAD", "HEAD^"]:
+                    self.assertEqual(
+                        git(repo, "show", rev + ":binary", raw=True), expected
+                    )
+                    self.assertEqual(git(repo, "show", rev + ":text"), b"sample_easy_")
+
+    def test_C4_deletion_is_the_default_when_a_small_file_grows_too_large(self):
+        self.commit("small", {"file": b"abc", "keep": b"x"})
+        self.commit("large", {"file": b"abcd", "keep": b"y"})
+        large = git(self.seed, "rev-parse", "HEAD:file")
+        rust, python = self.pair()
+        self.rewrite(rust, "--max-blob-size", "3")
+        self.rewrite(python, "--strip-blobs-bigger-than", "3")
+        self.assertEqual(git(rust, "ls-tree", "HEAD", "file"), b"")
+        self.assertEqual(git(python, "show", "HEAD:file"), b"abc")
+        for repo in (rust, python):
+            self.assertEqual(git(repo, "show", "HEAD^:file"), b"abc")
+            self.assertNotIn(
+                large,
+                git(
+                    repo, "rev-list", "--all", "--objects", "--no-object-names"
+                ).splitlines(),
+            )
+
     def test_C4_size_threshold_keeps_exact_limit(self):
         self.commit("sizes", {"small": b"abc", "large": b"abcd"})
         rust, python = self.pair()
@@ -381,6 +554,34 @@ class Compatibility(unittest.TestCase):
             self.assertEqual(changes(repo, "remove"), 0)
             self.assertEqual(git(repo, "remote"), b"origin")
             self.assertEqual(git(repo, "show", "HEAD:keep"), b"ok")
+        self.assert_same_refs(rust, python)
+
+    def test_C6_shared_blobs_survive_outside_the_removed_directory(self):
+        self.commit(
+            "initial", {"src/a": b"only", "src/b": b"shared", "docs/b": b"shared"}
+        )
+        private = git(self.seed, "rev-parse", "HEAD:src/a")
+        shared = git(self.seed, "rev-parse", "HEAD:src/b")
+        git(self.seed, "tag", "old")
+        self.commit("later", {"src/a": None, "docs/file": b"new"})
+        rust, python = self.pair()
+        for repo in (rust, python):
+            self.rewrite(
+                repo,
+                "--sensitive-data-removal",
+                "--no-fetch",
+                "--path",
+                "src/",
+                "--invert-paths",
+            )
+            self.assertEqual(changes(repo, "src/"), 0)
+            reachable = git(
+                repo, "rev-list", "--objects", "--no-object-names", "--all"
+            ).splitlines()
+            self.assertNotIn(private, reachable)
+            self.assertIn(shared, reachable)
+            self.assertEqual(git(repo, "rev-parse", "old:docs/b"), shared)
+            self.assertEqual(git(repo, "remote"), b"origin")
         self.assert_same_refs(rust, python)
 
     def test_C6_repeat_and_marker_interoperability(self):

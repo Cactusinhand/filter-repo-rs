@@ -275,7 +275,8 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                 HelpOption {
                     name: "--replace-text FILE".to_string(),
                     description: vec![
-                        "Literal/regex (feature-gated) replacements for blobs".to_string()
+                        "Literal/regex (feature-gated) replacements for blobs".to_string(),
+                        "Literal rules also match binary files containing NUL.".to_string(),
                     ],
                 },
                 HelpOption {
@@ -462,6 +463,7 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                     description: vec![
                         "Save original and filtered exports in debug/. Both may contain secrets."
                             .to_string(),
+                        "Allow disk space for both streams. --no-data still exposes paths and messages.".to_string(),
                     ],
                 },
                 HelpOption {

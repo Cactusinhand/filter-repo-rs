@@ -71,6 +71,8 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - Rust callers selecting specific `Options.refs` get a partial rewrite. The default `["--all"]` means a full rewrite unless `partial` is set.
 - Path pruning can collapse an empty merge when each filtered side becomes redundant with the first parent's history. Use `--prune-degenerate never` to retain degenerate merges.
 - Only `--dump-streams` writes raw debug exports. They can contain removed data. Inspect reports, old exports, backups and detection drafts before sharing.
+- On a git/git rename preview with 86,801 commits, peak extra disk use was about 10.9 GiB with `--dump-streams` and 160 MiB with `--dump-streams --no-data`. Both can expose paths and messages.
+- Literal `--replace-text` matches binary bytes, including files containing NUL. Check for damage. Blobs shared with retained paths survive directory removal. Review backups, other clones and remotes separately.
 - In a range, `--replace-text` checks unchanged inherited files that move. With `--sensitive` it checks all retained inherited files. Include the parent history if a rule matches. A selected tag that still exposes removed content stops a sensitive rewrite.
 - On a disk-full error, check the repository, temporary and backup volumes. Verify refs, HEAD and any recovery record before retrying. New refs can already be visible when GC fails.
 - Repeat rewrites make a private temporary copy of a previous `commit-map` of 1 MiB or more. Reserve disk space for it. The index is built only for potential message references.
@@ -95,6 +97,8 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - 自定义正则优先取第一捕获组，未定义捕获组时取整个匹配。捕获组未参与匹配、捕获值或整个匹配为空、匹配值超过 4,096 字节时，扫描停止且不生成新草稿。赋值规则检查完整值，分块读取不改变规则优先级。
 - 检测默认上限为每个对象 128 MiB。超限时停止扫描，不生成新草稿。内存充足时，可设置 `FRRS_DETECT_MAX_OBJECT_SIZE=256M` 后重试。正则和 glob 替换另有 500 MiB 上限。
 - 按范围预演时，可选顶层字段 `inherited_path_changes` 统计被移动或删除的未改动继承条目。即使状态为 `no_match`，实际文件树也可能改变。预演跳过导入和最终校验。
+- 普通预演不转储流。git/git 的 86,801 次提交目录改名预演中，`--dump-streams` 的额外磁盘占用峰值约为 10.9 GiB，加 `--no-data` 后约为 160 MiB。两者都可能暴露路径和提交消息。替换文件内容时不能加 `--no-data`。
+- `--replace-text` 字面量规则会匹配含 NUL 的二进制文件，请检查是否损坏文件。删除目录后，与保留路径共享的对象依然可达。请另行检查备份、其他克隆和远端副本。
 - 范围改写使用 `--replace-text` 时会检查被移动的未改动继承文件，启用 `--sensitive` 后会检查所有保留的继承文件。命中规则时请将父提交历史纳入范围。若选中的标签仍指向被移除的内容，敏感模式会停止。
 - 磁盘空间不足时，检查仓库、临时文件和备份所在的卷。重试前核对引用、HEAD 和恢复记录。GC 失败时，新引用可能已生效。
 - 若旧 `commit-map` 达到 1 MiB，请预留临时磁盘空间存放私有副本。只有消息中存在可能的提交引用时，工具才建立索引。

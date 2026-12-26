@@ -192,6 +192,10 @@ When upgrading from 1.1.0, check the scope of each command and review these safe
 
 ### Large repositories
 
+**Budget for preview files.** A normal `--dry-run` saves no export streams. On an 86,801-commit snapshot of git/git, a directory rename with `--dry-run --dump-streams` used about 10.9 GiB of extra space at peak. Adding `--no-data` reduced that to about 160 MiB. Actual use depends on history and packing. ID-only streams still expose paths and commit messages. Content replacement requires blob data.
+
+**Check binary files and shared content.** Rust applies literal `--replace-text` rules to bytes even if a file contains NUL. A match can damage a binary format. Python git-filter-repo 2.47.0 skips files with NUL in the first 8 KiB by default, which can leave matching content behind. Removing a directory leaves any blobs also used elsewhere reachable. Check the resulting history and handle backups, other clones and remote copies separately.
+
 In-place path and metadata rewrites reuse existing blob IDs when the contents are unnecessary. Reports and stream dumps retain their original export behavior. The tool streams large blobs and skips literal rules that cannot match the current content. It preserves rule order, including matches introduced by earlier replacements. Regex and glob replacements buffer the entire object and have a separate 500 MiB limit. Raising `FRRS_DETECT_MAX_OBJECT_SIZE` only affects detection.
 
 When repeating a rewrite, allow temporary disk space for a private copy of the previous `commit-map` if it is at least 1 MiB. The tool reads the file before making changes and builds the in-memory index only if a message contains a possible commit reference.

@@ -4,6 +4,21 @@ mod common;
 use common::*;
 
 #[test]
+fn literal_replacement_in_binary_data_preserves_surrounding_bytes() {
+    let repo = init_repo();
+    std::fs::write(repo.join("data"), b"\0\xffcurl_easy_\0tail").unwrap();
+    assert_eq!(run_git(&repo, &["add", "data"]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "binary"]).0, 0);
+    let rules = repo.join(".git/rules");
+    std::fs::write(&rules, b"curl_easy_==>sample_easy_\n").unwrap();
+    run_tool_expect_success(&repo, |opts| opts.replace_text_file = Some(rules));
+    assert_eq!(
+        std::fs::read(repo.join("data")).unwrap(),
+        b"\0\xffsample_easy_\0tail"
+    );
+}
+
+#[test]
 fn binary_not_modified_when_no_text_match() {
     let repo = init_repo();
 

@@ -31,6 +31,25 @@ class HistoryTests(unittest.TestCase):
     def check_rewrite(self):
         return bench.verify(self.src, self.dst, ("src", "dst"))
 
+    def test_distinguish_direct_edits_from_parent_and_tag_target_changes(self):
+        commit = b"tree t\nparent a\nparent b\nauthor A\n\nchore 12345678\n"
+        for before, after, field in [
+            (b"parent a\nparent b", b"parent b\nparent a", "parent"),
+            (b"12345678", b"abcdef12", "message"),
+            (b"tree t", b"tree u", "tree"),
+            (b"author A", b"author B", "other_headers"),
+        ]:
+            self.assertEqual(
+                bench.changed_fields(commit, commit.replace(before, after)), {field}
+            )
+        tag = b"object a\ntype commit\ntag release\n\nrelease\n"
+        self.assertEqual(
+            bench.changed_fields(tag, b"object b\ntype commit\ntag alias\n\nrelease"),
+            {"object", "tag", "message"},
+        )
+        with self.assertRaises(bench.InvalidHistory):
+            bench.changed_fields(commit, b"tree t\n")
+
     def test_all_roots_parent_order_refs_and_blob_tag(self):
         self.map_by_subject()
         result = self.check_rewrite()
