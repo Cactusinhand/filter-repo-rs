@@ -156,6 +156,10 @@ in `sanity/checks.rs`, leaving out the path and remote URL.
 - A failed query cannot establish a clean state. Untracked filenames are
   NUL-delimited. A quiet missing stash or missing config key is expected.
   Command failures and malformed required records stop preflight.
+- The preflight executor checks for child exit at short intervals, starting
+  at 1 ms. It backs off to at most 50 ms and limits each sleep to the
+  remaining timeout. The executor still drains both pipes, reaps timed-out
+  children and runs all repository checks at their original points.
 
 ## Rewrite order and failure boundary
 

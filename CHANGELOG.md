@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - In-place reports can count distinct source blobs without exporting their contents. Analysis uses private temporary files and compact object IDs to reduce peak memory.
+- Short preflight queries can finish without a fixed 50 ms polling delay. Repository checks and timeouts remain in place.
 
 ### Fixed
 

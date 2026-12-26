@@ -248,10 +248,12 @@ impl GitCommandExecutor {
                 // Child caches the exit status. Let the guard record the reap.
                 Ok(Some(_)) => break child.wait(),
                 Err(err) => break Err(err),
-                Ok(None) if start_time.elapsed() >= timeout => {
-                    break Err(io::Error::new(io::ErrorKind::TimedOut, "Command timed out"));
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Ok(None) => match next_poll(start_time.elapsed(), timeout) {
+                    Some(interval) => thread::sleep(interval),
+                    None => {
+                        break Err(io::Error::new(io::ErrorKind::TimedOut, "Command timed out"))
+                    }
+                },
             }
         };
         // On timeout or poll failure, kill and reap before joining. Drain both
@@ -267,10 +269,33 @@ impl GitCommandExecutor {
     }
 }
 
-#[cfg(all(test, unix))]
+// Most preflight queries finish in a few milliseconds. Back off for slower
+// operations, keeping the old 50 ms ceiling and respecting short timeouts.
+fn next_poll(elapsed: Duration, timeout: Duration) -> Option<Duration> {
+    if elapsed >= timeout {
+        return None;
+    }
+    let interval = (elapsed / 8).clamp(Duration::from_millis(1), Duration::from_millis(50));
+    Some(interval.min(timeout - elapsed))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn preflight_poll_interval_is_short_at_startup_and_bounded_by_the_deadline() {
+        let timeout = Duration::from_secs(30);
+        let ms = Duration::from_millis;
+        assert_eq!(next_poll(Duration::ZERO, timeout), Some(ms(1)));
+        assert_eq!(next_poll(ms(5), timeout), Some(ms(1)));
+        assert_eq!(next_poll(ms(1000), timeout), Some(ms(50)));
+        assert_eq!(next_poll(timeout - ms(3), timeout), Some(ms(3)));
+        assert_eq!(next_poll(timeout, timeout), None);
+        assert_eq!(next_poll(ms(5), Duration::ZERO), None);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn timeout_closes_the_blocked_childs_input_before_returning() {
         use std::io::Read;
@@ -300,6 +325,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn execute_with_timeout_drains_stdout_while_child_is_running() {
         let executor = GitCommandExecutor::new(Path::new("."));
