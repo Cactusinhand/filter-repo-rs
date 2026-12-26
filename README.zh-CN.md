@@ -199,7 +199,7 @@ filter-repo-rs --author-rewrite author.txt \
 
 连续改写时，如果上次的 `commit-map` 达到 1 MiB，请预留足够的临时磁盘空间存放它的私有副本。工具会在改写前读完整个文件，只有在消息中发现可能的提交引用时才建立内存索引。
 
-为降低峰值内存，工具会给 Git 子进程传入临时默认值。如果未设置 `core.packedGitWindowSize` 和 `core.packedGitLimit`，导出、导入和垃圾回收时会使用 `core.packedGitWindowSize=32m` 和 `core.packedGitLimit=192m`。在这两项都未配置时，若也未指定 `core.deltaBaseCacheLimit`，仅在 GC 阶段将它设为 `32m`。GC 打包默认最多使用 4 个线程，每个线程的 `pack.windowMemory=32m`。已有 Git 配置优先。这些临时设置不会写入 Git 配置文件，也不限制所有进程的内存总量。
+为降低峰值内存，工具会给 Git 子进程传入临时默认值。如果未设置 `core.packedGitWindowSize` 和 `core.packedGitLimit`，导出、导入和垃圾回收时会使用 `core.packedGitWindowSize=32m` 和 `core.packedGitLimit=192m`。如果这两项和 `core.deltaBaseCacheLimit` 都未配置，仅传递对象 ID 的导出和导入流程以及 GC 还会临时使用 `core.deltaBaseCacheLimit=32m`。需要传输文件内容时，导出和导入沿用 Git 的增量基对象缓存设置。GC 打包默认最多使用 4 个线程，每个线程的 `pack.windowMemory=32m`。已有 Git 配置优先。这些临时设置不会写入 Git 配置文件，也不限制所有进程的内存总量。
 
 有关大仓库的校验方法，见[架构与失败边界](docs/rewrite-architecture.md)和[历史校验脚本](scripts/README_PERF.md)。
 如需[对比两个版本](scripts/README_PERF.md#compare-two-builds)，给校验脚本传入 `--baseline` 和旧版可执行文件路径。脚本会先核对两边的历史，再报告耗时和峰值内存变化。

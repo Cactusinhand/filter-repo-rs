@@ -150,7 +150,7 @@ impl Cleanup for GitCleanup<'_> {
 
         let mut gc = Command::new("git");
         gc.arg("-C").arg(self.target);
-        crate::git_config::PackDefaults::read(self.target).apply(&mut gc, true);
+        crate::git_config::PackDefaults::read(self.target).apply_gc_limits(&mut gc);
         guard()?;
         gc.args(["gc", "--prune=now", "--quiet"]);
         if aggressive {

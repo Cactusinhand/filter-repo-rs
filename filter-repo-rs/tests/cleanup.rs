@@ -22,14 +22,15 @@ fn any_cmd_contains_seq(cmds: &[Vec<String>], seq: &[&str]) -> bool {
 }
 
 #[test]
-fn delta_base_cache_default_is_scoped_to_gc_and_respects_existing_settings() {
+fn delta_cache_defaults_respect_user_budgets_and_leave_blob_streams_alone() {
     let key = "core.deltaBaseCacheLimit";
-    for configured in [
-        None,
-        Some((key, "8m")),
-        Some((key, "128m")),
-        Some(("core.packedGitWindowSize", "16m")),
-        Some(("core.packedGitLimit", "64m")),
+    for (configured, replace) in [
+        (None, false),
+        (None, true),
+        (Some((key, "8m")), false),
+        (Some((key, "128m")), false),
+        (Some(("core.packedGitWindowSize", "16m")), false),
+        (Some(("core.packedGitLimit", "64m")), false),
     ] {
         let repo = init_repo();
         if let Some((name, value)) = configured {
@@ -39,24 +40,32 @@ fn delta_base_cache_default_is_scoped_to_gc_and_respects_existing_settings() {
         let has_read_budget = [key, "core.packedGitLimit", "core.packedGitWindowSize"]
             .iter()
             .any(|name| run_git(&repo, &["config", "--get", name]).0 == 0);
-        let (out, log) = run_cli_with_git_spy(
-            &repo,
-            &["--force", "--cleanup", "--path-rename", "README.md:moved"],
-        );
+        let mut args = vec!["--force", "--cleanup", "--path-rename", "README.md:moved"];
+        if replace {
+            write_file(&repo, ".git/rules", "hello==>safe\n");
+            args.extend(["--replace-text", ".git/rules"]);
+        }
+        let (out, log) = run_cli_in_repo_with_git_spy(&repo, &args);
         assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            run_git(&repo, &["show", "HEAD:moved"]).1,
+            if replace { "safe" } else { "hello" }
+        );
         let commands = git_commands_for_repo(&repo, &log);
-        let gc = find_git_command(&commands, "gc").expect("cleanup must run");
-        let overrides: Vec<_> = log
-            .iter()
-            .flat_map(|cmd| &cmd.args)
-            .filter(|arg| arg.starts_with("core.deltaBaseCacheLimit="))
-            .collect();
-        assert_eq!(overrides.len(), usize::from(!has_read_budget));
-        if !has_read_budget {
-            assert!(contains_seq(
-                gc,
-                &["-c", "core.deltaBaseCacheLimit=32m", "gc"]
-            ));
+        for name in ["fast-export", "fast-import", "gc"] {
+            let command = commands
+                .iter()
+                .find(|cmd| contains_seq(cmd, &[name]) && !cmd.iter().any(|arg| arg == "-h"))
+                .unwrap_or_else(|| panic!("missing {name}"));
+            if name == "fast-export" {
+                assert_eq!(command.iter().any(|arg| arg == "--no-data"), !replace);
+            }
+            let expected = !has_read_budget && (name == "gc" || !replace);
+            assert_eq!(
+                contains_seq(command, &["-c", "core.deltaBaseCacheLimit=32m", name]),
+                expected,
+                "{name} with {configured:?}, replace={replace}"
+            );
         }
         assert_eq!(run_git(&repo, &["config", "--local", "--get", key]), before);
     }

@@ -336,7 +336,8 @@ impl<'a> GitHistory<'a> {
         }
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(self.git.source);
-        self.export_defaults.apply(&mut cmd, false);
+        self.export_defaults
+            .apply_read_limits(&mut cmd, policy.no_data);
         if policy.quotepath {
             cmd.arg("-c").arg("core.quotepath=false");
         }
@@ -369,7 +370,8 @@ impl<'a> GitHistory<'a> {
     fn fast_import(&self, marks_path: &Path) -> Command {
         let mut cmd = Command::new("git");
         cmd.arg("-C").arg(self.git.target);
-        self.import_defaults.apply(&mut cmd, false);
+        self.import_defaults
+            .apply_read_limits(&mut cmd, self.policy.no_data);
         // Config overrides must precede subcommand
         cmd.arg("-c").arg("core.ignorecase=false");
         if let Some(dir) = &self.import_dir {

@@ -41,7 +41,7 @@ impl PackDefaults {
         }
     }
 
-    pub fn apply(self, cmd: &mut Command, repack: bool) {
+    pub fn apply_read_limits(self, cmd: &mut Command, limit_delta_bases: bool) {
         if self.windows {
             cmd.args([
                 "-c",
@@ -49,20 +49,22 @@ impl PackDefaults {
                 "-c",
                 "core.packedGitLimit=192m",
             ]);
-            // Repacking can keep several readers alive at once. Leave explicit
-            // pack read budgets alone, and never shrink the cache during export.
-            if repack && self.delta_bases {
+            // ID-only streams and GC can keep several pack readers alive at once.
+            // Let Git size its own cache when it must reconstruct blob contents.
+            if limit_delta_bases && self.delta_bases {
                 cmd.args(["-c", "core.deltaBaseCacheLimit=32m"]);
             }
         }
-        if repack {
-            if self.threads {
-                let n = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-                cmd.arg("-c").arg(format!("pack.threads={n}"));
-            }
-            if self.delta_window {
-                cmd.args(["-c", "pack.windowMemory=32m"]);
-            }
+    }
+
+    pub fn apply_gc_limits(self, cmd: &mut Command) {
+        self.apply_read_limits(cmd, true);
+        if self.threads {
+            let n = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            cmd.arg("-c").arg(format!("pack.threads={n}"));
+        }
+        if self.delta_window {
+            cmd.args(["-c", "pack.windowMemory=32m"]);
         }
     }
 }
@@ -422,7 +424,7 @@ mod tests {
         set_git_config(repo.path(), "pack.threads", "1").unwrap();
         set_git_config(repo.path(), "pack.windowMemory", "2m").unwrap();
         let mut cmd = Command::new("git");
-        PackDefaults::read(repo.path()).apply(&mut cmd, true);
+        PackDefaults::read(repo.path()).apply_gc_limits(&mut cmd);
         assert_eq!(cmd.get_args().count(), 0);
     }
 }
