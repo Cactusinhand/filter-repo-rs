@@ -181,6 +181,22 @@ impl ImportProcess {
             .unwrap_or_default();
         Ok((status, cause))
     }
+
+    fn query_failure(&mut self) -> Option<io::Error> {
+        // Git can close a pipe just before its exit status becomes available.
+        // Never flush partial input or report a signal from our own teardown.
+        // A still-running importer is stopped and reaped by the session guard.
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while self.child.child_mut().try_wait().ok()?.is_none() {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (status, cause) = self.wait().ok()?;
+        (!status.success()).then(|| cause.failure("fast-import", status))
+    }
 }
 
 struct GitImportChannel {
@@ -214,14 +230,10 @@ impl Write for GitImportChannel {
 impl ImportChannel for GitImportChannel {
     fn resolve_mark(&mut self, mark: u32) -> io::Result<Option<Vec<u8>>> {
         let result = self.query_mark(mark);
-        // A failed get-mark aborts the stream before session.finish(). Reap
-        // the importer without flushing partial commands, just as on drop.
+        // A failed get-mark aborts the stream before session.finish().
         if !matches!(result, Ok(Some(_))) {
-            let _ = self.process.child.child_mut().kill();
-            if let Ok((status, diagnostic::Cause::DiskFull)) = self.process.wait() {
-                if !status.success() {
-                    return Err(diagnostic::Cause::DiskFull.failure("fast-import", status));
-                }
+            if let Some(error) = self.process.query_failure() {
+                return Err(error);
             }
         }
         result
@@ -304,6 +316,31 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         command
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_invalid_mark_from_a_live_child_keeps_the_protocol_error() {
+        let mut import = Command::new("sh");
+        import
+            .args(["-c", "read query; echo invalid; read more"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut session = GitRewriteSession::open(
+            check_ref("refs/heads/main"),
+            Some(import),
+            Default::default(),
+        )
+        .unwrap();
+        let err = session
+            .import
+            .as_mut()
+            .unwrap()
+            .resolve_mark(1)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("invalid get-mark"));
     }
 
     #[test]

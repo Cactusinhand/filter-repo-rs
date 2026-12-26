@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Report recognized disk-full failures during Git writes, including isolated repository creation and fast-import. Keep raw Git diagnostics private and advise checking refs and recovery state before retrying.
+- Preserve a failed fast-import exit status when a live commit ID lookup encounters a closed pipe.
 - Preserve existing preview and analysis reports when preparing new output fails, including when the destination volume runs out of space.
 - Collapse empty merges whose filtered side branches now point into the first parent's history. Preserve independent history, explicit keep modes and merge changes.
 - Update unambiguous numeric commit citations in commit and annotated tag messages, including commit links and quoted IDs.

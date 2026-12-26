@@ -417,6 +417,9 @@ It recognizes specific Git disk-full messages only on failure and returns
 status. Raw stderr never enters this diagnostic or the preview JSON.
 After the child exits, a descendant holding the pipe open can delay
 diagnosis by at most one second. Retry guidance belongs to the CLI.
+When a live mark lookup fails, allow up to 100 ms for Git to produce an
+exit status. If it is still running, retain the original protocol error and
+let the session guard stop the child.
 
 Preview and analysis reports use private files in the destination directory.
 Finish writing and syncing every requested report before publishing the first.

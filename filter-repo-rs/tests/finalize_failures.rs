@@ -259,8 +259,7 @@ fn disk_full_during_origin_removal_keeps_the_recovery_notice_private() {
     assert!(!repo.join(".git/filter-repo/already_ran").exists());
 }
 
-#[test]
-fn disk_full_during_a_live_mark_query_reaches_the_cli() {
+fn live_mark_failure(diagnostic: &str) -> String {
     let clone = fresh_clone();
     let repo = clone.path();
     let parent = git(repo, &["rev-parse", "HEAD"]);
@@ -283,16 +282,38 @@ fn disk_full_during_a_live_mark_query_reaches_the_cli() {
         repo,
         &["--force", "--path-rename", "drop:moved"],
         "fast-import --force",
+        diagnostic,
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert_eq!(git(repo, &["show-ref", "--head"]), before);
+    assert!(!repo.join(".git/filter-repo/already_ran").exists());
+    String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn disk_full_during_a_live_mark_query_reaches_the_cli() {
+    let err = live_mark_failure(
         "fatal: sha1 file 'objects/pack/tmp_pack_mock' write error. Out of diskspace\n",
     );
-    let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         err.contains("No space left on device") && err.contains("fast-import"),
         "{err}"
     );
     assert!(!err.contains("tmp_pack_mock"));
-    assert_eq!(git(repo, &["show-ref", "--head"]), before);
-    assert!(!repo.join(".git/filter-repo/already_ran").exists());
+}
+
+#[test]
+fn importer_exit_during_a_live_mark_query_takes_priority_over_the_closed_pipe() {
+    let err = live_mark_failure("fatal: unknown failure in synthetic-token\n");
+    assert!(
+        err.contains("fast-import failed") && err.contains("128"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("synthetic-token") && !err.contains("No space left"),
+        "{err}"
+    );
 }
 
 fn assert_failed_before_cleanup(repo: &Path, args: &[&str], stage: &str) -> Vec<Vec<String>> {
