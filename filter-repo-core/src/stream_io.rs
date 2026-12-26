@@ -33,8 +33,8 @@ impl StreamInput<'_, '_> {
     }
 }
 
-// Literal output may have a different size, so frame it only once all
-// passes have completed. Small blobs avoid any temporary storage.
+// Small blobs need no temporary storage. Large replacements with an unknown
+// output length must finish before we can write the data header.
 const LITERAL_MEMORY_WINDOW: u64 = 8 * 1024 * 1024;
 
 struct Payload<'a, 'reader, 'dump> {
@@ -91,6 +91,17 @@ impl StreamInput<'_, '_> {
                 writeln!(output, "data {size}")?;
                 io::copy(&mut source, output)?;
                 false
+            }
+            Some([(from, to)])
+                if size > LITERAL_MEMORY_WINDOW
+                    && !from.is_empty()
+                    && from.len() == to.len()
+                    && policy.redactor().is_none() =>
+            {
+                // A single, non-overlapping replacement preserves the length.
+                // The payload reader enforces the original record boundary.
+                writeln!(output, "data {size}")?;
+                stream_fixed(&mut source, output, from, to)?
             }
             Some(_) if size > LITERAL_MEMORY_WINDOW => stream_literals(
                 &mut source,
@@ -208,6 +219,71 @@ impl NextRule<'_> {
     }
 }
 
+fn literal_matcher(from: &[u8]) -> io::Result<AhoCorasick> {
+    crate::message::literal_automaton([from])
+        .map_err(|_| io::Error::other("cannot prepare streamed literal rule"))
+}
+
+// Search contiguous slices so the matcher's single-pattern prefilter can
+// skip misses. Equal byte lengths let us edit in place and write once per
+// block even if every byte matches.
+fn stream_fixed(
+    input: &mut Payload<'_, '_, '_>,
+    output: &mut dyn Write,
+    from: &[u8],
+    to: &[u8],
+) -> io::Result<bool> {
+    const BLOCK: usize = 64 * 1024;
+    if from.len() as u64 > input.remaining {
+        io::copy(input, output)?;
+        return Ok(false);
+    }
+    let matcher = literal_matcher(from)?;
+    if from.len() > BLOCK / 2 {
+        // Avoid rescanning most of a block for very long patterns.
+        return stream_literal(input, output, &matcher, to);
+    }
+    let mut bytes = vec![0; BLOCK];
+    let mut pending = 0;
+    let mut changed = false;
+    while input.remaining != 0 {
+        let len = pending + input.remaining.min((BLOCK - pending) as u64) as usize;
+        input.read_exact(&mut bytes[pending..len])?;
+        let mut start = 0;
+        while let Some(hit) = matcher.find(&bytes[start..len]) {
+            let end = start + hit.end();
+            bytes[start + hit.start()..end].copy_from_slice(to);
+            start = end;
+            changed = true;
+        }
+        // Never reconsider a replacement. Only unmatched suffixes shorter
+        // than the needle can begin a match in the following block.
+        let ready = if input.remaining == 0 {
+            len
+        } else {
+            start.max(len - (from.len() - 1))
+        };
+        output.write_all(&bytes[..ready])?;
+        bytes.copy_within(ready..len, 0);
+        pending = len - ready;
+    }
+    Ok(changed)
+}
+
+fn stream_literal(
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    matcher: &AhoCorasick,
+    to: &[u8],
+) -> io::Result<bool> {
+    let mut matched = false;
+    matcher.try_stream_replace_all_with(input, output, |_, _, out| {
+        matched = true;
+        out.write_all(to)
+    })?;
+    Ok(matched)
+}
+
 /// For a generated draft, merge all matching intervals in one pass. For
 /// ordered rules, select the next matching rule while writing the current
 /// spool. At most two spools are open, regardless of the number of rules.
@@ -254,12 +330,7 @@ fn stream_literals(
                 changed = crate::redaction::redact(ac, reader, &mut writer)?;
             } else if let Some(index) = rule {
                 let (from, to) = &rules[index];
-                let matcher = crate::message::literal_automaton([from])
-                    .map_err(|_| io::Error::other("cannot prepare streamed literal rule"))?;
-                matcher.try_stream_replace_all_with(reader, &mut writer, |_, _, out| {
-                    changed = true;
-                    out.write_all(to)
-                })?;
+                changed |= stream_literal(reader, &mut writer, &literal_matcher(from)?, to)?;
             } else {
                 io::copy(reader, &mut writer)?;
             }
@@ -292,7 +363,7 @@ fn stream_literals(
     }
 }
 
-/// All transformed payloads need a new byte count (including binary data).
+/// Frame a materialized payload by byte count, including binary data.
 pub(crate) fn write_data(output: &mut dyn Write, payload: &[u8]) -> io::Result<()> {
     writeln!(output, "data {}", payload.len())?;
     output.write_all(payload)
@@ -368,12 +439,14 @@ mod tests {
     struct ByteCount {
         total: u64,
         max_chunk: usize,
+        writes: usize,
     }
 
     impl Write for ByteCount {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
             self.total += data.len() as u64;
             self.max_chunk = self.max_chunk.max(data.len());
+            self.writes += 1;
             Ok(data.len())
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -441,6 +514,167 @@ mod tests {
             b"data 1 more\n",
         ] {
             assert!(crate::limits::parse_blob_size(header).is_err());
+        }
+    }
+
+    #[test]
+    fn one_equal_width_literal_needs_no_spool_and_keeps_both_mirrors_framed() {
+        let policy = BlobPolicy::from_bytes(None, b"aba==>XYZ\n").unwrap();
+        let size = LITERAL_MEMORY_WINDOW as usize + 11;
+        for hit in [false, true] {
+            let mut bytes = vec![b'k'; size];
+            let mut expected = bytes.clone();
+            if hit {
+                // Split a match, then exercise adjacent and overlapping matches
+                // and a final match immediately before the next record.
+                for start in [8191, 65535, 131067, 196601] {
+                    bytes[start..start + 5].copy_from_slice(b"ababa");
+                    expected[start..start + 5].copy_from_slice(b"XYZba");
+                }
+                bytes[size - 11..].copy_from_slice(b"abaaba\0\xffaba");
+                expected[size - 11..].copy_from_slice(b"XYZXYZ\0\xffXYZ");
+                bytes[..5].copy_from_slice(b"ababa");
+                expected[..5].copy_from_slice(b"XYZba");
+            }
+            bytes.extend_from_slice(b"\nnext\n");
+            let mut reader = bytes.as_slice();
+            let mut original = Vec::new();
+            let mut filtered = Vec::new();
+            let mut input = StreamInput {
+                reader: &mut reader,
+                original: Some(&mut original),
+            };
+            let decision = input
+                .transfer_blob(
+                    size as u64,
+                    None,
+                    &policy,
+                    &[b"blob\n".to_vec()],
+                    &mut filtered,
+                    || Err(io::ErrorKind::StorageFull.into()),
+                )
+                .unwrap();
+            assert_eq!(
+                decision,
+                BlobRewrite::Keep {
+                    data: (),
+                    modified: hit
+                }
+            );
+            assert_eq!(reader, b"\nnext\n");
+            assert!(original == bytes[..size]);
+            let header = format!("blob\ndata {size}\n");
+            assert!(filtered.strip_prefix(header.as_bytes()) == Some(expected.as_slice()));
+        }
+    }
+
+    #[test]
+    fn a_fixed_match_crossing_the_window_is_replaced_exactly_once() {
+        // Cover the in-place window, a one-byte needle, and the long-pattern
+        // streaming fallback. Replacements themselves contain the needle's prefix.
+        for width in [1, 2, 3, 31, 32 * 1024, 32 * 1024 + 1] {
+            let mut from = vec![b'a'; width];
+            from[width - 1] = b'b';
+            let to = vec![b'a'; width];
+            let mut bytes = vec![0xff; 65_535];
+            bytes.extend_from_slice(&from);
+            bytes.extend_from_slice(&from);
+            bytes.extend_from_slice(&from[..width - 1]);
+            let mut expected = bytes.clone();
+            expected[65_535..].fill(b'a');
+            let mut reader = bytes.as_slice();
+            let mut input = StreamInput {
+                reader: &mut reader,
+                original: None,
+            };
+            let mut payload = Payload {
+                input: &mut input,
+                remaining: bytes.len() as u64,
+            };
+            let mut out = Vec::new();
+            assert!(stream_fixed(&mut payload, &mut out, &from, &to).unwrap());
+            assert!(out == expected, "needle length {width}");
+            assert_eq!(payload.remaining, 0);
+        }
+    }
+
+    #[test]
+    fn dense_equal_width_matches_are_written_in_blocks() {
+        let size = LITERAL_MEMORY_WINDOW + 1;
+        let policy =
+            BlobPolicy::from_bytes(None, b"aaaaaaaaaaaaaaaa==>bbbbbbbbbbbbbbbb\n").unwrap();
+        let mut out = ByteCount::default();
+        let mut reader = io::BufReader::new(io::repeat(b'a').take(size));
+        let decision = StreamInput {
+            reader: &mut reader,
+            original: None,
+        }
+        .transfer_blob(size, None, &policy, &[], &mut out, || {
+            panic!("unexpected spool")
+        })
+        .unwrap();
+        assert_eq!(
+            decision,
+            BlobRewrite::Keep {
+                data: (),
+                modified: true
+            }
+        );
+        assert_eq!(out.total, size + format!("data {size}\n").len() as u64);
+        assert!(out.writes < 512, "{} writes for {size} bytes", out.writes);
+    }
+
+    #[test]
+    fn direct_literal_stream_propagates_truncation_and_write_errors() {
+        let policy = BlobPolicy::from_bytes(None, b"ab==>cd\n").unwrap();
+        let size = LITERAL_MEMORY_WINDOW + 1;
+        let transfer = |reader: &mut dyn BufRead, output: &mut dyn Write| {
+            StreamInput {
+                reader,
+                original: None,
+            }
+            .transfer_blob(size, None, &policy, &[], output, || {
+                panic!("unexpected spool")
+            })
+            .unwrap_err()
+            .kind()
+        };
+        assert_eq!(
+            transfer(&mut &b"ab"[..], &mut io::sink()),
+            io::ErrorKind::UnexpectedEof
+        );
+        let mut reader = io::BufReader::new(io::repeat(b'x').take(size));
+        let mut buf = [0; 64];
+        assert_eq!(
+            transfer(&mut reader, &mut &mut buf[..]),
+            io::ErrorKind::WriteZero
+        );
+    }
+
+    #[test]
+    fn streamed_cascades_length_changes_and_generated_redactions_still_require_storage() {
+        for rules in [
+            b"ab==>c\n".as_slice(),
+            b"ab==>cd\ncd==>ef\n",
+            b"# filter-repo-rs: redact-overlaps-v1\n1234567890123==>***REMOVED***\n",
+        ] {
+            let policy = BlobPolicy::from_bytes(None, rules).unwrap();
+            let mut out = Vec::new();
+            let err = StreamInput {
+                reader: &mut &b""[..],
+                original: None,
+            }
+            .transfer_blob(
+                LITERAL_MEMORY_WINDOW + 1,
+                None,
+                &policy,
+                &[],
+                &mut out,
+                || Err(io::ErrorKind::StorageFull.into()),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+            assert!(out.is_empty());
         }
     }
 

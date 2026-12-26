@@ -248,8 +248,15 @@ only to the current import. The original file-based constructors live in
   exports and ID-based size and strip filters retain their zero payload count.
   The adapter primes fast-import's alternate
   lookup before data transfer to avoid repacking unchanged objects.
-- Large literal replacements use ordered passes over private spools with an
-  8 MiB in-memory threshold and a per-pass limit of the larger of 500 MiB or
+- Above 8 MiB, a single nonempty literal with an equal byte-length replacement
+  streams directly to the importer and optional filtered dump. The original
+  data length stays valid. Size and ID exclusions run first. The payload
+  reader still checks for truncation and mirrors only the consumed bytes.
+  A 64 KiB buffer retains at most the unmatched suffix needed to complete a
+  match across reads. Patterns longer than half the buffer use the streaming
+  matcher directly, preserving the same output length without a spool.
+  Generated overlap redactions, cascades and variable-length literal
+  replacements use private spools with a per-pass limit of the larger of 500 MiB or
   four times the input length. When an Aho-Corasick index is available, each
   pass observes its output to find the next matching rule in file order,
   including newly formed matches spanning writes. After 1,024 dense hits,

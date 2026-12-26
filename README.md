@@ -192,6 +192,8 @@ When upgrading from 1.1.0, check the scope of each command and review these safe
 
 ### Large repositories
 
+For a single nonempty literal rule whose replacement has the same **byte length**, blobs over 8 MiB stream directly without a full intermediate copy. Allow temporary space for length changes, multiple rules, generated overlapping redactions and any requested dumps. Git child processes can still use substantial memory for packing.
+
 **Budget for preview files.** A normal `--dry-run` saves no export streams. On an 86,801-commit snapshot of git/git, a directory rename with `--dry-run --dump-streams` used about 10.9 GiB of extra space at peak. Adding `--no-data` reduced that to about 160 MiB. Actual use depends on history and packing. ID-only streams still expose paths and commit messages. Content replacement requires blob data.
 
 **Check binary files and shared content.** Rust applies literal `--replace-text` rules to bytes even if a file contains NUL. A match can damage a binary format. Python git-filter-repo 2.47.0 skips files with NUL in the first 8 KiB by default, which can leave matching content behind. Removing a directory leaves any blobs also used elsewhere reachable. Check the resulting history and handle backups, other clones and remote copies separately.

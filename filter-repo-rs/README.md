@@ -73,6 +73,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - Only `--dump-streams` writes raw debug exports. They can contain removed data. Inspect reports, old exports, backups and detection drafts before sharing.
 - On a git/git rename preview with 86,801 commits, peak extra disk use was about 10.9 GiB with `--dump-streams` and 160 MiB with `--dump-streams --no-data`. Both can expose paths and messages.
 - Literal `--replace-text` matches binary bytes, including files containing NUL. Check for damage. Blobs shared with retained paths survive directory removal. Review backups, other clones and remotes separately.
+- One nonempty equal-byte-length literal streams blobs over 8 MiB without a full temporary copy. Budget for Git packing, optional dumps and other replacement modes.
 - In a range, `--replace-text` checks unchanged inherited files that move. With `--sensitive` it checks all retained inherited files. Include the parent history if a rule matches. A selected tag that still exposes removed content stops a sensitive rewrite.
 - On a disk-full error, check the repository, temporary and backup volumes. Verify refs, HEAD and any recovery record before retrying. New refs can already be visible when GC fails.
 - Repeat rewrites make a private temporary copy of a previous `commit-map` of 1 MiB or more. Reserve disk space for it. The index is built only for potential message references.
@@ -100,6 +101,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - 预演和分析报告写入失败时，旧报告可能仍然存在。读取报告前请先核对本次命令的退出码。
 - 普通预演不转储流。git/git 的 86,801 次提交目录改名预演中，`--dump-streams` 的额外磁盘占用峰值约为 10.9 GiB，加 `--no-data` 后约为 160 MiB。两者都可能暴露路径和提交消息。替换文件内容时不能加 `--no-data`。
 - `--replace-text` 字面量规则会匹配含 NUL 的二进制文件，请检查是否损坏文件。删除目录后，与保留路径共享的对象依然可达。请另行检查备份、其他克隆和远端副本。
+- 单条非空、替换前后字节数相同的字面量规则可直接流式处理超过 8 MiB 的文件对象。仍需为 Git 打包、显式转储和其他类型的替换预留资源。
 - 范围改写使用 `--replace-text` 时会检查被移动的未改动继承文件，启用 `--sensitive` 后会检查所有保留的继承文件。命中规则时请将父提交历史纳入范围。若选中的标签仍指向被移除的内容，敏感模式会停止。
 - 磁盘空间不足时，检查仓库、临时文件和备份所在的卷。重试前核对引用、HEAD 和恢复记录。GC 失败时，新引用可能已生效。
 - 若旧 `commit-map` 达到 1 MiB，请预留临时磁盘空间存放私有副本。只有消息中存在可能的提交引用时，工具才建立索引。
