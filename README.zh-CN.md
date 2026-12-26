@@ -352,9 +352,31 @@ filter-repo-rs --strip-blobs-with-ids big-oids.txt --write-report
 
 工具先筛选路径，再处理被过滤的文件更新。例如传入 `--path-rename src/:app/` 时，如果 `src/data` 的新版本超限，工具会在该提交中删除之前的 `app/data`。被排除的路径不会影响目标文件。
 
-默认删除超过上限的文件路径，刚好等于上限的文件会保留。要沿用 Python git-filter-repo 的大小过滤行为，可加 `--keep-last-small-blob`（Rust 中设置 `Options.keep_last_small_blob`）。工具会跳过超限更新，沿用改写后首父提交中的文件版本。新建或此前已删除的路径仍然不存在。显式删除和 `--strip-blobs-with-ids` 仍会删除路径，选中范围内指向超限文件对象的标签也会移除。
+默认删除超过上限的文件路径，刚好等于上限的文件会保留。要沿用 Python git-filter-repo 的大小过滤行为，可加 `--keep-last-small-blob`。工具会跳过超限更新，沿用改写后首父提交中的文件版本。新建或此前已删除的路径仍然不存在。显式删除和 `--strip-blobs-with-ids` 仍会删除路径，选中范围内指向超限文件对象的标签也会移除。
 
 该选项需要同时指定 `--max-blob-size`。由于历史内容可能继续可见，`--sensitive` 模式和相应预演均禁止使用。若跳过了文件更新，报告中的 `summary.oversize_updates_skipped` 会显示次数。多次更新可能引用同一个文件对象。
+
+Rust 中的 `run(&opts)` 和 `opts.validated_rewrite_plan()` 默认删除超限路径。下面的预演只为这一次计划启用回退，1.2.0 的 `Options` 初始化代码无需增加字段。
+
+```rust
+use filter_repo_rs::{run_plan, FilterRepoResult, Options, OversizePolicy};
+
+fn main() -> FilterRepoResult<()> {
+    let opts = Options {
+        max_blob_size: Some(5 * 1024 * 1024),
+        dry_run: true,
+        ..Options::default()
+    };
+    let plan = opts.validated_rewrite_plan_with_oversize_policy(
+        OversizePolicy::KeepLastSmallBlob,
+    )?;
+    let result = run_plan(plan)?;
+    println!("{}", result.summary.oversize_updates_skipped);
+    Ok(())
+}
+```
+
+如果程序要解析 CLI 参数，请用 `opts::parse_args_with_policy()` 获取选项和策略，再把策略传给上面的计划方法。旧接口 `opts::parse_args()` 只返回 `Options`，遇到 `--keep-last-small-blob` 会明确报错。
 
 </details>
 

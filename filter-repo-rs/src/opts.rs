@@ -6,7 +6,7 @@ mod parser;
 mod values;
 mod warnings;
 
-pub use cli::parse_args;
+pub use cli::{parse_args, parse_args_with_policy};
 pub use help::{print_help, print_version};
 pub(crate) use values::parse_size_bytes;
 
@@ -52,6 +52,19 @@ pub enum PruneMode {
     Always,
     Auto,
     Never,
+}
+
+/// How to handle a file update exceeding [`Options::max_blob_size`].
+/// Explicit blob ID exclusions always remove the path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OversizePolicy {
+    /// Delete the path when an update exceeds the limit.
+    #[default]
+    Delete,
+    /// Skip the update, keeping the rewritten first parent's version if present.
+    /// This can leave earlier content reachable and is forbidden in sensitive mode.
+    KeepLastSmallBlob,
 }
 
 pub use filter_repo_core::analyze::AnalyzeThresholds;
@@ -103,9 +116,6 @@ pub struct Options {
     pub tag_rename: Option<(Vec<u8>, Vec<u8>)>,
     pub branch_rename: Option<(Vec<u8>, Vec<u8>)>,
     pub max_blob_size: Option<usize>,
-    /// With a size limit, skip oversized updates instead of deleting their paths.
-    /// Cannot be used during sensitive data removal.
-    pub keep_last_small_blob: bool,
     pub strip_blobs_with_ids: Option<PathBuf>,
     pub write_report: bool,
     pub write_report_json: bool,
@@ -171,7 +181,6 @@ impl Default for Options {
             tag_rename: None,
             branch_rename: None,
             max_blob_size: None,
-            keep_last_small_blob: false,
             strip_blobs_with_ids: None,
             write_report: false,
             write_report_json: false,
@@ -217,8 +226,8 @@ fn guard_debug(flag: &str, debug_mode: bool) -> Result<(), FilterRepoError> {
     Ok(())
 }
 
-fn validate_options(opts: &Options) -> Result<(), FilterRepoError> {
-    opts.validate_blob_inputs()?;
+fn validate_options(opts: &Options, oversize: OversizePolicy) -> Result<(), FilterRepoError> {
+    opts.validate_blob_inputs(oversize)?;
     if opts.fe_stream_override.is_some() {
         guard_debug("--fe_stream_override", opts.debug_mode)?;
     }
@@ -271,6 +280,13 @@ impl Options {
     // Detection always traverses all reachable local objects. Refusing
     // selectors here also covers library callers that bypass the CLI.
     pub(crate) fn validate_detection(&self) -> Result<(), FilterRepoError> {
+        self.validate_detection_with_policy(OversizePolicy::Delete)
+    }
+
+    fn validate_detection_with_policy(
+        &self,
+        oversize: OversizePolicy,
+    ) -> Result<(), FilterRepoError> {
         if self.sensitive {
             return Err(FilterRepoError::invalid_options(
                 "--detect-secrets scans local history only and never fetches remote refs. Use --sensitive separately when rewriting.",
@@ -289,7 +305,7 @@ impl Options {
             || self.invert_paths
             || self.no_data
             || self.max_blob_size.is_some()
-            || self.keep_last_small_blob
+            || oversize == OversizePolicy::KeepLastSmallBlob
             || self.strip_blobs_with_ids.is_some()
         {
             return Err(FilterRepoError::invalid_options(
@@ -316,8 +332,8 @@ impl Options {
     }
 
     // Called both by argument resolution and by direct library users.
-    pub(crate) fn validate_blob_inputs(&self) -> Result<(), FilterRepoError> {
-        if self.keep_last_small_blob {
+    fn validate_blob_inputs(&self, oversize: OversizePolicy) -> Result<(), FilterRepoError> {
+        if oversize == OversizePolicy::KeepLastSmallBlob {
             if self.sensitive {
                 return Err(FilterRepoError::invalid_options(
                     "--keep-last-small-blob cannot be combined with --sensitive because earlier contents may remain",
@@ -409,21 +425,45 @@ impl Options {
         }
     }
 
-    pub(crate) fn to_rewrite_plan(&self) -> Result<ValidatedRewritePlan, FilterRepoError> {
+    /// Resolve paths and compile rewrite rules without starting Git or writing
+    /// repository artifacts. Oversized updates delete their paths by default.
+    /// Pass the returned value to [`crate::run_plan`].
+    pub fn validated_rewrite_plan(&self) -> Result<ValidatedRewritePlan, FilterRepoError> {
+        self.validated_rewrite_plan_with_oversize_policy(OversizePolicy::Delete)
+    }
+
+    /// Bind an explicit oversize policy to this plan without changing the options.
+    /// Keeping earlier content requires a size limit and is rejected for sensitive
+    /// rewrites and their previews.
+    ///
+    /// ```
+    /// use filter_repo_rs::{Options, OversizePolicy};
+    ///
+    /// let opts = Options { max_blob_size: Some(5 * 1024 * 1024), ..Default::default() };
+    /// let plan = opts.validated_rewrite_plan_with_oversize_policy(
+    ///     OversizePolicy::KeepLastSmallBlob,
+    /// )?;
+    /// assert!(plan.as_plan().blob_policy.keep_last_small_blob);
+    /// # Ok::<(), filter_repo_rs::FilterRepoError>(())
+    /// ```
+    pub fn validated_rewrite_plan_with_oversize_policy(
+        &self,
+        oversize: OversizePolicy,
+    ) -> Result<ValidatedRewritePlan, FilterRepoError> {
         if self.mode != Mode::Filter || self.detect_secrets {
             return Err(FilterRepoError::invalid_options(
                 "rewrite plan requires filter mode without secret detection",
             ));
         }
 
-        validate_options(self)?;
+        validate_options(self, oversize)?;
         if self.preview_json && !self.dry_run {
             return Err(FilterRepoError::invalid_options(
                 "selector preview requires dry-run filter mode",
             ));
         }
         let mut blob_policy = filter_repo_core::plan::BlobPolicy::new(self.max_blob_size);
-        blob_policy.keep_last_small_blob = self.keep_last_small_blob;
+        blob_policy.keep_last_small_blob = oversize == OversizePolicy::KeepLastSmallBlob;
         let plan = filter_repo_core::plan::RewritePlan {
             ref_policy: self.ref_policy(),
             commit_policy: self.commit_policy(),
@@ -467,12 +507,6 @@ impl Options {
             rules,
         }
         .bind(plan)
-    }
-
-    /// Resolve paths and compile rewrite rules without starting Git or writing
-    /// repository artifacts. Pass the returned value to [`crate::run_plan`].
-    pub fn validated_rewrite_plan(&self) -> Result<ValidatedRewritePlan, FilterRepoError> {
-        self.to_rewrite_plan()
     }
 
     pub fn apply_git_capabilities(&mut self, caps: GitCapabilities) -> Result<(), FilterRepoError> {
@@ -599,7 +633,7 @@ mod tests {
             ..Options::default()
         };
 
-        let plan = opts.to_rewrite_plan().expect("build rewrite plan");
+        let plan = opts.validated_rewrite_plan().expect("build rewrite plan");
         assert!(plan.path_policy.matches(b"src/lib.rs"));
         assert_eq!(
             plan.path_policy.rewrite(b"src/lib.rs".to_vec()),
@@ -620,21 +654,21 @@ mod tests {
                 paths: vec![path.to_vec()],
                 ..Default::default()
             };
-            assert!(opts.to_rewrite_plan().is_err(), "{path:?}");
+            assert!(opts.validated_rewrite_plan().is_err(), "{path:?}");
         }
         let opts = Options {
             paths: vec![b"dir\\second".to_vec()],
             ..Default::default()
         };
         assert_eq!(
-            opts.to_rewrite_plan().unwrap().path_policy.paths,
+            opts.validated_rewrite_plan().unwrap().path_policy.paths,
             vec![b"dir/second".to_vec()]
         );
     }
 
     #[test]
     fn partial_scope_preserves_explicit_policies_and_the_default_all_refs_scope() {
-        let default = Options::default().to_rewrite_plan().unwrap();
+        let default = Options::default().validated_rewrite_plan().unwrap();
         assert_eq!(default.scope.refs, ["--all"]);
         assert!(!default.scope.partial);
         for (refs, explicit) in [
@@ -651,7 +685,7 @@ mod tests {
                 no_fetch: true,
                 ..Options::default()
             };
-            let plan = opts.to_rewrite_plan().unwrap();
+            let plan = opts.validated_rewrite_plan().unwrap();
             assert_eq!(plan.scope.refs, opts.refs);
             assert!(plan.scope.partial && plan.scope.sensitive && plan.scope.no_fetch);
             assert_eq!(plan.safety_policy.cleanup, CleanupPolicy::Standard);
@@ -667,17 +701,17 @@ mod tests {
             max_blob_size: Some(1024),
             ..Options::default()
         };
-        let plan = opts.to_rewrite_plan().unwrap();
+        let plan = opts.validated_rewrite_plan().unwrap();
         assert_eq!(plan.blob_policy.max_size, Some(1024));
         assert!(!plan.export.no_data);
 
         opts.replace_text_file = Some(rules);
-        assert!(!opts.to_rewrite_plan().unwrap().export.no_data);
+        assert!(!opts.validated_rewrite_plan().unwrap().export.no_data);
         opts.replace_text_file = None;
         opts.target = "other".into();
-        assert!(!opts.to_rewrite_plan().unwrap().export.no_data);
+        assert!(!opts.validated_rewrite_plan().unwrap().export.no_data);
         opts.no_data = true;
-        assert!(opts.to_rewrite_plan().unwrap().export.no_data);
+        assert!(opts.validated_rewrite_plan().unwrap().export.no_data);
     }
 
     #[test]
@@ -701,7 +735,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                invalid.to_rewrite_plan(),
+                invalid.validated_rewrite_plan(),
                 Err(FilterRepoError::InvalidOptions(_))
             ));
         }
@@ -713,18 +747,18 @@ mod tests {
             mode: Mode::Analyze,
             ..Options::default()
         };
-        assert!(analyze.to_rewrite_plan().is_err());
+        assert!(analyze.validated_rewrite_plan().is_err());
 
         let detect = Options {
             detect_secrets: true,
             ..Options::default()
         };
-        assert!(detect.to_rewrite_plan().is_err());
+        assert!(detect.validated_rewrite_plan().is_err());
     }
 
     #[test]
     fn library_defaults_keep_cleanup_explicit() {
-        let default = Options::default().to_rewrite_plan().unwrap();
+        let default = Options::default().validated_rewrite_plan().unwrap();
         assert_eq!(default.safety_policy.cleanup, CleanupPolicy::None);
 
         let explicit = Options {
@@ -732,7 +766,11 @@ mod tests {
             ..Options::default()
         };
         assert_eq!(
-            explicit.to_rewrite_plan().unwrap().safety_policy.cleanup,
+            explicit
+                .validated_rewrite_plan()
+                .unwrap()
+                .safety_policy
+                .cleanup,
             CleanupPolicy::Standard
         );
     }

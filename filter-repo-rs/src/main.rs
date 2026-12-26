@@ -36,8 +36,8 @@ fn fail(err: fr::FilterRepoError, code: i32, preview: bool) -> ! {
 }
 
 fn main() {
-    let opts = match fr::opts::parse_args() {
-        Ok(opts) => opts,
+    let (opts, oversize) = match fr::opts::parse_args_with_policy() {
+        Ok(args) => args,
         Err(fr::FilterRepoError::Exit(code)) => process::exit(code),
         Err(err) => fail(
             err,
@@ -45,7 +45,7 @@ fn main() {
             std::env::args_os().any(|arg| arg == "--preview-json"),
         ),
     };
-    if let Err(err) = fr::run_cli(&opts) {
+    if let Err(err) = fr::run_cli_with_policy(&opts, oversize) {
         fail(err, 1, opts.preview_json);
     }
 }

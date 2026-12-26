@@ -18,6 +18,10 @@ ref changes, mark resolution and publication internals are private.
 1. `Options::validated_rewrite_plan()` accepts filter mode only. It checks
    options, normalizes selectors, applies the supplied Git capabilities and
    compiles user rules. It never invokes Git or creates repository artifacts.
+   It uses `OversizePolicy::Delete`, as does `run(&Options)`. The explicit
+   `validated_rewrite_plan_with_oversize_policy` method binds the chosen
+   policy before loading rules. `KeepLastSmallBlob` needs a size limit and
+   is invalid for sensitive rewrites, including previews.
 2. The [public plan](../filter-repo-rs/src/plan.rs) pairs an immutable core
    plan with private execution inputs. [Plan preparation](../filter-repo-rs/src/plan/prepare.rs)
    borrows rule paths only while compiling the policies and building the
@@ -108,7 +112,12 @@ constructs a fresh plan per rewrite and discards the result.
 
 ## Arguments and configuration
 
-`opts::parse_args` still returns `Options` or a public `FilterRepoError`.
+`Options` preserves the public field set of 1.2.0 so exhaustive initializers
+and patterns keep compiling. The binary uses `opts::parse_args_with_policy`
+to carry the size policy alongside `Options` until plan validation. The
+original `opts::parse_args` still returns `Options` or a public
+`FilterRepoError`. It rejects `--keep-last-small-blob` before configuration
+or Git access because its return type cannot carry that choice.
 `opts/cli.rs` reads process settings and passes arguments to `opts/parser.rs`.
 The decoder returns a run, help or version action and sends legacy warnings to
 a callback in argument order. Help and version finish before any configuration

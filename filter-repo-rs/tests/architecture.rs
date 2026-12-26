@@ -148,7 +148,7 @@ fn argument_decoding_and_config_merging_do_not_touch_the_process() {
     let effects = Regex::new(concat!(
         r"\b(?:env|fs|File|OpenOptions|Command|Stdio|colored|comfy_table|probe_git_capabilities)\b",
         r"|\b(?:e?print(?:ln)?|dbg)\s*!|\b(?:stdin|stdout|stderr)\s*\(",
-        r"|\b(?:warnings|help|cli)\s*::(?:present|parse_args|print_help|print_version)\s*\(",
+        r"|\b(?:warnings|help|cli)\s*::(?:present|parse_args(?:_with_policy)?|print_help|print_version)\s*\(",
     ))
     .unwrap();
     let git = Regex::new(r"\b(?:gitutil|GitCapabilities|git_config)\b").unwrap();
@@ -177,7 +177,9 @@ fn preflight_errors_and_rules_are_independent_of_adapters() {
 
 #[test]
 fn rewrite_adapters_receive_only_their_own_inputs() {
-    let cli = Regex::new(r"\b(?:Options|opts|parse_args|to_rewrite_plan)\b").unwrap();
+    let cli = Regex::new(
+        r"\b(?:Options|opts|OversizePolicy|parse_args(?:_with_policy)?|to_rewrite_plan|validated_rewrite_plan(?:_with_oversize_policy)?)\b",
+    ).unwrap();
     let terminal = Regex::new(r"\b(?:e?print(?:ln)?|dbg)\s*!").unwrap();
     for_each_module(|module| {
         let accepts_options = module.starts_with("opts/")
@@ -243,7 +245,7 @@ fn options_and_execution_do_not_share_transport_or_rule_loading() {
     let execution = Regex::new(r"\b(?:pipes|GitSettings|GitHistory|GitRewriteSession|GitRefs|git_dir|object_format|artifacts|backup|snapshot_previous_map)\b").unwrap();
     assert_boundary("plan/prepare", &[&execution]);
     let reload = Regex::new(
-        r"\b(?:rules|RuleFiles|load_policies|new_with_policies_prepared|validated_rewrite_plan)\b",
+        r"\b(?:rules|RuleFiles|load_policies|new_with_policies_prepared|validated_rewrite_plan(?:_with_oversize_policy)?)\b",
     )
     .unwrap();
     assert_boundary("rewrite", &[&reload]);
@@ -281,7 +283,7 @@ fn preflight_input_binding_is_independent_of_compatibility_options() {
 #[test]
 fn executable_plans_and_the_rewrite_engine_have_no_terminal_access() {
     let terminal = Regex::new(concat!(
-        r"\b(?:colored|comfy_table|rewrite_output|parse_args|print_help|print_version)\b",
+        r"\b(?:colored|comfy_table|rewrite_output|parse_args(?:_with_policy)?|print_help|print_version)\b",
         r"|\b(?:e?print(?:ln)?|dbg)\s*!|\b(?:std\s*::\s*)?io\s*::\s*(?:stdin|stdout|stderr)\s*\(",
         r"|\bStdio\s*::\s*inherit\s*\(",
     ))

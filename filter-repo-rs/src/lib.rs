@@ -78,7 +78,7 @@ pub use filter_repo_core::plan::{
     SignatureWarning, StreamSummary,
 };
 pub use filter_repo_core::rewrite_error::Stage;
-pub use opts::{AnalyzeConfig, AnalyzeThresholds, Mode, Options};
+pub use opts::{AnalyzeConfig, AnalyzeThresholds, Mode, Options, OversizePolicy};
 pub use pathutil::dequote_c_style_bytes;
 pub use plan::{RewriteResult, ValidatedRewritePlan};
 
@@ -134,38 +134,41 @@ pub fn run_plan(plan: ValidatedRewritePlan) -> FilterRepoResult<RewriteResult> {
 /// Execute fresh options silently. Requested reports, backups and detection
 /// drafts are still written. Use [`run_plan`] for a structured rewrite result.
 pub fn run(opts: &Options) -> FilterRepoResult<()> {
-    dispatch(opts, Interaction::Silent)
+    dispatch(opts, OversizePolicy::Delete, Interaction::Silent)
 }
 
 /// Binary entry point, including terminal output and interactive preflight.
 #[doc(hidden)]
 pub fn run_cli(opts: &Options) -> FilterRepoResult<()> {
-    dispatch(opts, Interaction::Terminal)
+    run_cli_with_policy(opts, OversizePolicy::Delete)
 }
 
-fn dispatch(opts: &Options, interaction: Interaction) -> FilterRepoResult<()> {
+#[doc(hidden)]
+pub fn run_cli_with_policy(opts: &Options, oversize: OversizePolicy) -> FilterRepoResult<()> {
+    dispatch(opts, oversize, Interaction::Terminal)
+}
+
+fn dispatch(
+    opts: &Options,
+    oversize: OversizePolicy,
+    interaction: Interaction,
+) -> FilterRepoResult<()> {
     if opts.preview_json && (!opts.dry_run || opts.detect_secrets || opts.mode != Mode::Filter) {
         return Err(FilterRepoError::invalid_options(
             "selector preview requires dry-run filter mode",
         ));
     }
-    if opts.detect_secrets {
-        return detect::run_with(opts, interaction);
-    }
-
-    match opts.mode {
-        Mode::Filter => {
-            let plan = opts.validated_rewrite_plan()?;
+    match (opts.mode, opts.detect_secrets, oversize) {
+        (_, true, OversizePolicy::Delete) => detect::run_with(opts, interaction),
+        (Mode::Analyze, false, OversizePolicy::Delete) => {
+            Ok(analysis::run_with(opts, interaction)?)
+        }
+        _ => {
+            let plan = opts.validated_rewrite_plan_with_oversize_policy(oversize)?;
             match interaction {
                 Interaction::Silent => run_plan(plan).map(drop),
                 Interaction::Terminal => rewrite_output::run(&plan, &opts.source, &opts.target),
             }
-        }
-        Mode::Analyze => {
-            if opts.keep_last_small_blob {
-                opts.validate_blob_inputs()?;
-            }
-            Ok(analysis::run_with(opts, interaction)?)
         }
     }
 }

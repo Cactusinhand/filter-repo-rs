@@ -7,7 +7,7 @@ use crate::error::FilterRepoError;
 use crate::gitutil::{self, GitCapabilities};
 
 use super::parser::{self, Action, Arguments, Settings};
-use super::{config, help, warnings, AnalyzeConfig, CleanupMode, Mode, Options};
+use super::{config, help, warnings, AnalyzeConfig, CleanupMode, Mode, Options, OversizePolicy};
 
 /// Stage-3 toggle: set to `false` to error out instead of accepting legacy cleanup syntax.
 const LEGACY_CLEANUP_SYNTAX_ALLOWED: bool = true;
@@ -16,7 +16,29 @@ const LEGACY_ANALYZE_THRESHOLD_FLAGS_ALLOWED: bool = true;
 const LEGACY_CLEANUP_STAGE3_ENV: &str = "FRRS_STAGE3_DISABLE_LEGACY_CLEANUP";
 const LEGACY_ANALYZE_STAGE3_ENV: &str = "FRRS_STAGE3_DISABLE_LEGACY_ANALYZE_FLAGS";
 
+/// Parse process arguments into the original 1.2 options type. Use
+/// [`parse_args_with_policy`] for `--keep-last-small-blob`. This entry point
+/// rejects the flag so that callers cannot silently lose the opt-in.
 pub fn parse_args() -> Result<Options, FilterRepoError> {
+    legacy_options(process_arguments()?)
+}
+
+fn legacy_options(args: Arguments) -> Result<Options, FilterRepoError> {
+    if args.oversize != OversizePolicy::Delete {
+        return Err(FilterRepoError::invalid_options(
+            "--keep-last-small-blob requires opts::parse_args_with_policy()",
+        ));
+    }
+    resolve_command(args).map(|(options, _)| options)
+}
+
+/// Parse process arguments with the explicit oversize policy. For rewrites,
+/// pass it to [`Options::validated_rewrite_plan_with_oversize_policy`].
+pub fn parse_args_with_policy() -> Result<(Options, OversizePolicy), FilterRepoError> {
+    resolve_command(process_arguments()?)
+}
+
+fn process_arguments() -> Result<Arguments, FilterRepoError> {
     let settings = Settings {
         debug: enabled("FRRS_DEBUG"),
         disable_legacy_cleanup: !LEGACY_CLEANUP_SYNTAX_ALLOWED
@@ -28,23 +50,26 @@ pub fn parse_args() -> Result<Options, FilterRepoError> {
     match parser::parse(args, &settings, warnings::present)? {
         Action::Help { debug } => help::print_help(debug),
         Action::Version => help::print_version(),
-        Action::Run(args) => {
-            let env_config = std::env::var("FILTER_REPO_RS_CONFIG")
-                .ok()
-                .map(PathBuf::from);
-            return resolve(*args, env_config, gitutil::probe_git_capabilities);
-        }
+        Action::Run(args) => return Ok(*args),
     }
     Err(FilterRepoError::exit(0))
+}
+
+fn resolve_command(args: Arguments) -> Result<(Options, OversizePolicy), FilterRepoError> {
+    let config = std::env::var("FILTER_REPO_RS_CONFIG")
+        .ok()
+        .map(PathBuf::from);
+    resolve(args, config, gitutil::probe_git_capabilities)
 }
 
 fn resolve(
     args: Arguments,
     env_config: Option<PathBuf>,
     probe: impl FnOnce() -> std::io::Result<GitCapabilities>,
-) -> Result<Options, FilterRepoError> {
+) -> Result<(Options, OversizePolicy), FilterRepoError> {
     let Arguments {
         options: mut opts,
+        oversize,
         explicit_target,
         config: explicit,
         overrides,
@@ -59,10 +84,10 @@ fn resolve(
     }
 
     if opts.detect_secrets {
-        opts.validate_detection()?;
+        opts.validate_detection_with_policy(oversize)?;
         opts.validate_detection_target(explicit_target)?;
-    } else if opts.mode == Mode::Filter || opts.keep_last_small_blob {
-        opts.validate_blob_inputs()?;
+    } else if opts.mode == Mode::Filter || oversize != OversizePolicy::Delete {
+        opts.validate_blob_inputs(oversize)?;
     }
     overrides.apply(&mut opts.analyze);
     let caps = probe().map_err(|err| {
@@ -78,7 +103,7 @@ fn resolve(
             CleanupMode::None
         }
     });
-    Ok(opts)
+    Ok((opts, oversize))
 }
 
 impl Options {
@@ -164,6 +189,56 @@ mod tests {
     }
 
     #[test]
+    fn legacy_parser_cannot_discard_the_requested_policy() {
+        let args = arguments(&[
+            "--config",
+            "missing",
+            "--keep-last-small-blob",
+            "--max-blob-size",
+            "5",
+        ]);
+        let err = legacy_options(args).unwrap_err();
+        assert!(err.to_string().contains("parse_args_with_policy"));
+    }
+
+    #[test]
+    fn explicit_oversize_policy_is_preserved_and_validated_before_git() {
+        for flags in [
+            &["--max-blob-size", "5", "--keep-last-small-blob"][..],
+            &["--keep-last-small-blob", "--max-blob-size", "5"],
+        ] {
+            let (opts, policy) =
+                resolve(arguments(flags), None, || Ok(GitCapabilities::default())).unwrap();
+            assert_eq!(policy, OversizePolicy::KeepLastSmallBlob);
+            assert_eq!(opts.max_blob_size, Some(5));
+        }
+
+        for flags in [
+            &["--keep-last-small-blob", "--detect-secrets"][..],
+            &[
+                "--max-blob-size",
+                "5",
+                "--keep-last-small-blob",
+                "--analyze",
+            ],
+            &[
+                "--max-blob-size",
+                "5",
+                "--keep-last-small-blob",
+                "--sensitive",
+                "--preview-json",
+            ],
+        ] {
+            let err =
+                resolve(arguments(flags), None, || panic!("unexpected Git probe")).unwrap_err();
+            assert!(
+                matches!(err, FilterRepoError::InvalidOptions(_)),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
     fn source_then_environment_then_last_explicit_config_then_cli() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_str().unwrap();
@@ -178,10 +253,10 @@ mod tests {
         std::fs::write(&named, "[analyze]\ntop = 4\njson = true").unwrap();
         let probe = || Ok(GitCapabilities::default());
         let source = || arguments(&["--source", root]);
-        let opts = resolve(source(), None, probe).unwrap();
+        let (opts, _) = resolve(source(), None, probe).unwrap();
         assert_eq!(opts.mode, Mode::Filter);
         assert_eq!(opts.analyze.top, 2);
-        let opts = resolve(source(), Some(env.clone()), probe).unwrap();
+        let (opts, _) = resolve(source(), Some(env.clone()), probe).unwrap();
         assert_eq!(opts.analyze.top, 3);
         let explicit = [
             "--source",
@@ -190,10 +265,10 @@ mod tests {
             "--config",
             named.to_str().unwrap(),
         ];
-        let opts = resolve(arguments(&explicit), Some(env.clone()), probe).unwrap();
+        let (opts, _) = resolve(arguments(&explicit), Some(env.clone()), probe).unwrap();
         assert_eq!((opts.mode, opts.analyze.top), (Mode::Filter, 4));
         let cli = [explicit.as_slice(), &["--analyze-top", "5"]].concat();
-        let opts = resolve(arguments(&cli), Some(env), probe).unwrap();
+        let (opts, _) = resolve(arguments(&cli), Some(env), probe).unwrap();
         assert_eq!((opts.mode, opts.analyze.top), (Mode::Analyze, 5));
         assert!(opts.analyze.json);
     }
@@ -222,7 +297,7 @@ mod tests {
     fn decoded_options_are_resolved_against_injected_capabilities() {
         let dir = tempfile::tempdir().unwrap();
         let args = arguments(&["--source", dir.path().to_str().unwrap(), "--refs", "main"]);
-        let opts = resolve(args, None, || {
+        let (opts, _) = resolve(args, None, || {
             Ok(GitCapabilities {
                 fast_export_reencode: false,
                 fast_export_mark_tags: false,

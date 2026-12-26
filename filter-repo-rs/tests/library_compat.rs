@@ -10,6 +10,7 @@ use std::fs;
 
 #[test]
 fn compatibility_entry_points_accept_original_types() {
+    let _: fn() -> FilterRepoResult<Options> = filter_repo_rs::opts::parse_args;
     let _: fn(&Options) -> FilterRepoResult<()> = filter_repo_rs::run;
     let _: fn(&Options) -> FilterRepoResult<()> = filter_repo_rs::sanity::preflight;
     let _: fn(&Options) -> FilterRepoResult<ValidatedRewritePlan> = Options::validated_rewrite_plan;
@@ -38,6 +39,72 @@ fn compatibility_entry_points_accept_original_types() {
         false,
         &opts
     ));
+}
+
+#[test]
+fn options_literal_from_1_2_still_compiles_and_defaults_to_deletion() {
+    use filter_repo_rs::opts::{CleanupMode, PruneMode};
+
+    // The published 1.2.0 type allowed callers to supply every field.
+    // Keep this exhaustive so that adding even a private field fails the build.
+    let options = Options {
+        source: ".".into(),
+        target: ".".into(),
+        refs: vec!["--all".into()],
+        date_order: false,
+        no_data: false,
+        quiet: false,
+        reset: true,
+        replace_message_file: None,
+        replace_text_file: None,
+        mailmap_file: None,
+        author_rewrite_file: None,
+        committer_rewrite_file: None,
+        email_rewrite_file: None,
+        paths: Vec::new(),
+        invert_paths: false,
+        path_globs: Vec::new(),
+        path_regexes: Vec::new(),
+        path_renames: Vec::new(),
+        tag_rename: None,
+        branch_rename: None,
+        max_blob_size: Some(5),
+        strip_blobs_with_ids: None,
+        write_report: false,
+        write_report_json: false,
+        dump_streams: false,
+        path_compat_policy: Default::default(),
+        cleanup: CleanupMode::None,
+        reencode: true,
+        reencode_requested: None,
+        quotepath: true,
+        mark_tags: true,
+        mark_tags_requested: None,
+        fe_stream_override: None,
+        force: false,
+        enforce_sanity: true,
+        dry_run: false,
+        preview_json: false,
+        detect_secrets: false,
+        detect_patterns: Vec::new(),
+        partial: false,
+        sensitive: false,
+        no_fetch: false,
+        backup: false,
+        backup_path: None,
+        mode: filter_repo_rs::Mode::Filter,
+        analyze: Default::default(),
+        debug_mode: false,
+        git_caps: Default::default(),
+        prune_empty: PruneMode::Auto,
+        prune_degenerate: PruneMode::Auto,
+        no_ff: false,
+        date_shift: None,
+        date_set: None,
+    };
+    let plan = options.validated_rewrite_plan().unwrap();
+    assert_eq!(plan.as_plan().blob_policy.max_size, Some(5));
+    assert!(!plan.as_plan().blob_policy.keep_last_small_blob);
 }
 
 #[test]

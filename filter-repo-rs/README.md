@@ -52,6 +52,8 @@ fn main() -> FilterRepoResult<()> {
 
 The plan binds repository locations, replacement and identity rules, mailmaps and blob ID lists. Inspect the locations with `source()` and `target()` and the normalized policies with `as_plan()`. Extracting the policies with `into_inner()` consumes the executable plan.
 
+The public `Options` fields are unchanged from 1.2.0. To parse the new `--keep-last-small-blob` flag, use `opts::parse_args_with_policy()`. The original `opts::parse_args()` rejects this opt-in.
+
 Each plan runs once. The repository, previous commit map and any debug stream contents are read at execution. The result includes maps, statistics, a summary, warnings and the actual backup path when present. A pruned commit maps to `None`. Preview maps are empty.
 
 `run(&Options)` prepares a fresh plan for each rewrite. Both library entry points run silently and refuse operations that require confirmation. Requested reports and drafts are still written. Library cleanup defaults to off. Use `analysis::generate_report` and `detect::generate_report` to inspect a repository without publishing reports or drafts. Both readers use private temporary files for batch requests. These files use full binary object IDs. Only the active Git query needs a text ID list.
@@ -62,7 +64,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 
 - Start each job in a new clone. A normal full in-place rewrite removes `origin` and performs cleanup. Partial rewrites stay local and may leave other refs pointing to old history.
 - Size and ID filters also remove selected tags that point at a discarded blob. Review the tag count and signature warnings before publishing. Verify an independent backup before using `--force`.
-- `--max-blob-size` deletes the path on an oversized update by default. Add `--keep-last-small-blob` or set `Options.keep_last_small_blob` to leave the rewritten first parent's version in place. A new or previously deleted path stays absent. Explicit ID exclusions still delete paths. This option requires a size limit and is forbidden with `--sensitive`, even in previews.
+- `--max-blob-size` deletes the path on an oversized update by default. Add `--keep-last-small-blob` or use `opts.validated_rewrite_plan_with_oversize_policy(OversizePolicy::KeepLastSmallBlob)` with `run_plan` to leave the rewritten first parent's version in place. A new or previously deleted path stays absent. Explicit ID exclusions still delete paths. This option requires a size limit and is forbidden with `--sensitive`, even in previews.
 - Secret detection scans all reachable local history. It rejects ref and path filters. Even with `--dry-run`, it creates a private `detected-secrets.txt` and refuses to overwrite an existing draft. Keep the generated header when reviewing the draft outside the clone so overlapping matches are removed together.
 - Custom patterns use capture group 1 when defined, otherwise the full match. Absent or empty captures, empty matches and values over 4,096 bytes stop the scan without a new draft. Assignment rules check the full value. Rule priority stays consistent across chunks.
 - The scan limit is 128 MiB per object. Exceeding it stops the scan without writing a new draft. If memory permits, retry with a larger limit such as `FRRS_DETECT_MAX_OBJECT_SIZE=256M`. Regex and glob replacements have a separate 500 MiB limit.
@@ -88,11 +90,13 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 
 每份计划只能执行一次。仓库现状、已有的提交映射和可选调试流的内容在执行时读取。返回结果包括映射、统计、摘要、警告和实际备份路径。被裁剪的提交对应 `None`，预演时映射为空。
 
+`Options` 保留 1.2.0 的全部字段。解析新增的 `--keep-last-small-blob` 参数时请使用 `opts::parse_args_with_policy()`。旧接口 `opts::parse_args()` 会拒绝该参数。
+
 `run(&Options)` 每次改写都会重新建计划。两个库入口都保持静默，遇到需要确认的操作会停止，显式请求的报告和草稿仍会写入文件。库默认关闭清理。只读查询可使用 `analysis::generate_report` 和 `detect::generate_report`，两者都使用私有临时文件保存批量查询请求，不会在仓库中生成报告或草稿。临时文件保留完整的二进制对象 ID，只为当前 Git 查询生成文本 ID 列表。
 
 从 1.2.0 起，工具支持配置检测上限并记录恢复信息。请先运行 `filter-repo-rs --version` 核对版本，再在独立完整克隆中运行已有脚本。
 
-- `--max-blob-size` 默认删除超限更新的路径。配合 `--keep-last-small-blob` 或设置 `Options.keep_last_small_blob`，可以沿用改写后首父提交中的版本。此前已删除的文件不会恢复。按 ID 排除仍会删除路径，敏感清理和相应预演禁止回退。
+- `--max-blob-size` 默认删除超限更新的路径。加上 `--keep-last-small-blob` 或用 `run_plan` 执行 `opts.validated_rewrite_plan_with_oversize_policy(OversizePolicy::KeepLastSmallBlob)` 返回的计划，可以沿用改写后首父提交中的版本。此前已删除的文件不会恢复。按 ID 排除仍会删除路径，敏感清理和相应预演禁止回退。
 - 路径剪枝后，若所有侧分支都已包含在首父历史中，空合并可以折叠到首父提交。用 `--prune-degenerate never` 保留退化合并。
 - `--detect-secrets` 扫描本地所有可达历史，拒绝按引用或路径筛选。即使带上 `--dry-run`，也会创建私有草稿 `detected-secrets.txt`，不会覆盖已有草稿。请移到克隆外私下审核，并保留头部注释，以完整清除重叠匹配的内容。
 - 自定义正则优先取第一捕获组，未定义捕获组时取整个匹配。捕获组未参与匹配、捕获值或整个匹配为空、匹配值超过 4,096 字节时，扫描停止且不生成新草稿。赋值规则检查完整值，分块读取不改变规则优先级。

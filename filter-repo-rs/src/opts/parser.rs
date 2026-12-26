@@ -6,7 +6,9 @@ use regex::bytes::Regex;
 
 use super::config::AnalyzeOverrides;
 use super::values::{parse_duration, parse_size_bytes, parse_timestamp, parse_u64, parse_usize};
-use super::{guard_debug, valid_ref_argument, CleanupMode, Mode, Options, PruneMode};
+use super::{
+    guard_debug, valid_ref_argument, CleanupMode, Mode, Options, OversizePolicy, PruneMode,
+};
 use crate::error::FilterRepoError;
 use crate::pathutil::{normalize_cli_glob_str, normalize_cli_path_str, PathCompatPolicy};
 
@@ -33,6 +35,7 @@ pub(super) enum Action {
 
 pub(super) struct Arguments {
     pub options: Options,
+    pub oversize: OversizePolicy,
     pub explicit_target: bool,
     pub config: Option<PathBuf>,
     pub overrides: AnalyzeOverrides,
@@ -56,6 +59,7 @@ pub(super) fn parse(
     let mut overrides = AnalyzeOverrides::default();
     let mut explicit_target = false;
     let mut cleanup = None;
+    let mut oversize = OversizePolicy::default();
     let mut it = args.into_iter().peekable();
     while let Some(arg) = it.next() {
         let flag = arg.as_str();
@@ -235,7 +239,7 @@ pub(super) fn parse(
                 })?;
                 opts.max_blob_size = Some(n);
             }
-            "--keep-last-small-blob" => opts.keep_last_small_blob = true,
+            "--keep-last-small-blob" => oversize = OversizePolicy::KeepLastSmallBlob,
             "--strip-blobs-with-ids" => {
                 let p = require_arg_value(&mut it, "--strip-blobs-with-ids requires FILE")?;
                 opts.strip_blobs_with_ids = Some(PathBuf::from(p));
@@ -394,6 +398,7 @@ pub(super) fn parse(
     }
     Ok(Action::Run(Box::new(Arguments {
         options: opts,
+        oversize,
         explicit_target,
         config,
         overrides,

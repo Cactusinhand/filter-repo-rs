@@ -106,7 +106,7 @@ fn oversize_fallback_neither_resurrects_deleted_files_nor_ignores_explicit_id_de
 
 #[test]
 fn oversize_fallback_is_bound_to_the_plan_and_follows_the_rewritten_first_parent() {
-    use filter_repo_rs::{run_plan, Options};
+    use filter_repo_rs::{run_plan, Options, OversizePolicy};
     let repo = init_repo();
     git(&repo, &["checkout", "-qb", "other"]);
     write_file(&repo, "README.md", "side");
@@ -122,25 +122,64 @@ fn oversize_fallback_is_bound_to_the_plan_and_follows_the_rewritten_first_parent
         target: repo.clone(),
         force: true,
         max_blob_size: Some(5),
-        keep_last_small_blob: true,
         ..Default::default()
     };
-    let plan = opts.validated_rewrite_plan().unwrap();
-    opts.keep_last_small_blob = false;
+    let plan = opts
+        .validated_rewrite_plan_with_oversize_policy(OversizePolicy::KeepLastSmallBlob)
+        .unwrap();
+    assert!(plan.as_plan().blob_policy.keep_last_small_blob);
+    assert!(
+        !opts
+            .validated_rewrite_plan()
+            .unwrap()
+            .as_plan()
+            .blob_policy
+            .keep_last_small_blob
+    );
+    opts.max_blob_size = None;
     let result = run_plan(plan).unwrap();
     assert_eq!(result.summary.oversize_updates_skipped, 1);
     assert_eq!(git(&repo, &["show", "HEAD:README.md"]), "main");
     assert_eq!(git(&repo, &["show", "HEAD^2:README.md"]), "side");
-    opts.keep_last_small_blob = true;
+    opts.max_blob_size = Some(5);
     opts.sensitive = true;
     let before = git(&repo, &["show-ref", "--head"]);
     assert!(opts
-        .validated_rewrite_plan()
+        .validated_rewrite_plan_with_oversize_policy(OversizePolicy::KeepLastSmallBlob)
         .unwrap_err()
         .to_string()
         .contains("--sensitive"));
-    assert!(filter_repo_rs::run(&opts).is_err());
     assert_eq!(git(&repo, &["show-ref", "--head"]), before);
+}
+
+#[test]
+fn library_fallback_requires_a_limit_and_rejects_sensitive_previews() {
+    use filter_repo_rs::{FilterRepoError, Mode, Options, OversizePolicy};
+    for options in [
+        Options::default(),
+        Options {
+            sensitive: true,
+            max_blob_size: Some(5),
+            dry_run: true,
+            preview_json: true,
+            ..Default::default()
+        },
+        Options {
+            mode: Mode::Analyze,
+            max_blob_size: Some(5),
+            ..Default::default()
+        },
+        Options {
+            detect_secrets: true,
+            max_blob_size: Some(5),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            options.validated_rewrite_plan_with_oversize_policy(OversizePolicy::KeepLastSmallBlob),
+            Err(FilterRepoError::InvalidOptions(_))
+        ));
+    }
 }
 
 #[test]

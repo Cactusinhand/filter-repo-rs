@@ -355,9 +355,31 @@ Specify one full blob ID per line. Use 40 hexadecimal digits for SHA-1 or 64 for
 
 Path selection applies before a filtered update can remove a file. For example, with `--path-rename src/:app/`, an oversized update to `src/data` removes the earlier `app/data` in that commit. An excluded path has no effect on the destination.
 
-By default, an update larger than the limit deletes the destination. An exact match to the limit is allowed. To follow Python git-filter-repo's size behavior, add `--keep-last-small-blob` (Rust `Options.keep_last_small_blob`). The update is skipped and the rewritten first parent's version stays in place. A new or previously deleted path stays absent. Explicit deletes and `--strip-blobs-with-ids` still remove paths. Selected tags pointing directly to oversized blobs are still removed.
+By default, an update larger than the limit deletes the destination. An exact match to the limit is allowed. To follow Python git-filter-repo's size behavior, add `--keep-last-small-blob`. The update is skipped and the rewritten first parent's version stays in place. A new or previously deleted path stays absent. Explicit deletes and `--strip-blobs-with-ids` still remove paths. Selected tags pointing directly to oversized blobs are still removed.
 
 This option requires `--max-blob-size` and is rejected with `--sensitive`, including previews. Earlier contents can remain visible. The report includes `summary.oversize_updates_skipped` when any file updates were skipped. Multiple updates can reference the same blob.
+
+In Rust, `run(&opts)` and `opts.validated_rewrite_plan()` retain the default deletion policy. The following preview opts in for one plan. Existing 1.2.0 `Options` literals still compile.
+
+```rust
+use filter_repo_rs::{run_plan, FilterRepoResult, Options, OversizePolicy};
+
+fn main() -> FilterRepoResult<()> {
+    let opts = Options {
+        max_blob_size: Some(5 * 1024 * 1024),
+        dry_run: true,
+        ..Options::default()
+    };
+    let plan = opts.validated_rewrite_plan_with_oversize_policy(
+        OversizePolicy::KeepLastSmallBlob,
+    )?;
+    let result = run_plan(plan)?;
+    println!("{}", result.summary.oversize_updates_skipped);
+    Ok(())
+}
+```
+
+If your program parses CLI flags, use `opts::parse_args_with_policy()` and pass the returned policy to the plan method above. The original `opts::parse_args()` returns only `Options` and rejects `--keep-last-small-blob`.
 
 </details>
 
