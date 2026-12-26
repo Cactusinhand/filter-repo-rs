@@ -416,9 +416,14 @@ filter-repo-rs --path-regex '^secrets/production\.env$' --invert-paths
 # 按 glob 模式
 filter-repo-rs --path-glob "*.log" --invert-paths
 
+# 匹配任意层级，包括仓库根目录
+filter-repo-rs --path-glob "**/*.log" --invert-paths
+
 # 按正则
 filter-repo-rs --path-regex "^temp/.*\.tmp$" --invert-paths
 ```
+
+`--path-glob` 中，`*` 和 `?` 不跨目录，`?` 匹配一个字节，`**` 可以跨目录。`**/` 中的斜杠可省略，因此 `**/main.rs` 也会匹配 `src/not-main.rs`。要精确选择各目录下名为 `main.rs` 的文件，请用 `--path-regex '(^|/)main\.rs$'`。
 
 </details>
 

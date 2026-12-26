@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Report original filenames without fast-export quoting or record terminators. Text reports escape control characters. Size and ID exclusions now produce consistent counts and samples with or without exported blob contents.
+- Avoid exponential retries and stack exhaustion in `--path-glob` while preserving byte matching and the optional slash after `**`.
 
 ## [1.3.0] - 2026-12-26
 

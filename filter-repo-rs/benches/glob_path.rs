@@ -26,7 +26,7 @@ fn bench_glob_match(c: &mut Criterion) {
         b.iter(|| glob_match_bytes(black_box(b"lib/*"), black_box(medium_path)))
     });
 
-    // Pattern: ** (double star) — the expensive recursive case
+    // Double stars can match across directory separators.
     group.bench_function("double_star/shallow", |b| {
         b.iter(|| glob_match_bytes(black_box(b"**/*.rs"), black_box(shallow_path)))
     });
@@ -58,7 +58,13 @@ fn bench_glob_match(c: &mut Criterion) {
         })
     });
 
-    // Worst-case: many ** on a long path
+    // A miss after overlapping wildcards used to revisit the same prefixes.
+    let repeated = "*a".repeat(24) + "b";
+    group.bench_function("repeated_stars/near_miss", |b| {
+        b.iter(|| glob_match_bytes(black_box(repeated.as_bytes()), black_box(&[b'a'; 48])))
+    });
+
+    // One double star on a long path
     let very_deep = b"a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/file.txt";
     group.bench_function("double_star/very_deep_hit", |b| {
         b.iter(|| glob_match_bytes(black_box(b"**/*.txt"), black_box(very_deep.as_ref())))

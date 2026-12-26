@@ -24,6 +24,8 @@ Read the exit status first. On success, stdout contains one JSON object with `st
 
 Repeat `--refs` for each revision. Omitting the flag selects all refs. Path matching uses byte prefixes. For an exact file use `--path-regex '^docs/secret\.md$'`.
 
+In `--path-glob`, `*` and `?` stay within one directory component and `?` matches one byte. `**` can cross directories. The slash in `**/` is optional, so `**/main.rs` also matches `src/not-main.rs`. To select only files named `main.rs`, use `--path-regex '(^|/)main\.rs$'`.
+
 ## Rust library in 1.3.0
 
 Version 1.3.0 adds `run_plan` and uses `filter-repo-core` 0.2.0. The library returns selector counts in memory. The example prints the counts and warnings.
@@ -87,6 +89,8 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - Stop on any failure. After a failed checkout, the tool attempts recovery only if refs and HEAD still match the proposed rewrite. Later steps can leave partial state. Inspect `filter-repo/recovery.json` in the Git directory and retry in a fresh clone. A completed rewrite archives obsolete optional reports and ref maps under `previous-*/`. The CLI never pushes automatically.
 
 ## 中文使用说明
+
+`--path-glob` 中，`*` 和 `?` 不跨目录，`?` 匹配一个字节，`**` 可以跨目录。`**/` 中的斜杠可省略，因此 `**/main.rs` 也会匹配 `src/not-main.rs`。要精确选择各目录下名为 `main.rs` 的文件，请用 `--path-regex '(^|/)main\.rs$'`。
 
 上面的 Rust 示例使用 1.3.0 新增的 `run_plan`。此版本依赖 `filter-repo-core` 0.2.0。`Options::validated_rewrite_plan()` 固定仓库路径，读取替换、身份、mailmap 和文件对象 ID 规则。可通过 `source()` 和 `target()` 查看路径，通过 `as_plan()` 查看归一化后的策略。使用 `into_inner()` 取出策略会消耗可执行计划。
 

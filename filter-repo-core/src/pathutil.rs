@@ -445,63 +445,128 @@ pub fn needs_c_style_quote(bytes: &[u8]) -> bool {
     false
 }
 
-#[allow(dead_code)]
-pub fn glob_match_bytes(pat: &[u8], text: &[u8]) -> bool {
-    fn match_from(p: &[u8], t: &[u8]) -> bool {
-        // Fast path: exact match
-        if p.is_empty() {
-            return t.is_empty();
-        }
-
-        // Handle '**' (may be followed by a '/')
-        if p[0] == b'*' && p.get(1) == Some(&b'*') {
-            let mut rest = &p[2..];
-            if rest.first() == Some(&b'/') {
-                rest = &rest[1..];
-            }
-            // Try to match rest at every position (including current), advancing through any chars
-            let mut i = 0usize;
-            loop {
-                if match_from(rest, &t[i..]) {
-                    return true;
-                }
-                if i >= t.len() {
-                    break;
-                }
-                i += 1;
-            }
-            return false;
-        }
-
-        // Handle single '*': match any run of non-'/' chars
-        if p[0] == b'*' {
-            let rest = &p[1..];
-            let mut i = 0usize;
-            loop {
-                if match_from(rest, &t[i..]) {
-                    return true;
-                }
-                if i >= t.len() || t[i] == b'/' {
-                    break;
-                }
-                i += 1;
-            }
-            return false;
-        }
-
-        // Handle '?'
-        if p[0] == b'?' {
-            if t.is_empty() || t[0] == b'/' {
-                return false;
-            }
-            return match_from(&p[1..], &t[1..]);
-        }
-
-        // Literal byte
-        if !t.is_empty() && p[0] == t[0] {
-            return match_from(&p[1..], &t[1..]);
-        }
-        false
+/// Match repository bytes without recursion or a backtracking stack. A single
+/// star and a question mark never cross a slash. A double star can, and the
+/// slash immediately after it is optional, as in the original matcher.
+pub fn glob_match_bytes(mut pat: &[u8], mut text: &[u8]) -> bool {
+    if pat == text {
+        return true;
     }
-    match_from(pat, text)
+    // Most disjoint selectors fail before the first wildcard.
+    while let [ch, rest @ ..] = pat {
+        if matches!(ch, b'*' | b'?') {
+            break;
+        }
+        if text.first() != Some(ch) {
+            return false;
+        }
+        pat = rest;
+        text = &text[1..];
+    }
+
+    // Only the latest star of each kind can extend a match. A later double
+    // star can consume every byte that an earlier wildcard could have taken.
+    let mut local = None;
+    let mut recursive = None;
+    loop {
+        match pat {
+            [b'*', b'*', rest @ ..] => {
+                pat = rest.strip_prefix(b"/").unwrap_or(rest);
+                // Common forms such as **/*.rs reduce to one suffix check.
+                let suffix = pat.strip_prefix(b"*").unwrap_or(pat);
+                if !suffix.iter().any(|b| matches!(b, b'*' | b'?')) {
+                    return text.ends_with(suffix);
+                }
+                recursive = Some((pat, text));
+                local = None;
+            }
+            [b'*', rest @ ..] => {
+                if recursive.is_none() && !rest.iter().any(|b| matches!(b, b'*' | b'?')) {
+                    return text
+                        .strip_suffix(rest)
+                        .is_some_and(|prefix| !prefix.contains(&b'/'));
+                }
+                pat = rest;
+                local = Some((pat, text));
+            }
+            [ch, rest @ ..]
+                if text
+                    .first()
+                    .is_some_and(|b| ch == b || (*ch == b'?' && *b != b'/')) =>
+            {
+                pat = rest;
+                text = &text[1..];
+            }
+            [] if text.is_empty() => return true,
+            _ => {
+                if let Some((resume, [ch, tail @ ..])) = local {
+                    if *ch != b'/' {
+                        pat = resume;
+                        text = tail;
+                        local = Some((pat, text));
+                        continue;
+                    }
+                }
+                let Some((resume, start)) = recursive else {
+                    return false;
+                };
+                // Once a local star was reached, it tried every later end in
+                // its component. Shifting the double star within its starting
+                // component cannot add a new end. Move past its next slash.
+                text = if local.is_some() {
+                    let Some(i) = start.iter().position(|&b| b == b'/') else {
+                        return false;
+                    };
+                    &start[i + 1..]
+                } else if let Some((_, tail)) = start.split_first() {
+                    tail
+                } else {
+                    return false;
+                };
+                pat = resume;
+                recursive = Some((pat, text));
+                local = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_match_bytes;
+
+    #[test]
+    fn wildcards_keep_byte_and_separator_semantics() {
+        assert!(glob_match_bytes(b"src/?.rs", b"src/\xff.rs"));
+        assert!(!glob_match_bytes(b"src/?.rs", b"src//.rs"));
+        assert!(!glob_match_bytes(b"src/*.rs", b"src/a/b.rs"));
+        assert!(glob_match_bytes(b"src/**/*.rs", b"src/file.rs"));
+        assert!(glob_match_bytes(b"src/**/*.rs", b"src/a/b.rs"));
+        // The optional slash after ** does not anchor the suffix to a basename.
+        assert!(glob_match_bytes(b"**/main.rs", b"src/not-main.rs"));
+        assert!(glob_match_bytes(b"**/a*/b?/*.rs", b"a1/x/ab/bc/file.rs"));
+        assert!(!glob_match_bytes(b"**/a*/b?/*.rs", b"a1/x/ab/bc/d/file.rs"));
+        assert!(glob_match_bytes(b"a**/b*c", b"a\nb\xff/bbc"));
+        assert!(glob_match_bytes(b"", b""));
+        assert!(!glob_match_bytes(b"", b"/"));
+    }
+
+    #[test]
+    fn long_patterns_do_not_require_a_stack_frame_per_byte() {
+        let pattern = vec![b'?'; 128 * 1024];
+        assert!(glob_match_bytes(&pattern, &vec![b'x'; pattern.len()]));
+    }
+
+    #[test]
+    fn repeated_wildcards_finish_on_a_near_miss() {
+        let name = "a".repeat(48);
+        for part in ["*a", "**/a", "**/*a"] {
+            let pattern = format!("{}b", part.repeat(24));
+            assert!(!glob_match_bytes(pattern.as_bytes(), name.as_bytes()));
+            assert!(glob_match_bytes(
+                pattern.as_bytes(),
+                format!("{name}b").as_bytes()
+            ));
+        }
+    }
 }

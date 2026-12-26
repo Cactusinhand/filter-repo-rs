@@ -245,7 +245,10 @@ fn get_base_help_sections() -> Vec<HelpSection> {
                 },
                 HelpOption {
                     name: "--path-glob GLOB".to_string(),
-                    description: vec!["Include by glob. Repeatable.".to_string()],
+                    description: vec![
+                        "Include by glob. Repeatable. * and ? stay within one path component.".to_string(),
+                        "** can cross directories. The slash in **/ is optional.".to_string(),
+                    ],
                 },
                 HelpOption {
                     name: "--path-regex REGEX".to_string(),

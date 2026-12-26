@@ -419,9 +419,14 @@ filter-repo-rs --path-regex '^secrets/production\.env$' --invert-paths
 # By glob pattern
 filter-repo-rs --path-glob "*.log" --invert-paths
 
+# At any depth, including the repository root
+filter-repo-rs --path-glob "**/*.log" --invert-paths
+
 # By regex
 filter-repo-rs --path-regex "^temp/.*\.tmp$" --invert-paths
 ```
+
+In `--path-glob`, `*` and `?` stay within one directory component and `?` matches one byte. `**` can cross directories. The slash in `**/` is optional, so `**/main.rs` also matches `src/not-main.rs`. To select only files named `main.rs`, use `--path-regex '(^|/)main\.rs$'`.
 
 </details>
 
