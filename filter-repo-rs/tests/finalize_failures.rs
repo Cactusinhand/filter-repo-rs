@@ -31,6 +31,233 @@ fn fresh_clone() -> TempDir {
     dest
 }
 
+fn check_disk_full(pattern: &str, stage: &str, diagnostic: &str) {
+    let clone = fresh_clone();
+    let repo = clone.path();
+    let before = git(repo, &["show-ref", "--head"]);
+    let args = [
+        "--quiet",
+        "--path-rename",
+        "drop:moved",
+        "--write-report-json",
+    ];
+    let out = run_cli_with_git_error(repo, &args, pattern, diagnostic);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(stage), "{err}");
+    assert!(err.contains("No space left on device"), "{err}");
+    assert!(err.contains("Free space"), "{err}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    for forbidden in [
+        "synthetic-token",
+        "synthetic-subject",
+        "tmp_pack_",
+        "objects/pack",
+    ] {
+        assert!(!err.contains(forbidden), "{err}");
+    }
+    assert_eq!(git(repo, &["show-ref", "--head"]), before);
+    assert_eq!(git(repo, &["remote"]).trim(), "origin");
+    let meta = repo.join(".git/filter-repo");
+    for name in [
+        "already_ran",
+        "commit-map",
+        "target-marks",
+        "report.json",
+        "recovery.json",
+    ] {
+        assert!(!meta.join(name).exists(), "{name}");
+    }
+    let retry = cli_command().current_dir(repo).args(args).output().unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    assert_eq!(git(repo, &["show", "HEAD:moved"]).trim(), "synthetic-body");
+}
+
+#[test]
+fn disk_full_before_import_reports_the_stage_without_disclosing_git_output() {
+    check_disk_full(
+        "init --bare",
+        "initializing isolated Git repository",
+        "synthetic-token\nerror: unable to write symref for HEAD: No space left on device\n",
+    );
+}
+
+#[test]
+fn disk_full_during_import_survives_a_closed_input_pipe() {
+    check_disk_full(
+        "fast-import --force",
+        "fast-import failed",
+        "fatal: sha1 file '/synthetic-token/objects/pack/tmp_pack_abc' write error. Out of diskspace\nsynthetic-subject\n",
+    );
+}
+
+#[test]
+fn backup_disk_full_never_publishes_a_partial_bundle() {
+    let clone = fresh_clone();
+    let repo = clone.path();
+    let before = git(repo, &["show-ref", "--head"]);
+    let backup = tempfile::tempdir().unwrap();
+    let bundle = backup.path().join("safe.bundle");
+    let out = run_cli_with_git_error(
+        repo,
+        &[
+            "--backup",
+            "--backup-path",
+            bundle.to_str().unwrap(),
+            "--path",
+            "README.md",
+        ],
+        "bundle create",
+        "fatal: write error: No space left on device\nsynthetic-token\n",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("bundle create") && err.contains("No space left on device"),
+        "{err}"
+    );
+    assert!(!err.contains("synthetic-token"));
+    assert!(!bundle.exists());
+    assert_eq!(git(repo, &["show-ref", "--head"]), before);
+    assert_eq!(git(repo, &["remote"]).trim(), "origin");
+}
+
+#[test]
+fn disk_full_in_gc_reports_recovery_after_the_new_refs_are_visible() {
+    let clone = fresh_clone();
+    let repo = clone.path();
+    let out = run_cli_with_git_error(
+        repo,
+        &["--path-rename", "drop:moved"],
+        "gc --prune=now",
+        "fatal: unable to write file 'synthetic-token': No space left on device\n",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    for expected in ["git gc", "No space left on device", "recovery.json"] {
+        assert!(err.contains(expected), "{err}");
+    }
+    assert!(!err.contains("synthetic-token"));
+    assert_eq!(git(repo, &["show", "HEAD:moved"]).trim(), "synthetic-body");
+    let dir = repo.join(".git/filter-repo");
+    assert!(!dir.join("already_ran").exists());
+    let journal = fs::read_to_string(dir.join("recovery.json")).unwrap();
+    assert!(!journal.contains("synthetic-token"));
+    assert!(journal.contains("Cleanup"));
+}
+
+#[test]
+fn preview_failure_keeps_repository_text_out_of_json_and_stderr() {
+    let clone = fresh_clone();
+    let repo = clone.path();
+    let before = git(repo, &["show-ref", "--head"]);
+    let out = run_cli_with_git_error(
+        repo,
+        &[
+            "--preview-json",
+            "--path",
+            "drop",
+            "--refs",
+            "refs/heads/main",
+        ],
+        "fast-export refs/heads/main",
+        "fatal: Unsupported command: synthetic-token: No space left on device\n",
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!({"schema_version":1,"status":"error","stage":"preview"})
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !err.contains("synthetic-token") && !err.contains("No space left"),
+        "{err}"
+    );
+    assert_eq!(git(repo, &["show-ref", "--head"]), before);
+}
+
+#[test]
+fn repository_text_cannot_supply_a_disk_failure() {
+    let clone = fresh_clone();
+    let out = run_cli_with_git_error(
+        clone.path(),
+        &["--path", "README.md"],
+        "fast-import --force",
+        "fatal: Unsupported command: error: unable to write symref for HEAD: No space left on device\nfatal: path 'synthetic-token: No space left on device'\n",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("fast-import failed"), "{err}");
+    assert!(
+        !err.contains("No space left") && !err.contains("synthetic-token"),
+        "{err}"
+    );
+}
+
+#[test]
+fn disk_full_while_locking_a_ref_keeps_the_old_history_and_hides_git_paths() {
+    check_disk_full(
+        "update-ref --no-deref --stdin",
+        "git update-ref",
+        "fatal: cannot lock ref 'refs/heads/main': Unable to create '/synthetic-token/main.lock': No space left on device\n",
+    );
+}
+
+#[test]
+fn disk_full_during_origin_removal_keeps_the_recovery_notice_private() {
+    let clone = fresh_clone();
+    let repo = clone.path();
+    let out = run_cli_with_git_error(
+        repo,
+        &["--path-rename", "drop:moved"],
+        "remote rm origin",
+        "error: write error: No space left on device\nsynthetic-token\n",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("git remote rm origin") && err.contains("No space left on device"),
+        "{err}"
+    );
+    assert!(
+        err.contains("recovery.json") && !err.contains("synthetic-token"),
+        "{err}"
+    );
+    assert_eq!(git(repo, &["remote"]).trim(), "origin");
+    assert!(!repo.join(".git/filter-repo/already_ran").exists());
+}
+
+#[test]
+fn disk_full_during_a_live_mark_query_reaches_the_cli() {
+    let clone = fresh_clone();
+    let repo = clone.path();
+    let parent = git(repo, &["rev-parse", "HEAD"]);
+    git(
+        repo,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            &format!("commit {}", parent.trim()),
+        ],
+    );
+    let before = git(repo, &["show-ref", "--head"]);
+    let out = run_cli_with_git_error(
+        repo,
+        &["--force", "--path-rename", "drop:moved"],
+        "fast-import --force",
+        "fatal: sha1 file 'objects/pack/tmp_pack_mock' write error. Out of diskspace\n",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("No space left on device") && err.contains("fast-import"),
+        "{err}"
+    );
+    assert!(!err.contains("tmp_pack_mock"));
+    assert_eq!(git(repo, &["show-ref", "--head"]), before);
+    assert!(!repo.join(".git/filter-repo/already_ran").exists());
+}
+
 fn assert_failed_before_cleanup(repo: &Path, args: &[&str], stage: &str) -> Vec<Vec<String>> {
     let before = git(repo, &["show-ref", "--head"]);
     let head = git(repo, &["symbolic-ref", "HEAD"]);

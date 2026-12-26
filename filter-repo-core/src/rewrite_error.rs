@@ -116,6 +116,9 @@ impl ApplicationError {
 
     pub fn kind(&self) -> io::ErrorKind {
         match self {
+            Self::Partial(inner) if inner.kind() == io::ErrorKind::StorageFull => {
+                io::ErrorKind::StorageFull
+            }
             Self::Partial(_) | Self::Domain(_) => io::ErrorKind::Other,
             Self::Stream(err) => err.kind(),
             Self::Adapter(err) => err.source.kind(),

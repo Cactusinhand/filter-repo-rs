@@ -439,6 +439,8 @@ The tool rechecks refs and HEAD after checkout, before cleanup and before report
 
 **Stop on any failure.** If checkout fails, the tool attempts to restore refs and HEAD only while they still match the proposed rewrite. With safety checks enabled it can recreate missing tracked files from the original index. Later failures, such as a failed GC, can leave partial results. If `recovery.json` exists, confirm that no rewrite is running, inspect `git status`, `git show-ref --head` and the record, and retry in an independent clone. Even `--force` cannot overwrite a pending record.
 
+If a write runs out of space, check the volumes for the repository, temporary files and backup. Free space and verify the refs and HEAD before retrying. A failure during GC can occur after the new refs have been published. Keep the backup and recovery record until you have verified the result.
+
 Real runs use `.git/filter-repo/`. Filter previews write optional reports under `.git/filter-repo/preview/` and leave existing rewrite files untouched.
 
 - `commit-map` — old → new commit mapping. A pruned commit maps to an all-zero ID of the same width.

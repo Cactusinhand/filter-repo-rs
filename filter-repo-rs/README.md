@@ -72,6 +72,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - Path pruning can collapse an empty merge when each filtered side becomes redundant with the first parent's history. Use `--prune-degenerate never` to retain degenerate merges.
 - Only `--dump-streams` writes raw debug exports. They can contain removed data. Inspect reports, old exports, backups and detection drafts before sharing.
 - In a range, `--replace-text` checks unchanged inherited files that move. With `--sensitive` it checks all retained inherited files. Include the parent history if a rule matches. A selected tag that still exposes removed content stops a sensitive rewrite.
+- On a disk-full error, check the repository, temporary and backup volumes. Verify refs, HEAD and any recovery record before retrying. New refs can already be visible when GC fails.
 - Repeat rewrites make a private temporary copy of a previous `commit-map` of 1 MiB or more. Reserve disk space for it. The index is built only for potential message references.
 - Real rewrites update commit and tag messages from the first run. Use full IDs for previously exported commits. Ambiguous abbreviations stay unchanged. A preserved `change-id` must appear once after the committer and contain 1–245 printable ASCII bytes without spaces.
 - Selected Notes, unsupported metadata and unsafe submodule moves stop publication. Excluding Notes retains their original associations.
@@ -95,6 +96,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - 检测默认上限为每个对象 128 MiB。超限时停止扫描，不生成新草稿。内存充足时，可设置 `FRRS_DETECT_MAX_OBJECT_SIZE=256M` 后重试。正则和 glob 替换另有 500 MiB 上限。
 - 按范围预演时，可选顶层字段 `inherited_path_changes` 统计被移动或删除的未改动继承条目。即使状态为 `no_match`，实际文件树也可能改变。预演跳过导入和最终校验。
 - 范围改写使用 `--replace-text` 时会检查被移动的未改动继承文件，启用 `--sensitive` 后会检查所有保留的继承文件。命中规则时请将父提交历史纳入范围。若选中的标签仍指向被移除的内容，敏感模式会停止。
+- 磁盘空间不足时，检查仓库、临时文件和备份所在的卷。重试前核对引用、HEAD 和恢复记录。GC 失败时，新引用可能已生效。
 - 若旧 `commit-map` 达到 1 MiB，请预留临时磁盘空间存放私有副本。只有消息中存在可能的提交引用时，工具才建立索引。
 - 从首次正式改写起，工具会更新提交消息和附注标签正文中的提交引用。建议使用已导出提交的完整 ID，歧义短 ID 会原样保留。可保留的 `change-id` 须在 committer 后出现一次，值为 1 至 245 个不含空格的可打印 ASCII 字节。
 - 改写前请验证独立备份。选中 Git Notes、元数据无法保留或子模块路径会失效时，工具会在更新引用前停止。部分改写可能保留旧历史，工具不会自动推送。

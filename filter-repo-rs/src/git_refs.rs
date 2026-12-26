@@ -52,17 +52,17 @@ pub(crate) fn update_refs(repo: &Path, payload: &[u8]) -> io::Result<()> {
     let mut input = tempfile::tempfile()?;
     input.write_all(payload)?;
     input.rewind()?;
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["update-ref", "--no-deref", "--stdin"])
-        .stdin(Stdio::from(input))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| io::Error::other(format!("failed to run git update-ref: {e}")))?;
+    let (status, cause) = gitutil::write_status(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["update-ref", "--no-deref", "--stdin"])
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::null()),
+    )
+    .map_err(|e| io::Error::other(format!("failed to run git update-ref: {e}")))?;
     if !status.success() {
-        return Err(io::Error::other(format!(
+        return Err(cause.annotate(format!(
             "git update-ref failed ({status}). Inspect ref locks and the current refs"
         )));
     }

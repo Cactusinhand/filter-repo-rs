@@ -177,6 +177,34 @@ mod tests {
     }
 
     #[test]
+    fn storage_failures_keep_their_kind_through_the_publication_notice() {
+        for stage in [
+            Stage::WriteMaps,
+            Stage::Report,
+            Stage::Cleanup,
+            Stage::FinishSession,
+        ] {
+            let cause = Err::<(), _>(io::Error::from(io::ErrorKind::StorageFull))
+                .at(stage)
+                .unwrap_err();
+            let public = FilterRepoError::from(ApplicationError::Partial(Box::new(cause)));
+            assert_eq!(public.application_stage(), Some(stage));
+            assert!(
+                matches!(public, FilterRepoError::Io(ref e) if e.kind() == io::ErrorKind::StorageFull)
+            );
+        }
+        #[cfg(unix)]
+        {
+            let err = Err::<(), _>(io::Error::from_raw_os_error(28))
+                .at(Stage::Backup)
+                .unwrap_err();
+            assert!(
+                matches!(FilterRepoError::from(err), FilterRepoError::Io(ref e) if e.raw_os_error() == Some(28))
+            );
+        }
+    }
+
+    #[test]
     fn partial_failure_retains_its_stage_when_recovery_adds_a_notice() {
         let os_error = io::Error::from_raw_os_error(2);
         let cause = Err::<(), _>(os_error).at(Stage::Cleanup).unwrap_err();

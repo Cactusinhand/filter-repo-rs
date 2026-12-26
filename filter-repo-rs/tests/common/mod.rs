@@ -192,6 +192,12 @@ fn main() {
             command = &command[2..];
         }
         if command.join(" ").starts_with(&pattern) {
+            if let Ok(message) = env::var("FRRS_SPY_STDERR") {
+                if !message.is_empty() {
+                    std::io::stderr().write_all(message.as_bytes()).unwrap();
+                    std::process::exit(env::var("FRRS_SPY_STATUS").unwrap().parse().unwrap());
+                }
+            }
             let response = env::var("FRRS_SPY_OUTPUT").unwrap_or_default();
             if args.iter().any(|arg| arg == "fast-import") {
                 std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
@@ -330,10 +336,16 @@ pub fn run_cli_with_git_fault(
     run_spy(
         repo,
         extra_args,
-        Some((match_args, code, stdout)),
+        Some((match_args, code, stdout, "")),
         true,
         None,
     )
+}
+
+/// Fail before reading stdin, as Git can when the object store is full.
+#[allow(dead_code)]
+pub fn run_cli_with_git_error(repo: &Path, args: &[&str], pattern: &str, message: &str) -> Output {
+    run_spy(repo, args, Some((pattern, 128, "", message)), false, None).0
 }
 
 #[allow(dead_code)]
@@ -348,7 +360,7 @@ pub fn run_cli_with_concurrent_edit(
 fn run_spy(
     repo: &Path,
     extra_args: &[&str],
-    fault: Option<(&str, i32, &str)>,
+    fault: Option<(&str, i32, &str, &str)>,
     explicit_paths: bool,
     edit_on_export: Option<&Path>,
 ) -> (Output, Vec<GitInvocation>) {
@@ -381,9 +393,10 @@ fn run_spy(
     if let Some(file) = edit_on_export {
         cmd.env("FRRS_SPY_EDIT_ON_EXPORT", file);
     }
-    if let Some((pattern, status, output)) = fault {
+    if let Some((pattern, status, output, diagnostic)) = fault {
         cmd.env("FRRS_SPY_MATCH", pattern)
             .env("FRRS_SPY_STATUS", status.to_string())
+            .env("FRRS_SPY_STDERR", diagnostic)
             .env("FRRS_SPY_OUTPUT", output);
     }
     let output = cmd.output().expect("run filter-repo-rs with git spy");

@@ -125,8 +125,13 @@ impl FetchedRefs {
                 None => writeln!(edits, "create {name} {oid}")?,
             }
         }
-        update_refs(path, &edits)
-            .map_err(|e| io::Error::other(format!("isolated ref conflict: {e}")))?;
+        update_refs(path, &edits).map_err(|e| {
+            if e.kind() == io::ErrorKind::StorageFull {
+                e
+            } else {
+                io::Error::other(format!("isolated ref conflict: {e}"))
+            }
+        })?;
         if gitutil::get_all_refs(path)? != combined {
             return Err(io::Error::other(
                 "isolated ref migration produced an incomplete snapshot",

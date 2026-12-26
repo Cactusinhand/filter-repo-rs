@@ -293,6 +293,7 @@ fn executable_plans_and_the_rewrite_engine_have_no_terminal_access() {
         "rules",
         "git_session",
         "gitutil",
+        "gitutil/diagnostic",
         "pipes",
         "signatures",
     ] {

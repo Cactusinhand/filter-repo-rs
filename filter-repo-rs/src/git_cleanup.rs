@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::fileutil::occupied;
-use crate::gitutil::{is_bare_repository, run_required};
+use crate::gitutil::{is_bare_repository, run_required, write_status};
 use crate::migrate::has_origin;
 use filter_repo_core::ports::{Cleanup, EventSink, RewriteEvent};
 
@@ -113,16 +113,16 @@ impl Cleanup for GitCleanup<'_> {
         }
         crate::migrate::validate_origin_removal(self.target)?;
         events(RewriteEvent::RemovingOrigin);
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(self.target)
-            .args(["remote", "rm", "origin"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| io::Error::other(format!("failed to run git remote rm origin: {e}")))?;
+        let (status, cause) = write_status(
+            Command::new("git")
+                .arg("-C")
+                .arg(self.target)
+                .args(["remote", "rm", "origin"])
+                .stdout(Stdio::null()),
+        )
+        .map_err(|e| io::Error::other(format!("failed to run git remote rm origin: {e}")))?;
         if !status.success() {
-            return Err(io::Error::other(format!(
+            return Err(cause.annotate(format!(
                 "git remote rm origin failed with non-zero exit status ({status})"
             )));
         }

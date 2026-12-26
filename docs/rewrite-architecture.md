@@ -399,6 +399,14 @@ original dump, finish the session, then flush the filtered dump. A broken
 import pipe is reported by the session so the importer exit status takes
 precedence over a stopped exporter. A parser or I/O error drops the unfinished
 session, which stops and reaps the children. Failure stops later stages.
+
+The Git adapter drains write diagnostics concurrently in bounded records.
+It recognizes specific Git disk-full messages only on failure and returns
+`StorageFull` with the operation and status. Other failures keep their usual
+status. Raw stderr never enters this diagnostic or the preview JSON.
+After the child exits, a descendant holding the pipe open can delay
+diagnosis by at most one second. Retry guidance belongs to the CLI.
+
 If checkout fails and the proposed snapshot still matches, reverse the ref
 transaction with expected IDs and restore the original symbolic HEAD. For
 a guarded, non-forced checkout, verify the original index before asking

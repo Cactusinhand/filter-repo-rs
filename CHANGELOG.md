@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report recognized disk-full failures during Git writes, including isolated repository creation and fast-import. Keep raw Git diagnostics private and advise checking refs and recovery state before retrying.
 - Collapse empty merges whose filtered side branches now point into the first parent's history. Preserve independent history, explicit keep modes and merge changes.
 - Update unambiguous numeric commit citations in commit and annotated tag messages, including commit links and quoted IDs.
 - Reject truncated analysis inventories and unexpected trailing Git batch responses before publishing a report.

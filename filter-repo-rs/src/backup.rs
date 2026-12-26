@@ -167,20 +167,18 @@ pub(crate) fn create_backup(
     let pending = tempfile::Builder::new()
         .prefix(".backup-")
         .tempfile_in(parent)?;
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(source)
-        .args(["bundle", "create", "-"])
-        .args(refs)
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .stdout(Stdio::from(pending.reopen()?))
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| io::Error::other(format!("failed to run git bundle create: {e}")))?;
+    let (status, cause) = gitutil::write_status(
+        Command::new("git")
+            .arg("-C")
+            .arg(source)
+            .args(["bundle", "create", "-"])
+            .args(refs)
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .stdout(Stdio::from(pending.reopen()?)),
+    )
+    .map_err(|e| io::Error::other(format!("failed to run git bundle create: {e}")))?;
     if !status.success() {
-        return Err(io::Error::other(format!(
-            "git bundle create failed with status {status}"
-        )));
+        return Err(cause.annotate(format!("git bundle create failed with status {status}")));
     }
     pending.as_file().sync_all()?;
     verify_bundle(source, pending.path(), expected)?;

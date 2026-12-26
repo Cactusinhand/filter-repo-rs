@@ -18,6 +18,11 @@ fn fail(err: fr::FilterRepoError, code: i32, preview: bool) -> ! {
         );
     }
     eprintln!("{err}");
+    if matches!(&err, fr::FilterRepoError::Io(e) | fr::FilterRepoError::Detect { source: e, .. }
+        if e.kind() == std::io::ErrorKind::StorageFull)
+    {
+        eprintln!("Free space on the affected volume. Check the repository, temporary and backup directories, and inspect refs and any recovery record before retrying.");
+    }
     let mut source = err.source();
     if matches!(err, fr::FilterRepoError::Io(_)) {
         // Display already printed the wrapped io::Error.

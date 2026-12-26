@@ -385,8 +385,7 @@ impl<'a> GitHistory<'a> {
         cmd.arg(export_marks);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
-        // A raw importer diagnostic can quote the failing line of history.
-        cmd.stderr(Stdio::null());
+        crate::gitutil::diagnostic::capture(&mut cmd);
         cmd
     }
 }

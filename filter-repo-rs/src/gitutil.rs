@@ -6,6 +6,8 @@ use std::thread;
 
 use filter_repo_core::object_id::ObjectFormat;
 
+pub(crate) mod diagnostic;
+
 pub(crate) fn stage_error(stage: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{stage} failed: {err}"))
 }
@@ -88,15 +90,30 @@ impl Drop for ChildGuard {
 /// Run a required repository operation without echoing Git's output.
 pub(crate) fn run_required(command: &mut Command, stage: &str) -> io::Result<()> {
     // In particular, reset --hard normally prints the new commit subject.
-    let status = command
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| stage_error(stage, e))?;
+    let (status, cause) =
+        write_status(command.stdout(Stdio::null())).map_err(|e| stage_error(stage, e))?;
     if !status.success() {
-        return Err(io::Error::other(format!("{stage} failed: {status}")));
+        return Err(cause.failure(stage, status));
     }
     Ok(())
+}
+
+/// For noninteractive Git writes with stdout directed to a file or null.
+pub(crate) fn write_status(command: &mut Command) -> io::Result<(ExitStatus, diagnostic::Cause)> {
+    let mut child = ChildGuard::new(diagnostic::capture(command).spawn()?);
+    drop(child.child_mut().stdin.take());
+    let reader = child
+        .child_mut()
+        .stderr
+        .take()
+        .map(diagnostic::Reader::start)
+        .transpose()?;
+    let status = child.wait()?;
+    let cause = reader
+        .filter(|_| !status.success())
+        .map(diagnostic::Reader::cause)
+        .unwrap_or_default();
+    Ok((status, cause))
 }
 
 /// Default timeout for git commands (5 minutes).

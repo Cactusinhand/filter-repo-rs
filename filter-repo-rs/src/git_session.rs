@@ -2,6 +2,7 @@
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process::{ChildStdin, ChildStdout, Command};
 
+use crate::gitutil::diagnostic;
 use crate::gitutil::stage_error;
 use crate::gitutil::ChildGuard;
 use filter_repo_core::object_id::ObjectFormat;
@@ -11,14 +12,14 @@ pub(crate) struct GitRewriteSession {
     exporter: ChildGuard,
     warnings: Option<std::thread::JoinHandle<io::Result<()>>>,
     export: BufReader<ChildStdout>,
-    import: Option<(ChildGuard, GitImportChannel)>,
+    import: Option<GitImportChannel>,
 }
 
 impl GitRewriteSession {
     /// Some Git versions load alternates lazily, after fast-import's
     /// duplicate check. Prime that lookup before sending any blob bodies.
     pub(crate) fn reuse_packed_objects(&mut self, format: ObjectFormat) {
-        if let Some((_, channel)) = &mut self.import {
+        if let Some(channel) = &mut self.import {
             // Empty blob, never a null OID. Null OIDs bypass object lookup.
             // Its reply is bounded even when the blob exists in the target.
             channel.probe = Some(match format {
@@ -51,6 +52,12 @@ impl GitRewriteSession {
                 ChildGuard::new(command.spawn().map_err(|e| {
                     io::Error::other(format!("failed to spawn git fast-import: {e}"))
                 })?);
+            let diagnostics = importer
+                .child_mut()
+                .stderr
+                .take()
+                .map(diagnostic::Reader::start)
+                .transpose()?;
             let input = importer
                 .child_mut()
                 .stdin
@@ -61,15 +68,16 @@ impl GitRewriteSession {
                 .stdout
                 .take()
                 .ok_or_else(|| io::Error::other("git fast-import produced no stdout"))?;
-            Some((
-                importer,
-                GitImportChannel {
-                    input: BufWriter::new(input),
-                    output: BufReader::new(output),
-                    probe: None,
-                    pending: None,
+            Some(GitImportChannel {
+                process: ImportProcess {
+                    child: importer,
+                    diagnostics,
                 },
-            ))
+                input: BufWriter::new(input),
+                output: BufReader::new(output),
+                probe: None,
+                pending: None,
+            })
         } else {
             None
         };
@@ -86,8 +94,8 @@ impl Drop for GitRewriteSession {
     fn drop(&mut self) {
         // The stream processor aborted. Stop the importer before closing its
         // stdin, and don't let BufWriter publish a buffered, partial command.
-        if let Some((importer, channel)) = self.import.take() {
-            drop(importer);
+        if let Some(channel) = self.import.take() {
+            drop(channel.process);
             drop(channel.input.into_parts());
         }
     }
@@ -100,19 +108,19 @@ impl RewriteSession for GitRewriteSession {
             import: self
                 .import
                 .as_mut()
-                .map(|(_, channel)| channel as &mut dyn ImportChannel),
+                .map(|channel| channel as &mut dyn ImportChannel),
         }
     }
 
     fn finish(mut self: Box<Self>, import_broken: bool) -> io::Result<()> {
         let (importer, flushed) = match self.import.take() {
-            Some((child, mut channel)) => {
+            Some(mut channel) => {
                 let result = channel.input.flush();
                 // Close stdin before waiting; don't retry a failed flush on drop.
                 drop(channel.input.into_parts());
                 // A single bounded probe reply may still be in the pipe.
                 // Keep it open until Git exits even if no get-mark followed.
-                (Some((child, channel.output)), result)
+                (Some((channel.process, channel.output)), result)
             }
             None => (None, Ok(())),
         };
@@ -143,9 +151,9 @@ impl RewriteSession for GitRewriteSession {
                 "fast-export failed: {export_status}"
             )));
         }
-        if let Some(status) = import_status {
+        if let Some((status, cause)) = import_status {
             if !status.success() {
-                return Err(io::Error::other(format!("fast-import failed: {status}")));
+                return Err(cause.failure("fast-import", status));
             }
         }
         notices?;
@@ -157,7 +165,26 @@ impl RewriteSession for GitRewriteSession {
     }
 }
 
+struct ImportProcess {
+    child: ChildGuard,
+    diagnostics: Option<diagnostic::Reader>,
+}
+
+impl ImportProcess {
+    fn wait(&mut self) -> io::Result<(std::process::ExitStatus, diagnostic::Cause)> {
+        let status = self.child.wait()?;
+        let cause = self
+            .diagnostics
+            .take()
+            .filter(|_| !status.success())
+            .map(diagnostic::Reader::cause)
+            .unwrap_or_default();
+        Ok((status, cause))
+    }
+}
+
 struct GitImportChannel {
+    process: ImportProcess,
     input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
     probe: Option<&'static str>,
@@ -186,6 +213,23 @@ impl Write for GitImportChannel {
 
 impl ImportChannel for GitImportChannel {
     fn resolve_mark(&mut self, mark: u32) -> io::Result<Option<Vec<u8>>> {
+        let result = self.query_mark(mark);
+        // A failed get-mark aborts the stream before session.finish(). Reap
+        // the importer without flushing partial commands, just as on drop.
+        if !matches!(result, Ok(Some(_))) {
+            let _ = self.process.child.child_mut().kill();
+            if let Ok((status, diagnostic::Cause::DiskFull)) = self.process.wait() {
+                if !status.success() {
+                    return Err(diagnostic::Cause::DiskFull.failure("fast-import", status));
+                }
+            }
+        }
+        result
+    }
+}
+
+impl GitImportChannel {
+    fn query_mark(&mut self, mark: u32) -> io::Result<Option<Vec<u8>>> {
         writeln!(self.input, "get-mark :{mark}")?;
         self.input.flush()?;
         let mut line = Vec::with_capacity(80);
@@ -326,8 +370,8 @@ mod tests {
         )
         .unwrap();
         // Force the reader to exit successfully before the buffered write.
-        let (child, channel) = session.import.as_mut().unwrap();
-        assert!(child.wait().unwrap().success());
+        let channel = session.import.as_mut().unwrap();
+        assert!(channel.process.child.wait().unwrap().success());
         channel.write_all(b"done\n").unwrap();
         let err = Box::new(session).finish(false).unwrap_err();
         assert!(err.to_string().starts_with("flushing fast-import failed:"));
