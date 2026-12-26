@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PackDefaults {
     windows: bool,
+    delta_bases: bool,
     threads: bool,
     delta_window: bool,
 }
@@ -21,7 +22,7 @@ impl PackDefaults {
                 "config",
                 "--name-only",
                 "--get-regexp",
-                r"^(core\.(packedgitlimit|packedgitwindowsize)|pack\.(threads|windowmemory))$",
+                r"^(core\.(packedgitlimit|packedgitwindowsize|deltabasecachelimit)|pack\.(threads|windowmemory))$",
             ])
             .output()
         else {
@@ -34,6 +35,7 @@ impl PackDefaults {
         let has = |key: &str| keys.lines().any(|line| line.eq_ignore_ascii_case(key));
         Self {
             windows: !has("core.packedgitlimit") && !has("core.packedgitwindowsize"),
+            delta_bases: !has("core.deltabasecachelimit"),
             threads: !has("pack.threads"),
             delta_window: !has("pack.windowmemory"),
         }
@@ -47,6 +49,11 @@ impl PackDefaults {
                 "-c",
                 "core.packedGitLimit=192m",
             ]);
+            // Repacking can keep several readers alive at once. Leave explicit
+            // pack read budgets alone, and never shrink the cache during export.
+            if repack && self.delta_bases {
+                cmd.args(["-c", "core.deltaBaseCacheLimit=32m"]);
+            }
         }
         if repack {
             if self.threads {

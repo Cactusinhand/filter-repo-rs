@@ -22,6 +22,47 @@ fn any_cmd_contains_seq(cmds: &[Vec<String>], seq: &[&str]) -> bool {
 }
 
 #[test]
+fn delta_base_cache_default_is_scoped_to_gc_and_respects_existing_settings() {
+    let key = "core.deltaBaseCacheLimit";
+    for configured in [
+        None,
+        Some((key, "8m")),
+        Some((key, "128m")),
+        Some(("core.packedGitWindowSize", "16m")),
+        Some(("core.packedGitLimit", "64m")),
+    ] {
+        let repo = init_repo();
+        if let Some((name, value)) = configured {
+            assert_eq!(run_git(&repo, &["config", name, value]).0, 0);
+        }
+        let before = run_git(&repo, &["config", "--local", "--get", key]);
+        let has_read_budget = [key, "core.packedGitLimit", "core.packedGitWindowSize"]
+            .iter()
+            .any(|name| run_git(&repo, &["config", "--get", name]).0 == 0);
+        let (out, log) = run_cli_with_git_spy(
+            &repo,
+            &["--force", "--cleanup", "--path-rename", "README.md:moved"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let commands = git_commands_for_repo(&repo, &log);
+        let gc = find_git_command(&commands, "gc").expect("cleanup must run");
+        let overrides: Vec<_> = log
+            .iter()
+            .flat_map(|cmd| &cmd.args)
+            .filter(|arg| arg.starts_with("core.deltaBaseCacheLimit="))
+            .collect();
+        assert_eq!(overrides.len(), usize::from(!has_read_budget));
+        if !has_read_budget {
+            assert!(contains_seq(
+                gc,
+                &["-c", "core.deltaBaseCacheLimit=32m", "gc"]
+            ));
+        }
+        assert_eq!(run_git(&repo, &["config", "--local", "--get", key]), before);
+    }
+}
+
+#[test]
 fn explicit_none_preserves_reflogs_and_old_history_on_full_rewrites() {
     for flags in [
         &["--cleanup=none"][..],
