@@ -124,7 +124,7 @@ pub(super) fn parse_timestamp(s: &str) -> Result<i64, FilterRepoError> {
         "[year]/[month]/[day] [hour]:[minute]:[second]",
         "[year]/[month]/[day]",
     ] {
-        if let Ok(desc) = time::format_description::parse(fmt) {
+        if let Ok(desc) = time::format_description::parse_borrowed::<1>(fmt) {
             if let Ok(pdt) = time::PrimitiveDateTime::parse(s, &desc) {
                 return Ok(pdt.assume_utc().unix_timestamp());
             }
