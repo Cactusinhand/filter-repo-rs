@@ -120,7 +120,8 @@ mod tests {
     #[test]
     fn a_link_created_while_rendering_is_not_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("report.json");
+        // Match the artifact root so validation stops before symlinks in the system temp path.
+        let path = dir.path().join("filter-repo").join("report.json");
         let other = dir.path().join("existing");
         fs::write(&other, b"existing").unwrap();
         let file = PendingFile::render(path.clone(), |out| out.write_all(b"new")).unwrap();
@@ -133,7 +134,8 @@ mod tests {
     #[test]
     fn failing_after_a_partial_write_never_exposes_the_new_report() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("report.json");
+        let reports = dir.path().join("filter-repo");
+        let path = reports.join("report.json");
         for existing in [false, true] {
             if existing {
                 fs::write(&path, b"previous").unwrap();
@@ -144,7 +146,7 @@ mod tests {
             });
             assert!(matches!(err, Err(e) if e.kind() == io::ErrorKind::StorageFull));
             assert_eq!(
-                fs::read_dir(dir.path()).unwrap().count(),
+                fs::read_dir(&reports).unwrap().count(),
                 usize::from(existing)
             );
             if existing {
