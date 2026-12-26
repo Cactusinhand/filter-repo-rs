@@ -205,6 +205,7 @@ When repeating a rewrite, allow temporary disk space for a private copy of the p
 To reduce peak memory, filter-repo-rs passes temporary defaults to Git. Export, import and garbage collection use `core.packedGitWindowSize=32m` and `core.packedGitLimit=192m` when neither setting is configured. During GC, the defaults are at most four packing threads and `pack.windowMemory=32m` per thread. Explicit Git settings take precedence. These defaults do not change your Git configuration or cap total process memory.
 
 See [the architecture and failure boundaries](docs/rewrite-architecture.md) and [the history verifier](scripts/README_PERF.md) for the checks used on large repositories.
+To [compare two builds](scripts/README_PERF.md#compare-two-builds), pass the earlier binary to the verifier with `--baseline`. It checks both histories before reporting changes in time and peak memory.
 
 ## Rust library in 1.3.0
 

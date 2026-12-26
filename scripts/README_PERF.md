@@ -49,6 +49,29 @@ settings. The CLI runs with default preflight, pruning and cleanup. A pure
 directory rename must preserve the original commit graph, including existing
 empty commits. The script never checks out a seed's files or calls a network remote.
 
+## Compare two builds
+
+Pass a trusted reference executable with `--baseline` for changes expected to
+preserve history exactly. Use the same host and an idle disk for both builds.
+
+```sh
+python3 -B scripts/history_benchmark.py target/release/filter-repo-rs \
+  --baseline /path/to/previous/filter-repo-rs --case dag100 --repeat 4
+```
+
+Each round runs both binaries on separate copies of the same seed. The first
+round starts with the baseline and the order reverses each round. An even repeat
+count balances the order. Each copy must pass full verification. All outputs
+must also agree on symbolic HEAD, ref names and object IDs (including annotated
+tags), and the exact bytes of the commit and ref maps. A mismatch exits nonzero.
+
+The top-level timings describe the candidate. `baseline` contains the reference
+measurements. `comparison` reports the shared output fingerprint and percentage
+changes in median time and median peak RSS. Negative values mean less time or
+memory. An unavailable measurement produces `null` for that comparison.
+Absolute time and memory limits apply to the candidate only. Without
+`--baseline` the original single-build report format is unchanged.
+
 ## Reading a result
 
 The script emits one JSON object on stdout. Save it outside the repository if

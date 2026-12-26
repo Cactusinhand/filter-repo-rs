@@ -447,9 +447,80 @@ def validate_seed(repo):
     git(repo, "symbolic-ref", "HEAD")
 
 
+def ref_digest(repo):
+    # Include the annotated tag objects, not just their peeled targets.
+    digest = hashlib.sha256(git(repo, "symbolic-ref", "HEAD", raw=True))
+    digest.update(git(repo, "show-ref", "--head", raw=True))
+    return digest.digest()
+
+
+def output_digest(repo):
+    digest = hashlib.sha256(ref_digest(repo))
+    for name in ("commit-map", "ref-map"):
+        path = repo / "filter-repo" / name
+        if name == "ref-map" and not path.exists():
+            continue
+        digest.update(name.encode())
+        with path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def comparison(baseline, candidate, fingerprint):
+    result = {"output_sha256": fingerprint}
+    for field in ("seconds", "peak_main_mib", "peak_tree_mib"):
+        before = [r[field] for r in baseline["runs"]]
+        after = [r[field] for r in candidate["runs"]]
+        change = None
+        if all(before) and all(after):
+            change = round(
+                100 * (statistics.median(after) / statistics.median(before) - 1), 3
+            )
+        result[field + "_change_percent"] = change
+    return result
+
+
+def run_trial(seed, initial, names, cmd, runs, expected, compare):
+    with workspace() as trial:
+        replica = trial / "clone"
+        git(trial, "clone", "--bare", "--no-hardlinks", "--quiet", seed, replica)
+        if (
+            ref_digest(replica) != initial
+            or (replica / "objects/info/alternates").exists()
+        ):
+            raise InvalidHistory("clone does not match seed")
+        result = measure(cmd, replica)
+        runs.append(result)
+        if result["exit"]:
+            raise InvalidHistory("CLI stopped before verification")
+        result.update(verify(seed, replica, names))
+        if ref_digest(seed) != initial:
+            raise InvalidHistory("seed changed during benchmark")
+        if result["parent_errors"] or result["tree_errors"] or result["ref_errors"]:
+            raise InvalidHistory("rewrite integrity check failed")
+        if not result["renamed"]:
+            raise InvalidHistory("the selected directory never occurred")
+        if expected:
+            total, heads, tags = expected
+            if (
+                result["commits"],
+                result["merges"],
+                result["heads"],
+                result["tags"],
+            ) != (total, total // 10, heads, tags):
+                raise InvalidHistory("unexpected synthetic history")
+        if compare:
+            return output_digest(replica)
+
+
 def run(opts, report):
-    binary = opts.binary.resolve(strict=True)
-    report["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+    programs = [(opts.binary.resolve(strict=True), report)]
+    if opts.baseline:
+        report["baseline"] = {"runs": []}
+        programs.insert(0, (opts.baseline.resolve(strict=True), report["baseline"]))
+    for binary, group in programs:
+        group["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     with workspace() as root:
         seed = root / "seed"
         if opts.seed:
@@ -464,55 +535,32 @@ def run(opts, report):
         names = opts.rename or (
             ("Documentation", "docs-audit") if opts.seed else ("src", "dst")
         )
-        cmd = [
-            binary,
-            "--quiet",
-            "--path-rename",
-            f"{names[0]}/:{names[1]}/",
-        ]
-        report["flags"] = cmd[1:]
-        initial = refs(seed)
-        for _ in range(opts.repeat):
-            with workspace() as trial:
-                replica = trial / "clone"
-                git(
-                    trial, "clone", "--bare", "--no-hardlinks", "--quiet", seed, replica
+        flags = ["--quiet", "--path-rename", f"{names[0]}/:{names[1]}/"]
+        report["flags"] = flags
+        initial = ref_digest(seed)
+        expected = None if opts.seed else DAGS.get(opts.case)
+        fingerprint = None
+        for iteration in range(opts.repeat):
+            order = reversed(programs) if iteration % 2 else programs
+            for binary, group in order:
+                current = run_trial(
+                    seed,
+                    initial,
+                    names,
+                    [binary, *flags],
+                    group["runs"],
+                    expected,
+                    bool(opts.baseline),
                 )
-                if (
-                    refs(replica) != initial
-                    or (replica / "objects/info/alternates").exists()
-                ):
-                    raise InvalidHistory("clone does not match seed")
-                result = measure(cmd, replica)
-                report["runs"].append(result)
-                if result["exit"]:
-                    raise InvalidHistory("CLI stopped before verification")
-                result.update(verify(seed, replica, names))
-                if (
-                    refs(seed) != initial
-                    or git(seed, "rev-parse", "HEAD").decode() != report["head"]
-                ):
-                    raise InvalidHistory("seed changed during benchmark")
-                if (
-                    result["parent_errors"]
-                    or result["tree_errors"]
-                    or result["ref_errors"]
-                ):
-                    raise InvalidHistory("rewrite integrity check failed")
-                if not result["renamed"]:
-                    raise InvalidHistory("the selected directory never occurred")
-                if opts.case in DAGS and not opts.seed:
-                    total, heads, tags = DAGS[opts.case]
-                    if (
-                        result["commits"],
-                        result["merges"],
-                        result["heads"],
-                        result["tags"],
-                    ) != (total, total // 10, heads, tags):
-                        raise InvalidHistory("unexpected synthetic history")
-        report["median_seconds"] = statistics.median(
-            r["seconds"] for r in report["runs"]
-        )
+                if fingerprint is not None and current != fingerprint:
+                    raise InvalidHistory("rewrite outputs differ across trials")
+                fingerprint = current
+        for _, group in programs:
+            group["median_seconds"] = statistics.median(
+                r["seconds"] for r in group["runs"]
+            )
+        if opts.baseline:
+            report["comparison"] = comparison(report["baseline"], report, fingerprint)
         if opts.max_seconds and report["median_seconds"] > opts.max_seconds:
             raise InvalidHistory("median CLI time exceeded the configured limit")
         if opts.max_rss_mib and any(
@@ -526,6 +574,11 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "binary", type=Path, help="path to a trusted filter-repo-rs binary"
+    )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        help="compare with another trusted binary on the same seed",
     )
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--case", choices=["smoke", *DAGS], default="smoke")

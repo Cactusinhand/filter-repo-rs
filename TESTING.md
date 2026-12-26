@@ -77,6 +77,12 @@ python3 -B scripts/test_compatibility.py --rust target/release/filter-repo-rs
 # Memory/stress suite (stable mode)
 cargo test -p filter-repo-rs --test memory -- --test-threads=1
 
+# Check the history verifier and optionally compare two builds of the same behavior
+python3 -B scripts/test_history_benchmark.py
+if [ -n "${BASELINE:-}" ]; then
+  python3 -B scripts/history_benchmark.py target/release/filter-repo-rs --baseline "$BASELINE" --case dag10 --repeat 4
+fi
+
 # Verify the packaged crates together, including the core dependency
 cargo package --workspace --locked
 

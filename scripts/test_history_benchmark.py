@@ -1,6 +1,9 @@
 """Tests for the history verifier, independent of the CLI under test."""
 
 import hashlib
+import json
+import subprocess
+import sys
 import unittest
 
 import history_benchmark as bench
@@ -30,6 +33,74 @@ class HistoryTests(unittest.TestCase):
 
     def check_rewrite(self):
         return bench.verify(self.src, self.dst, ("src", "dst"))
+
+    def compare(self, change_tag=False):
+        self.map_by_subject()
+        order = self.root / "order"
+        # Supply a known-good rewrite at the executable boundary. Every run
+        # must start with the original refs, even when called second.
+        programs = []
+        for name in ("candidate", "baseline"):
+            path = self.root / name
+            path.write_text(
+                f"""#!/usr/bin/env python3
+from pathlib import Path
+import subprocess
+def git(*args):
+    return subprocess.check_output(["git", *args])
+assert git("rev-parse", "HEAD").strip() == {bench.git(self.src, "rev-parse", "HEAD")!r}
+with open({str(order)!r}, "a") as out:
+    print({name!r}, file=out)
+git("fetch", "--quiet", "--force", {str(self.dst)!r}, "+refs/*:refs/*")
+Path("filter-repo").mkdir()
+Path("filter-repo/commit-map").write_bytes(Path({str(self.index)!r}).read_bytes())
+if {change_tag and name == "candidate"!r}:
+    git("tag", "-fa", "release", "-m", "different message", "release^{{}}")
+"""
+            )
+            path.chmod(0o700)
+            programs.append(path)
+        result = subprocess.run(
+            [
+                sys.executable,
+                bench.__file__,
+                programs[0],
+                "--baseline",
+                programs[1],
+                "--seed",
+                self.src,
+                "--rename",
+                "src/:dst/",
+                "--repeat",
+                "2",
+            ],
+            capture_output=True,
+            env=bench.ENV,
+            check=False,
+        )
+        self.assertTrue(result.stdout, result.stderr)
+        return (
+            result.returncode,
+            json.loads(result.stdout),
+            order.read_text().splitlines(),
+        )
+
+    def test_comparison_alternates_fresh_clones_and_checks_both_versions(self):
+        code, report, order = self.compare()
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report["passed"])
+        self.assertEqual(order, ["baseline", "candidate", "candidate", "baseline"])
+        self.assertEqual(len(report["runs"]), 2)
+        self.assertEqual(len(report["baseline"]["runs"]), 2)
+        for item in report["runs"] + report["baseline"]["runs"]:
+            self.assertTrue(item["fsck"])
+        self.assertIn("seconds_change_percent", report["comparison"])
+
+    def test_comparison_rejects_a_changed_annotation_even_with_the_same_tree(self):
+        code, report, _ = self.compare(change_tag=True)
+        self.assertNotEqual(code, 0)
+        self.assertFalse(report["passed"])
+        self.assertIn("outputs differ", report["failure"])
 
     def test_distinguish_direct_edits_from_parent_and_tag_target_changes(self):
         commit = b"tree t\nparent a\nparent b\nauthor A\n\nchore 12345678\n"

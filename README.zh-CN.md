@@ -202,6 +202,7 @@ filter-repo-rs --author-rewrite author.txt \
 为降低峰值内存，工具会给 Git 子进程传入临时默认值。如果未设置 `core.packedGitWindowSize` 和 `core.packedGitLimit`，导出、导入和垃圾回收时会使用 `core.packedGitWindowSize=32m` 和 `core.packedGitLimit=192m`。GC 打包默认最多使用 4 个线程，每个线程的 `pack.windowMemory=32m`。已有 Git 配置优先。这些临时设置不会写入 Git 配置文件，也不限制所有进程的内存总量。
 
 有关大仓库的校验方法，见[架构与失败边界](docs/rewrite-architecture.md)和[历史校验脚本](scripts/README_PERF.md)。
+如需[对比两个版本](scripts/README_PERF.md#compare-two-builds)，给校验脚本传入 `--baseline` 和旧版可执行文件路径。脚本会先核对两边的历史，再报告耗时和峰值内存变化。
 
 ## 使用 1.3.0 的 Rust 库
 
