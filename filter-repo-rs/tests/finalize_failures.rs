@@ -147,6 +147,39 @@ fn disk_full_in_gc_reports_recovery_after_the_new_refs_are_visible() {
 }
 
 #[test]
+fn report_preparation_failure_preserves_the_last_complete_preview_or_analysis() {
+    for mode in ["--preview-json", "--analyze"] {
+        let clone = fresh_clone();
+        let repo = clone.path();
+        let before = git(repo, &["show-ref", "--head"]);
+        let mut destination = repo.join(".git/filter-repo");
+        if mode == "--preview-json" {
+            destination.push("preview");
+        }
+        fs::create_dir_all(destination.join("report.json")).unwrap();
+        let text = destination.join("report.txt");
+        fs::write(&text, b"previous report").unwrap();
+        let out = cli_command()
+            .current_dir(repo)
+            .args([mode, "--write-report", "--write-report-json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{mode}: {out:?}");
+        assert_eq!(fs::read(&text).unwrap(), b"previous report", "{mode}");
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+        assert_eq!(git(repo, &["show-ref", "--head"]), before);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("report written to"), "{stderr}");
+        if mode == "--preview-json" {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+                serde_json::json!({"schema_version": 1, "status": "error", "stage": "preview"})
+            );
+        }
+    }
+}
+
+#[test]
 fn preview_failure_keeps_repository_text_out_of_json_and_stderr() {
     let clone = fresh_clone();
     let repo = clone.path();
@@ -234,6 +267,10 @@ fn disk_full_during_a_live_mark_query_reaches_the_cli() {
     git(
         repo,
         &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
             "commit",
             "-q",
             "--allow-empty",

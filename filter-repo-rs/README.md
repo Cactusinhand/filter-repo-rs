@@ -66,7 +66,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - Secret detection scans all reachable local history. It rejects ref and path filters. Even with `--dry-run`, it creates a private `detected-secrets.txt` and refuses to overwrite an existing draft. Keep the generated header when reviewing the draft outside the clone so overlapping matches are removed together.
 - Custom patterns use capture group 1 when defined, otherwise the full match. Absent or empty captures, empty matches and values over 4,096 bytes stop the scan without a new draft. Assignment rules check the full value. Rule priority stays consistent across chunks.
 - The scan limit is 128 MiB per object. Exceeding it stops the scan without writing a new draft. If memory permits, retry with a larger limit such as `FRRS_DETECT_MAX_OBJECT_SIZE=256M`. Regex and glob replacements have a separate 500 MiB limit.
-- Filter previews leave rewrite maps and markers untouched. Optional reports use `.git/filter-repo/preview/`.
+- Filter previews leave rewrite maps and markers untouched. Optional reports use `.git/filter-repo/preview/`. Check the exit status before reading a preview or analysis report. A failed write can leave an older report in place.
 - Leave out `--no-data` when using `--replace-text`. Store one full blob ID per line for `--strip-blobs-with-ids`, matching the repository format. Use the same object format for both repositories.
 - Rust callers selecting specific `Options.refs` get a partial rewrite. The default `["--all"]` means a full rewrite unless `partial` is set.
 - Path pruning can collapse an empty merge when each filtered side becomes redundant with the first parent's history. Use `--prune-degenerate never` to retain degenerate merges.
@@ -97,6 +97,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - 自定义正则优先取第一捕获组，未定义捕获组时取整个匹配。捕获组未参与匹配、捕获值或整个匹配为空、匹配值超过 4,096 字节时，扫描停止且不生成新草稿。赋值规则检查完整值，分块读取不改变规则优先级。
 - 检测默认上限为每个对象 128 MiB。超限时停止扫描，不生成新草稿。内存充足时，可设置 `FRRS_DETECT_MAX_OBJECT_SIZE=256M` 后重试。正则和 glob 替换另有 500 MiB 上限。
 - 按范围预演时，可选顶层字段 `inherited_path_changes` 统计被移动或删除的未改动继承条目。即使状态为 `no_match`，实际文件树也可能改变。预演跳过导入和最终校验。
+- 预演和分析报告写入失败时，旧报告可能仍然存在。读取报告前请先核对本次命令的退出码。
 - 普通预演不转储流。git/git 的 86,801 次提交目录改名预演中，`--dump-streams` 的额外磁盘占用峰值约为 10.9 GiB，加 `--no-data` 后约为 160 MiB。两者都可能暴露路径和提交消息。替换文件内容时不能加 `--no-data`。
 - `--replace-text` 字面量规则会匹配含 NUL 的二进制文件，请检查是否损坏文件。删除目录后，与保留路径共享的对象依然可达。请另行检查备份、其他克隆和远端副本。
 - 范围改写使用 `--replace-text` 时会检查被移动的未改动继承文件，启用 `--sensitive` 后会检查所有保留的继承文件。命中规则时请将父提交历史纳入范围。若选中的标签仍指向被移除的内容，敏感模式会停止。

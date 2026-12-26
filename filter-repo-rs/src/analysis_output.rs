@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::fileutil::create_file;
+use crate::fileutil::PendingFile;
 use crate::opts::AnalyzeConfig;
 use crate::Interaction;
 use filter_repo_core::analyze::{
@@ -56,24 +56,25 @@ pub(crate) fn present(
     };
 
     if let Some(files) = files {
+        let mut pending = Vec::new();
         if files.text {
             let path = files.directory.join("report.txt");
-            let mut file = create_file(&path)?;
-            write_text_report(&mut file, report, cfg)?;
-            if interaction == Interaction::Terminal {
-                eprintln!("Analysis report written to {}", path.display());
-            }
+            let file = PendingFile::render(path, |out| write_text_report(out, report, cfg))?;
+            pending.push((file, "Analysis report"));
         }
         if files.json {
             let path = files.directory.join("report.json");
-            let mut file = create_file(&path)?;
             let json = match stdout_json {
                 Some(json) => json,
                 None => serialize()?,
             };
-            file.write_all(json.as_bytes())?;
+            let file = PendingFile::render(path, |out| out.write_all(json.as_bytes()))?;
+            pending.push((file, "Analysis JSON report"));
+        }
+        for (file, label) in pending {
+            let path = file.publish()?;
             if interaction == Interaction::Terminal {
-                eprintln!("Analysis JSON report written to {}", path.display());
+                eprintln!("{label} written to {}", path.display());
             }
         }
     }

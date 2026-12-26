@@ -407,6 +407,11 @@ status. Raw stderr never enters this diagnostic or the preview JSON.
 After the child exits, a descendant holding the pipe open can delay
 diagnosis by at most one second. Retry guidance belongs to the CLI.
 
+Preview and analysis reports use private files in the destination directory.
+Finish writing and syncing every requested report before publishing the first.
+Each rename is atomic. An error during publication can leave different
+generations of complete reports, so consumers must check the exit status.
+
 If checkout fails and the proposed snapshot still matches, reverse the ref
 transaction with expected IDs and restore the original symbolic HEAD. For
 a guarded, non-forced checkout, verify the original index before asking

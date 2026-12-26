@@ -445,7 +445,7 @@ The tool rechecks refs and HEAD after checkout, before cleanup and before report
 
 If a write runs out of space, check the volumes for the repository, temporary files and backup. Free space and verify the refs and HEAD before retrying. A failure during GC can occur after the new refs have been published. Keep the backup and recovery record until you have verified the result.
 
-Real runs use `.git/filter-repo/`. Filter previews write optional reports under `.git/filter-repo/preview/` and leave existing rewrite files untouched.
+Real runs use `.git/filter-repo/`. Filter previews write optional reports under `.git/filter-repo/preview/` and leave existing rewrite files untouched. Preview and analysis reports are written to private files before replacing the previous reports. A write failure can leave an older report in place. Check the exit status before using any report.
 
 - `commit-map` — old → new commit mapping. A pruned commit maps to an all-zero ID of the same width.
 - `ref-map` — old → new reference mapping

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::{Artifacts, ReportFile};
-use crate::fileutil::create_file;
+use crate::fileutil::PendingFile;
 use crate::reports::build_report;
 use filter_repo_core::plan::{OutputPolicy, RewriteResult};
 use filter_repo_core::ports::{EventSink, ReportSink, RewriteEvent};
@@ -52,13 +52,19 @@ impl ReportDirectory<'_> {
             .map(|d| d.as_secs().to_string())
             .unwrap_or_default();
         let report = build_report(result, timestamp);
+        let mut pending = Vec::new();
         for file in files {
-            let mut out = create_file(self.0.join(file.name()))?;
-            match file {
-                ReportFile::Text => report.write_text(&mut out, dry_run)?,
-                ReportFile::Json => report.write_json(&mut out)?,
-                ReportFile::WindowsPaths => report.write_windows(&mut out)?,
-            }
+            pending.push(PendingFile::render(
+                self.0.join(file.name()),
+                |out| match file {
+                    ReportFile::Text => report.write_text(out, dry_run),
+                    ReportFile::Json => report.write_json(out),
+                    ReportFile::WindowsPaths => report.write_windows(out),
+                },
+            )?);
+        }
+        for file in pending {
+            file.publish()?;
         }
         Ok(())
     }
