@@ -4,6 +4,93 @@ use std::io::Read;
 mod common;
 use common::*;
 
+#[cfg(unix)]
+#[test]
+fn report_samples_keep_filename_bytes_without_injecting_text_report_lines() {
+    let repo = init_repo();
+    let name = "src/start\nend\tfile";
+    write_file(&repo, name, "too large");
+    assert_eq!(run_git(&repo, &["add", "src"]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "unusual names"]).0, 0);
+    let opts = filter_repo_rs::Options {
+        source: repo.clone(),
+        target: repo.clone(),
+        dry_run: true,
+        max_blob_size: Some(8),
+        write_report: true,
+        write_report_json: true,
+        ..Default::default()
+    };
+    let result = filter_repo_rs::run_plan(opts.validated_rewrite_plan().unwrap()).unwrap();
+    assert_eq!(result.summary.size_samples, [name.as_bytes()]);
+    let dir = repo.join(".git/filter-repo/preview");
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["samples"]["by_size"], serde_json::json!([name]));
+    let text = std::fs::read_to_string(dir.join("report.txt")).unwrap();
+    assert!(
+        text.ends_with("=== Sample paths (size) ===\n\"src/start\\nend\\tfile\"\n"),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn samples_identify_original_paths_and_the_rules_that_matched_them() {
+    let repo = init_repo();
+    write_file(&repo, "src/大 file", "too large");
+    write_file(&repo, "src/by-id", "remove");
+    write_file(&repo, "src/both", "also too large");
+    write_file(&repo, "src/edit me", "old");
+    assert_eq!(run_git(&repo, &["add", "src"]).0, 0);
+    assert_eq!(run_git(&repo, &["commit", "-qm", "sample paths"]).0, 0);
+    let (code, oid, _) = run_git(&repo, &["rev-parse", "HEAD:src/by-id"]);
+    assert_eq!(code, 0);
+    let (code, both, _) = run_git(&repo, &["rev-parse", "HEAD:src/both"]);
+    assert_eq!(code, 0);
+    write_file(
+        &repo,
+        ".git/ids",
+        &format!("{}\n{}\n", oid.trim(), both.trim()),
+    );
+    write_file(&repo, ".git/rules", "old==>new\n");
+
+    // Content replacement needs marks. A size/ID-only rewrite can use raw IDs.
+    for replace in [false, true] {
+        let mut cmd = cli_command();
+        cmd.current_dir(&repo).args([
+            "--dry-run",
+            "--path-rename",
+            "src/:dst/",
+            "--max-blob-size",
+            "8",
+            "--strip-blobs-with-ids",
+            ".git/ids",
+            "--write-report",
+            "--write-report-json",
+        ]);
+        if replace {
+            cmd.args(["--replace-text", ".git/rules"]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let dir = repo.join(".git/filter-repo/preview");
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["summary"]["blobs_stripped_by_size"], 2);
+        assert_eq!(report["summary"]["blobs_stripped_by_sha"], 2);
+        let mut samples = serde_json::json!({
+            "by_size": ["src/both", "src/大 file"],
+            "by_sha": ["src/both", "src/by-id"]
+        });
+        if replace {
+            samples["modified"] = serde_json::json!(["src/edit me"]);
+        }
+        assert_eq!(report["samples"], samples, "replace={replace}");
+        let text = std::fs::read_to_string(dir.join("report.txt")).unwrap();
+        assert!(text.contains("=== Sample paths (size) ===\nsrc/both\nsrc/大 file\n\n=== Sample paths (sha) ===\nsrc/both\nsrc/by-id\n"));
+    }
+}
+
 #[test]
 fn strip_report_written() {
     let repo = init_repo();

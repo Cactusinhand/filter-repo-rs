@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Report original filenames without fast-export quoting or record terminators. Text reports escape control characters. Size and ID exclusions now produce consistent counts and samples with or without exported blob contents.
+
 ## [1.3.0] - 2026-12-26
 
 Rust callers can validate a rewrite, inspect its scope and execute it once without parsing terminal output. The CLI keeps its interactive workflow.

@@ -18,10 +18,15 @@ use crate::stream_io::{write_data, StreamInput, StreamOutput};
 
 const REPORT_SAMPLE_LIMIT: usize = 20;
 
-/// Add a path sample to the collection if under limit and not already present.
+/// Samples identify the original file, not the quoted fast-export record.
 fn add_sample(samples: &mut Vec<Vec<u8>>, path: &[u8]) {
-    if samples.len() < REPORT_SAMPLE_LIMIT && !samples.iter().any(|p| p == path) {
-        samples.push(path.to_vec());
+    if samples.len() >= REPORT_SAMPLE_LIMIT {
+        return;
+    }
+    if let Some(path) = final_path(path) {
+        if !samples.contains(&path) {
+            samples.push(path);
+        }
     }
 }
 
@@ -269,47 +274,46 @@ impl BlobTracker {
         }
     }
 
-    /// For a raw ID the report tracks both hits, with the size sample taking
-    /// priority. Marked exclusions historically also appear in size samples.
+    /// Keep the same sample categories for marks and object IDs.
     fn suppress_reference(
         &mut self,
         id: &[u8],
         path: &[u8],
         lookups: &mut BlobLookups<'_>,
     ) -> io::Result<Option<Suppression>> {
-        if id.starts_with(b":") {
+        let (by_id, by_size) = if id.starts_with(b":") {
             let Some(mark) = commit::parse_mark_value(id, 1) else {
                 return Ok(None);
             };
             if self.modified_marks.contains_key(&mark) {
                 add_sample(&mut self.summary.modified_samples, path);
             }
-            let by_size = self.by_size.marks.contains(&mark);
-            let by_id = self.by_id.marks.contains(&mark);
-            if by_size || by_id {
-                add_sample(&mut self.summary.size_samples, path);
+            (
+                self.by_id.marks.contains(&mark),
+                self.by_size.marks.contains(&mark),
+            )
+        } else {
+            if ObjectFormat::from_hex(id).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid blob object ID in export",
+                ));
             }
-            if by_id && !by_size {
-                add_sample(&mut self.summary.sha_samples, path);
+            let by_id = lookups.strip_ids.contains_hex(id)?;
+            let by_size = lookups.sizes.is_oversize(id)?;
+            if by_id {
+                self.by_id.ids.insert(id.to_vec());
             }
-            return Ok(reference_suppression(by_id, by_size));
-        }
-        if ObjectFormat::from_hex(id).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid blob object ID in export",
-            ));
-        }
-        let by_id = lookups.strip_ids.contains_hex(id)?;
-        let by_size = lookups.sizes.is_oversize(id)?;
+            if by_size {
+                self.by_size.ids.insert(id.to_vec());
+            }
+            (by_id, by_size)
+        };
         if by_id {
-            self.by_id.ids.insert(id.to_vec());
+            add_sample(&mut self.summary.sha_samples, path);
         }
         if by_size {
-            self.by_size.ids.insert(id.to_vec());
             add_sample(&mut self.summary.size_samples, path);
-        } else if by_id {
-            add_sample(&mut self.summary.sha_samples, path);
         }
         Ok(reference_suppression(by_id, by_size))
     }
@@ -336,9 +340,6 @@ impl BlobLookups<'_> {
         oid: Option<&[u8]>,
     ) -> io::Result<Option<Suppression>> {
         let oversized = policy.exceeds_limit(size);
-        if oversized && !policy.keep_last_small_blob {
-            return Ok(Some(Suppression::Size));
-        }
         let excluded = oid
             .map(|id| self.strip_ids.contains_hex(id))
             .transpose()?

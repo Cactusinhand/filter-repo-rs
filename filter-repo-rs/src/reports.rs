@@ -242,7 +242,14 @@ fn write_samples(out: &mut dyn Write, title: &str, samples: &[String]) -> io::Re
     if !samples.is_empty() {
         writeln!(out, "\n=== {title} ===")?;
         for path in samples {
-            writeln!(out, "{path}")?;
+            // Keep each filename on one line, even when Git quoted a control byte.
+            if path.chars().any(char::is_control) {
+                let quoted =
+                    filter_repo_core::pathutil::format_path_bytes_for_report(path.as_bytes());
+                writeln!(out, "{quoted}")?;
+            } else {
+                writeln!(out, "{path}")?;
+            }
         }
     }
     Ok(())

@@ -416,8 +416,11 @@ pub struct StreamSummary {
     pub oversize_updates_skipped: usize,
     pub stripped_by_sha: usize,
     pub modified: usize,
+    /// Original repository path bytes before renaming. An object may match both filters.
     pub size_samples: Vec<Vec<u8>>,
+    /// Original paths selected for removal by object ID.
     pub sha_samples: Vec<Vec<u8>>,
+    /// Original paths whose contents changed through text replacement.
     pub modified_samples: Vec<Vec<u8>>,
     pub path_compat: PathCompatStats,
 }

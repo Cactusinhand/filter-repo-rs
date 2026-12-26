@@ -477,6 +477,9 @@ Real runs use `.git/filter-repo/`. Filter previews write optional reports under 
 - `recovery.json` — private record of the original and proposed refs and HEAD. The tool creates it before updating refs, records the failed stage when possible and removes it on success. It contains no object bodies and cannot replace a backup.
 - `previous-*/` — private archive of optional reports and `ref-map` from earlier runs when the current rewrite no longer produces them
 - `report.txt` or `report.json` — optional summary with sample paths
+- Samples show the original paths before renaming. A file that exceeds the size limit
+  and matches an excluded object ID appears in both categories. The text report
+  escapes control characters so each sample stays on one line.
 - `report.json` uses top-level `schema_version: 1`. `statistics.refs_rewritten`
   counts reference-name mappings in `ref-map`.
 - `statistics.blobs_processed` counts exported blobs before path filtering.

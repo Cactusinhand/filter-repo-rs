@@ -474,6 +474,8 @@ git -C restored-repo.git fsck --full
 - `recovery.json` — 更新引用前创建的私有记录，保存原始和预期的引用及 HEAD，失败时尽可能记录失败阶段，成功后删除。该文件只含元数据，恢复原始内容仍需备份。
 - `previous-*/` — 私有归档目录，保存之前生成、本次改写不再生成的可选报告和 `ref-map`
 - `report.txt` 或 `report.json` — 可选摘要及路径样本
+- 路径样本显示重命名前的原始路径。文件既超限又命中排除对象 ID 时，两类样本都会记录。
+  文本报告会转义控制字符，确保每条样本只占一行。
 - `report.json` 顶层包含 `schema_version: 1`。`statistics.refs_rewritten`
   表示 `ref-map` 中的引用名称映射数量。
 - `statistics.blobs_processed` 表示路径筛选前导出的文件对象数。

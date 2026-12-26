@@ -56,6 +56,8 @@ The public `Options` fields are unchanged from 1.2.0. To parse the new `--keep-l
 
 Each plan runs once. The repository, previous commit map and any debug stream contents are read at execution. The result includes maps, statistics, a summary, warnings and the actual backup path when present. A pruned commit maps to `None`. Preview maps are empty.
 
+Path samples in the summary use the original path bytes before renaming. A blob excluded by both size and object ID counts in both categories.
+
 `run(&Options)` prepares a fresh plan for each rewrite. Both library entry points run silently and refuse operations that require confirmation. Requested reports and drafts are still written. Library cleanup defaults to off. Use `analysis::generate_report` and `detect::generate_report` to inspect a repository without publishing reports or drafts. Both readers use private temporary files for batch requests. These files use full binary object IDs. Only the active Git query needs a text ID list.
 
 ## Rewrite safely
@@ -103,6 +105,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - 检测默认上限为每个对象 128 MiB。超限时停止扫描，不生成新草稿。内存充足时，可设置 `FRRS_DETECT_MAX_OBJECT_SIZE=256M` 后重试。正则和 glob 替换另有 500 MiB 上限。
 - 按范围预演时，可选顶层字段 `inherited_path_changes` 统计被移动或删除的未改动继承条目。即使状态为 `no_match`，实际文件树也可能改变。预演跳过导入和最终校验。
 - 预演和分析报告写入失败时，旧报告可能仍然存在。读取报告前请先核对本次命令的退出码。
+- 摘要样本使用重命名前的原始路径字节。文件对象既超限又命中排除 ID 时，两类都计数。
 - 普通预演不转储流。git/git 的 86,801 次提交目录改名预演中，`--dump-streams` 的额外磁盘占用峰值约为 10.9 GiB，加 `--no-data` 后约为 160 MiB。两者都可能暴露路径和提交消息。替换文件内容时不能加 `--no-data`。
 - `--replace-text` 字面量规则会匹配含 NUL 的二进制文件，请检查是否损坏文件。删除目录后，与保留路径共享的对象依然可达。请另行检查备份、其他克隆和远端副本。
 - 单条非空、替换前后字节数相同的字面量规则可直接流式处理超过 8 MiB 的文件对象。仍需为 Git 打包、显式转储和其他类型的替换预留资源。
