@@ -410,7 +410,7 @@ filter-repo-rs --path-regex "^temp/.*\.tmp$" --invert-paths
 filter-repo-rs --analyze --analyze-json
 ```
 
-Analysis counts reachable objects once and retains their reported paths. On large repositories, allow temporary disk space for object IDs, paths and batch metadata. The private files are released when the queries finish. Only commits and trees need payloads.
+Analysis counts reachable objects once and retains their reported paths. Analysis and detection store full binary IDs in private temporary files and generate a text list only for the active Git query. On large repositories, still allow temporary disk space for IDs, paths and batch metadata. Analysis reads payloads only for commits and trees.
 
 Configure thresholds in `.filter-repo-rs.toml`:
 

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - In-place reports can count distinct source blobs without exporting their contents. Analysis uses private temporary files and compact object IDs to reduce peak memory.
+- Reduce temporary disk use for analysis and detection by storing full binary object IDs and creating the textual request list only for the active Git batch.
 - Short preflight queries can finish without a fixed 50 ms polling delay. Repository checks and timeouts remain in place.
 - Large blobs with a single equal-width literal replacement stream without a full temporary copy. Cascades, generated overlap redactions and variable-length replacements keep their existing processing order.
 

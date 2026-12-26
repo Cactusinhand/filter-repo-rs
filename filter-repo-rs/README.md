@@ -54,7 +54,7 @@ The plan binds repository locations, replacement and identity rules, mailmaps an
 
 Each plan runs once. The repository, previous commit map and any debug stream contents are read at execution. The result includes maps, statistics, a summary, warnings and the actual backup path when present. A pruned commit maps to `None`. Preview maps are empty.
 
-`run(&Options)` prepares a fresh plan for each rewrite. Both library entry points run silently and refuse operations that require confirmation. Requested reports and drafts are still written. Library cleanup defaults to off. Use `analysis::generate_report` and `detect::generate_report` to inspect a repository without publishing reports or drafts. Both readers use private temporary files for batch requests.
+`run(&Options)` prepares a fresh plan for each rewrite. Both library entry points run silently and refuse operations that require confirmation. Requested reports and drafts are still written. Library cleanup defaults to off. Use `analysis::generate_report` and `detect::generate_report` to inspect a repository without publishing reports or drafts. Both readers use private temporary files for batch requests. These files use full binary object IDs. Only the active Git query needs a text ID list.
 
 ## Rewrite safely
 
@@ -88,7 +88,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 
 每份计划只能执行一次。仓库现状、已有的提交映射和可选调试流的内容在执行时读取。返回结果包括映射、统计、摘要、警告和实际备份路径。被裁剪的提交对应 `None`，预演时映射为空。
 
-`run(&Options)` 每次改写都会重新建计划。两个库入口都保持静默，遇到需要确认的操作会停止，显式请求的报告和草稿仍会写入文件。库默认关闭清理。只读查询可使用 `analysis::generate_report` 和 `detect::generate_report`，两者都使用私有临时文件保存批量查询请求，不会在仓库中生成报告或草稿。
+`run(&Options)` 每次改写都会重新建计划。两个库入口都保持静默，遇到需要确认的操作会停止，显式请求的报告和草稿仍会写入文件。库默认关闭清理。只读查询可使用 `analysis::generate_report` 和 `detect::generate_report`，两者都使用私有临时文件保存批量查询请求，不会在仓库中生成报告或草稿。临时文件保留完整的二进制对象 ID，只为当前 Git 查询生成文本 ID 列表。
 
 从 1.2.0 起，工具支持配置检测上限并记录恢复信息。请先运行 `filter-repo-rs --version` 核对版本，再在独立完整克隆中运行已有脚本。
 

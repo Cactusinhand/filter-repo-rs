@@ -835,6 +835,39 @@ fn missing_blob_metadata_cannot_be_reported_as_a_complete_scan() {
 }
 
 #[test]
+fn reordered_metadata_cannot_change_an_existing_detection_draft() {
+    let repo = init_repo();
+    let (code, lines, err) = run_git(&repo, &["rev-list", "--objects", "--all"]);
+    assert_eq!(code, 0, "{err}");
+    let mut replies = Vec::new();
+    for record in lines.lines() {
+        let id = record.split_whitespace().next().unwrap();
+        let (code, kind, err) = run_git(&repo, &["cat-file", "-t", id]);
+        assert_eq!(code, 0, "{err}");
+        let (code, size, err) = run_git(&repo, &["cat-file", "-s", id]);
+        assert_eq!(code, 0, "{err}");
+        replies.push(format!("{id} {} {}\n", kind.trim(), size.trim()));
+    }
+    replies.swap(0, 1);
+    let draft = repo.join("detected-secrets.txt");
+    std::fs::write(&draft, "previous draft").unwrap();
+    let (out, _) = run_cli_with_git_fault(
+        &repo,
+        &["--detect-secrets", "--dry-run"],
+        "cat-file --batch-check",
+        0,
+        &replies.concat(),
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unexpected object ID"),
+        "{out:?}"
+    );
+    assert!(out.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(draft).unwrap(), "previous draft");
+}
+
+#[test]
 fn detection_uses_a_single_git_batch_per_stage_for_a_long_history() {
     let repo = init_repo();
     import_many_plain_text_blobs(&repo, 6000);

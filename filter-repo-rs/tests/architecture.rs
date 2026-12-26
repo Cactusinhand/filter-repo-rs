@@ -366,6 +366,7 @@ fn git_transports_do_not_depend_on_higher_level_rewrite_operations() {
         "git_config",
         "git_refs",
         "git_reader",
+        "git_reader/catalog",
         "git_reader/change_ids",
         "git_reader/headers",
         "git_reader/metadata_pack",

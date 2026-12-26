@@ -13,6 +13,7 @@ use filter_repo_core::inspection::{
 };
 use filter_repo_core::object_id::{ObjectFormat, ObjectIdSet};
 
+mod catalog;
 mod change_ids;
 mod headers;
 mod metadata_pack;
@@ -87,34 +88,31 @@ impl Query {
 // private, anonymous files so that working memory is independent of the number
 // of objects and Git never stalls waiting for a full output pipe to drain.
 struct Requests {
-    ids: BufWriter<File>,
     catalog: BufWriter<File>,
+    records: u64,
 }
 
 impl Requests {
     fn new() -> io::Result<Self> {
         Ok(Self {
-            ids: BufWriter::new(tempfile::tempfile()?),
             catalog: BufWriter::new(tempfile::tempfile()?),
+            records: 0,
         })
     }
 
-    fn push(&mut self, oid: &str, metadata: &[u8]) -> io::Result<()> {
-        writeln!(self.ids, "{oid}")?;
-        write!(self.catalog, "{oid} ")?;
-        self.catalog.write_all(metadata)?;
-        self.catalog.write_all(b"\n")
+    fn push(&mut self, oid: &str, metadata: Option<(&str, u64)>, path: &[u8]) -> io::Result<()> {
+        catalog::write_id(&mut self.catalog, oid)?;
+        if let Some((kind, size)) = metadata {
+            write!(self.catalog, "{kind} {size} ")?;
+        }
+        self.catalog.write_all(path)?;
+        self.catalog.write_all(b"\n")?;
+        self.records += 1;
+        Ok(())
     }
 
     fn push_payload(&mut self, object: &Object, path: &[u8]) -> io::Result<()> {
-        writeln!(self.ids, "{}", object.oid)?;
-        write!(
-            self.catalog,
-            "{} {} {} ",
-            object.oid, object.kind, object.size
-        )?;
-        self.catalog.write_all(path)?;
-        self.catalog.write_all(b"\n")
+        self.push(&object.oid, Some((&object.kind, object.size)), path)
     }
 
     fn payloads(
@@ -158,21 +156,14 @@ impl Requests {
         query: Query,
         mut handle: impl FnMut(&mut dyn BufRead, &str, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut ids = self.ids.into_inner().map_err(|err| err.into_error())?;
-        ids.rewind()?;
         let mut catalog = self.catalog.into_inner().map_err(|err| err.into_error())?;
         catalog.rewind()?;
         let mut catalog = BufReader::new(catalog);
+        let ids = catalog::git_input(&mut catalog, self.records)?;
         source.with_input(query, Stdio::from(ids), std::iter::empty(), |reader| {
-            let mut line = Vec::new();
-            while catalog.read_until(b'\n', &mut line)? != 0 {
-                let record = line
-                    .strip_suffix(b"\n")
-                    .ok_or_else(|| io::Error::other("incomplete scan catalog"))?;
-                let (oid, rest) = split_object(record)?;
-                handle(reader, oid, rest)?;
-                line.clear();
-            }
+            catalog::scan(&mut catalog, self.records, |oid, rest| {
+                handle(reader, oid, rest)
+            })?;
             if !reader.fill_buf()?.is_empty() {
                 return Err(io::Error::other(
                     "unexpected extra response from git cat-file",
@@ -452,7 +443,7 @@ impl GitReader<'_> {
                 if !tips.is_empty() {
                     tips.remove(oid);
                 }
-                all.push(oid, path)?;
+                all.push(oid, None, path)?;
                 line.clear();
             }
             Ok(())
@@ -495,7 +486,7 @@ impl GitReader<'_> {
                 }
                 let (oid, path) = split_object(line.trim_end().as_bytes())?;
                 if ids.insert_hex(oid.as_bytes())? {
-                    all.push(oid, path)?;
+                    all.push(oid, None, path)?;
                 } else if !path.is_empty() {
                     extra
                         .entry(oid.into())

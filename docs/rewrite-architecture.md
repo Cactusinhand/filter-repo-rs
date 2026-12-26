@@ -449,6 +449,13 @@ session. `inspection.rs` defines their shared read-only contracts.
   anonymous files. It releases the ID index before the metadata pass, selects
   commits and trees, and reuses one payload buffer. Top lists keep only
   ranked entries. Per-path version counts still scale with distinct paths.
+- Analysis and detection use the same private catalog. Each record begins
+  with a byte width and a full 20- or 32-byte object ID. Only the remaining
+  metadata uses line delimiters. The adapter checks the record count and
+  generates Git's textual ID list just before each query, so the metadata
+  and payload input lists never coexist. It rereads the catalog in order to
+  verify every reply. Analysis tolerates explicit missing records. Detection
+  rejects them and leaves any existing draft untouched.
 - `analysis::generate_report` reads the repository without rendering progress
   or publishing files. `analysis::run` can write reports in the target repository's
   metadata directory. The CLI also presents progress, tables or JSON.
