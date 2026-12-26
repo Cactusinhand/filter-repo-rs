@@ -126,7 +126,7 @@ impl RefChanges {
         &mut self,
         marks: &TargetMarks,
     ) -> Result<CommitMap, DomainError> {
-        CommitMap::from_marks(std::mem::take(&mut self.commit_pairs), marks)
+        CommitMap::from_records(std::mem::take(&mut self.commit_pairs), marks)
             .ok_or(DomainError::MissingCommitMark)
     }
 

@@ -316,6 +316,15 @@ only to the current import. The original file-based constructors live in
 
 ## Post-import order
 
+The stream stores original commit IDs together in `CommitRecords`. Each row
+records an end offset and an optional import mark. This preserves export order
+and the bytes of every ID, including pruned commits. The same storage backs
+live message lookups, metadata validation and the returned `CommitMap`.
+The Git adapter borrows these records through
+`HistorySource::validate_commit_records`. Existing adapters that implement
+only `validate_commits` receive a temporary copy in the original slice format.
+Override the borrowed method to avoid this copy on long histories.
+
 Before publication, read all original commit headers and messages with one
 buffered `git cat-file` process. Check exact lengths and IDs in export order,
 including pruned commits. Check the headers and payloads of selected
@@ -330,7 +339,9 @@ Independent commits can share a temporary Git object. A raw external parent
 keeps its ID even if a mark points to that exact object. Inconsistent links
 stop publication. Git checks the corrected SHA-1 or SHA-256 pack with
 `index-pack --strict`.
-Raw debug streams precede these corrections.
+Raw debug streams precede these corrections. Once validation and any repair
+finish, the engine releases the parent and message links before loading the
+final target marks.
 
 1. Read only the new private marks file. Validate widths, uniqueness and
    required marks. The compact commit map shares this index. Pruned commits

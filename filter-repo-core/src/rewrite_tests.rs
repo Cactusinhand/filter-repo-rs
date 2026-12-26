@@ -30,6 +30,7 @@ enum Fault {
     MissingMark,
     FailedSizeBatch,
     MissingLiveMark,
+    RejectMetadata,
 }
 
 #[derive(Default, Clone)]
@@ -183,6 +184,26 @@ impl RewriteRepository for Memory {
 }
 
 impl HistorySource for Memory {
+    fn validate_commits(
+        &self,
+        originals: &[(Vec<u8>, Option<u32>)],
+        links: &crate::plan::ImportLinks,
+        expected: usize,
+        dry_run: bool,
+    ) -> io::Result<()> {
+        if self.fault == Fault::RejectMetadata {
+            assert_eq!(expected, 2);
+            assert!(!dry_run);
+            assert_eq!(
+                originals,
+                [(vec![b'a'; 40], Some(1)), (vec![b'b'; 64], None)]
+            );
+            assert_eq!(links.parents_of(1), Some([1].as_slice()));
+            return Err(io::Error::other("metadata rejected"));
+        }
+        Ok(())
+    }
+
     fn defer_tips(&self) -> bool {
         self.defer_tips
     }
@@ -734,6 +755,20 @@ fn partial_and_sensitive_preserve_origin_even_with_explicit_cleanup() {
             ]
         );
     }
+}
+
+#[test]
+fn existing_history_ports_can_reject_metadata_before_publication() {
+    let memory = Memory {
+        input: b"commit refs/heads/main\nmark :1\noriginal-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndata 0\n\n\
+commit refs/heads/main\nmark :4294967295\noriginal-oid bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ndata 0\nfrom :1\n\ndone\n",
+        fault: Fault::RejectMetadata,
+        ..Default::default()
+    };
+    let err = execute(&plan(), memory.ports(), None).unwrap_err();
+    assert_eq!(err.stage(), Some(Stage::FinishSession));
+    assert!(err.to_string().contains("metadata rejected"));
+    assert_eq!(*memory.stages.borrow(), ["open", "finish"]);
 }
 
 #[test]

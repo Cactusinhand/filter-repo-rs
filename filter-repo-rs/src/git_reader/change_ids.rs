@@ -4,7 +4,7 @@
 use super::metadata_pack::MetadataPack;
 use super::{read_header, read_payload, GitReader, ObjectFormat, Query};
 use crate::{git_refs, gitutil, import_marks};
-use filter_repo_core::plan::{ImportLinks, TargetMarks};
+use filter_repo_core::plan::{CommitRecords, ImportLinks, TargetMarks};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -26,11 +26,10 @@ impl GitReader<'_> {
         &self,
         marks_path: &Path,
         format: ObjectFormat,
-        originals: &[(Vec<u8>, Option<u32>)],
+        originals: &CommitRecords,
         links: &ImportLinks,
-        mut headers: BTreeMap<usize, Vec<u8>>,
+        headers: BTreeMap<usize, Vec<u8>>,
     ) -> io::Result<()> {
-        headers.retain(|&i, _| originals[i].1.is_some());
         let Some((&first, _)) = headers.first_key_value() else {
             return Ok(());
         };

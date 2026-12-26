@@ -3,8 +3,8 @@ use std::io::{self, BufRead, Write};
 
 use crate::message::ShortHashMapper;
 use crate::plan::{
-    CommitMap, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewritePlan, RewriteResult,
-    SignatureWarning, TargetMarks,
+    CommitMap, CommitRecords, OutputPolicy, RefMap, RefSnapshot, RefUpdates, RewritePlan,
+    RewriteResult, SignatureWarning, TargetMarks,
 };
 
 /// Repository operations around the stream. The caller owns all decisions
@@ -120,6 +120,22 @@ pub trait HistorySource {
         _dry_run: bool,
     ) -> io::Result<()> {
         Ok(())
+    }
+
+    /// Validate borrowed records without expanding the ID buffer. Existing
+    /// adapters that implement only `validate_commits` keep receiving owned IDs.
+    fn validate_commit_records(
+        &self,
+        originals: &CommitRecords,
+        links: &crate::plan::ImportLinks,
+        expected: usize,
+        dry_run: bool,
+    ) -> io::Result<()> {
+        let rows: Vec<_> = originals
+            .iter()
+            .map(|(id, mark)| (id.to_vec(), mark))
+            .collect();
+        self.validate_commits(&rows, links, expected, dry_run)
     }
 
     /// An isolated importer can leave ref writes to the final transaction.

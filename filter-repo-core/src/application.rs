@@ -127,7 +127,7 @@ impl<'a> RewriteContext<'a> {
             .blob_sizes(plan.blob_policy.max_size, ports.events);
         let StreamOutcome {
             mut result,
-            changes,
+            mut changes,
             import_broken,
         } = stream::process(
             plan,
@@ -155,13 +155,16 @@ impl<'a> RewriteContext<'a> {
         }
         ports
             .history
-            .validate_commits(
+            .validate_commit_records(
                 &changes.commit_pairs,
                 &changes.links,
                 result.statistics.commits_processed,
                 plan.safety_policy.dry_run,
             )
             .at(Stage::FinishSession)?;
+        // Metadata repair is the last consumer of parent edges, aliases and
+        // message references. Release them before loading the target marks.
+        changes.links = Default::default();
         for warning in ports.history.take_signature_warnings() {
             (ports.events)(RewriteEvent::Signature {
                 warning,

@@ -7,7 +7,7 @@ use crate::git_objects::BlobSizeTracker;
 use crate::git_session::GitRewriteSession;
 use crate::gitutil::GitCapabilities;
 use filter_repo_core::object_id::ObjectFormat;
-use filter_repo_core::plan::{ExportPolicy, OutputPolicy, SignatureWarning};
+use filter_repo_core::plan::{CommitRecords, ExportPolicy, OutputPolicy, SignatureWarning};
 use filter_repo_core::ports::{BlobSizes, EventSink, HistorySource, RewriteSession};
 
 /// fast-export may treat a misspelled revision as a path if a file has that
@@ -76,9 +76,9 @@ impl HistorySource for GitHistory<'_> {
         )))
     }
 
-    fn validate_commits(
+    fn validate_commit_records(
         &self,
-        originals: &[(Vec<u8>, Option<u32>)],
+        originals: &CommitRecords,
         links: &filter_repo_core::plan::ImportLinks,
         expected: usize,
         dry_run: bool,
@@ -93,15 +93,15 @@ impl HistorySource for GitHistory<'_> {
             ));
         }
         let reader = crate::git_reader::GitReader::detection(self.git.source);
-        let metadata = reader.check_commit_metadata(originals)?;
+        let mut metadata = reader.check_commit_metadata(originals)?;
         if metadata.merge_tag {
             self.warnings.record(SignatureWarning::EmbeddedMergeTags);
         }
-        if metadata
+        // Check every source commit, but only restore headers for surviving commits.
+        metadata
             .change_ids
-            .keys()
-            .any(|&index| originals[index].1.is_some())
-        {
+            .retain(|&index, _| originals.get(index).is_some_and(|(_, mark)| mark.is_some()));
+        if !metadata.change_ids.is_empty() {
             if !(self.policy.mark_tags && self.git.caps.fast_export_mark_tags) {
                 return Err(io::Error::other(
                     "preserving change-id headers requires git fast-export --mark-tags",

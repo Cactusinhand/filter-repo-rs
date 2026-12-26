@@ -468,7 +468,7 @@ fn valid_mapping(old: &[u8], new: &[u8]) -> bool {
 /// requested prefix before resolving a mark, including for SHA-256.
 #[derive(Default)]
 pub(crate) struct CommitIndex {
-    pub pairs: Vec<(Vec<u8>, Option<u32>)>,
+    pub pairs: crate::plan::CommitRecords,
     heads: Vec<u32>,
     previous: Vec<u32>,
     resolved: HashMap<u32, Box<[u8]>>,
@@ -489,7 +489,7 @@ impl CommitIndex {
         if self.heads.is_empty() {
             self.heads.resize(1 << 16, 0);
         }
-        for (old, _) in &self.pairs[self.previous.len()..] {
+        for (old, _) in self.pairs.iter().skip(self.previous.len()) {
             let position = u32::try_from(self.previous.len() + 1)
                 .map_err(|_| io::Error::other("too many commits for message references"))?;
             let link = Self::bucket(old)
@@ -512,12 +512,12 @@ impl CommitIndex {
             while position != 0 {
                 let index = position as usize - 1;
                 position = self.previous[index];
-                let (old, mark) = &self.pairs[index];
+                let (old, mark) = self.pairs.get(index).expect("indexed commit record");
                 if old
                     .get(..key.len())
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(key))
                 {
-                    return Some((old.as_slice(), *mark));
+                    return Some((old, mark));
                 }
             }
             None
@@ -1175,7 +1175,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut commits = CommitIndex::default();
-        commits.pairs.push((live.as_bytes().to_vec(), Some(17)));
+        commits.pairs.push(live.as_bytes(), Some(17));
         let msg = b"1234567 ffffffff 1234567a";
         assert_eq!(
             mapper
@@ -1218,7 +1218,7 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(output, format!("cccccccc {}", "c".repeat(40)).as_bytes());
         commits = CommitIndex::default();
-        commits.pairs.push((live.as_bytes().to_vec(), Some(21)));
+        commits.pairs.push(live.as_bytes(), Some(21));
         assert_eq!(
             mapper
                 .rewrite_tracked(

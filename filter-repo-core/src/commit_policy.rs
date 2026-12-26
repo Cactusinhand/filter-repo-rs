@@ -5,7 +5,7 @@ pub(crate) use ancestry::Ancestry;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::plan::{CommitPolicy, ImportLinks, RefPolicy};
+use crate::plan::{CommitPolicy, CommitRecords, ImportLinks, RefPolicy};
 
 pub fn rename_header(
     line: &[u8],
@@ -117,7 +117,7 @@ impl Commit {
         policy: CommitPolicy,
         emitted: &HashSet<u32>,
         links: &mut ImportLinks,
-        pairs: &mut Vec<(Vec<u8>, Option<u32>)>,
+        pairs: &mut CommitRecords,
         ancestry: &mut Option<Ancestry>,
     ) -> Vec<u8> {
         let was_merge = self.parents.len() >= 2;
@@ -160,12 +160,12 @@ impl Commit {
         if keep {
             self.header.push(b'\n');
             if let (Some(old), Some(mark)) = (self.oid, self.mark) {
-                pairs.push((old, Some(mark)));
+                pairs.push(&old, Some(mark));
             }
             return self.header;
         }
         if let Some(old) = self.oid {
-            pairs.push((old, None));
+            pairs.push(&old, None);
         }
         let (Some(mark), Some(parent)) = (self.mark, parents.first_mark) else {
             return Vec::new();
@@ -399,7 +399,7 @@ mod tests {
             ..Default::default()
         };
         let emitted = HashSet::from([1]);
-        let mut pairs = Vec::new();
+        let mut pairs = CommitRecords::default();
         let kept = commit.clone().finish(
             CommitPolicy {
                 preserve_original_empty: true,
@@ -412,7 +412,7 @@ mod tests {
             &mut None,
         );
         assert!(kept.ends_with(b"from :1\n\n"));
-        assert_eq!(pairs.pop(), Some((b"abc".to_vec(), Some(4))));
+        assert_eq!(pairs.get(0), Some((b"abc".as_slice(), Some(4))));
         let alias = commit.finish(
             CommitPolicy {
                 preserve_original_empty: true,
@@ -429,6 +429,6 @@ mod tests {
             b"alias\nmark :4\nto :1\n\nreset refs/heads/topic\nfrom :1\n\n"
         );
         assert_eq!(links.aliases.get(&4), Some(&1));
-        assert_eq!(pairs.pop(), Some((b"abc".to_vec(), None)));
+        assert_eq!(pairs.get(1), Some((b"abc".as_slice(), None)));
     }
 }

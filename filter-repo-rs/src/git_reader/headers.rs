@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read};
 
 use super::{read_header, GitReader, ObjectFormat, Query};
+use filter_repo_core::plan::CommitRecords;
 
 #[derive(Default)]
 pub(crate) struct Metadata {
@@ -14,10 +15,7 @@ pub(crate) struct Metadata {
 }
 
 impl GitReader<'_> {
-    pub(crate) fn check_commit_metadata(
-        &self,
-        originals: &[(Vec<u8>, Option<u32>)],
-    ) -> io::Result<Metadata> {
+    pub(crate) fn check_commit_metadata(&self, originals: &CommitRecords) -> io::Result<Metadata> {
         if originals.is_empty() {
             return Ok(Metadata::default());
         }

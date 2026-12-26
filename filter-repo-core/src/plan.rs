@@ -341,19 +341,64 @@ fn lookup_mark<const N: usize>(rows: &[(u32, [u8; N])], number: u32) -> Option<&
     Some(&rows[found].1)
 }
 
+/// Original object IDs and optional import marks in export order, including
+/// pruned commits. IDs share a byte buffer instead of a heap allocation per row.
+#[derive(Clone, Debug, Default)]
+pub struct CommitRecords {
+    ids: Vec<u8>,
+    ends: Vec<(usize, Option<u32>)>,
+}
+
+impl CommitRecords {
+    pub(crate) fn push(&mut self, id: &[u8], mark: Option<u32>) {
+        self.ids.extend_from_slice(id);
+        self.ends.push((self.ids.len(), mark));
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<(&[u8], Option<u32>)> {
+        let &(end, mark) = self.ends.get(index)?;
+        let start = if index == 0 {
+            0
+        } else {
+            self.ends[index - 1].0
+        };
+        Some((&self.ids[start..end], mark))
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], Option<u32>)> + Clone {
+        (0..self.len()).map(|index| self.get(index).expect("in-bounds commit record"))
+    }
+}
+
 /// Keep stream order and reuse the pending entries and mark table directly.
 /// A missing destination denotes a pruned commit.
 #[derive(Debug, Clone, Default)]
 pub struct CommitMap {
-    entries: Vec<(Vec<u8>, Option<u32>)>,
+    entries: CommitRecords,
     marks: TargetMarks,
 }
 
 impl CommitMap {
     pub fn from_marks(entries: Vec<(Vec<u8>, Option<u32>)>, marks: &TargetMarks) -> Option<Self> {
+        let mut records = CommitRecords::default();
+        for (id, mark) in entries {
+            records.push(&id, mark);
+        }
+        Self::from_records(records, marks)
+    }
+
+    pub(crate) fn from_records(entries: CommitRecords, marks: &TargetMarks) -> Option<Self> {
         if entries
             .iter()
-            .filter_map(|(_, mark)| *mark)
+            .filter_map(|(_, mark)| mark)
             .any(|mark| marks.get(&mark).is_none())
         {
             return None;
@@ -375,7 +420,7 @@ impl CommitMap {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], Option<&[u8]>)> {
         self.entries
             .iter()
-            .map(|(old, mark)| (old.as_slice(), mark.and_then(|n| self.marks.get(&n))))
+            .map(|(old, mark)| (old, mark.and_then(|n| self.marks.get(&n))))
     }
 }
 
@@ -447,7 +492,7 @@ pub(crate) struct RefChanges {
     pub excluded_blobs: std::collections::HashSet<Vec<u8>>,
     pub modified_blobs: HashMap<u32, Option<Vec<u8>>>,
     pub ref_renames: RefMap,
-    pub commit_pairs: Vec<(Vec<u8>, Option<u32>)>,
+    pub commit_pairs: CommitRecords,
     pub updated_branch_refs: BTreeSet<Vec<u8>>,
     pub branch_reset_targets: Vec<(Vec<u8>, Vec<u8>)>,
 }
