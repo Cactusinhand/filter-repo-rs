@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
 
 use crate::blob::{BlobPolicy, BlobRewrite, Suppression};
+use crate::commit_policy::EmittedMarks;
 use crate::plan::RefMap;
 use crate::ports::{ArtifactStore, HistorySource, StripIds};
 use crate::stream_io::StreamInput;
@@ -81,7 +82,7 @@ impl BlobTags {
             let mark = self.targets.get_mut(&tag.oid).expect("prepared tag");
             if mark.is_none() && (!tag.shared || policy.has_replacements()) {
                 let number = max_mark
-                    .unwrap_or_else(|| marks.iter().copied().max().unwrap_or_default())
+                    .unwrap_or_else(|| marks.highest())
                     .checked_add(1)
                     .ok_or_else(|| io::Error::other("no available import mark for tag"))?;
                 let mut reader = history.open_tagged_blob(&tag.oid, tag.size)?;
@@ -104,7 +105,6 @@ impl BlobTags {
                 }
                 output.write_all(b"\n")?;
                 max_mark = Some(number);
-                marks.insert(number);
                 *mark = Some(number);
                 if changed {
                     modified.insert(number, Some(tag.oid.clone()));
@@ -131,7 +131,7 @@ pub(crate) struct TagOutput<'a> {
     pub policy: &'a BlobPolicy,
     pub refs: &'a crate::plan::RefPolicy,
     pub output: &'a mut dyn Write,
-    pub marks: &'a mut HashSet<u32>,
+    pub marks: &'a EmittedMarks,
     pub modified: &'a mut HashMap<u32, Option<Vec<u8>>>,
     pub renames: &'a mut RefMap,
     pub resets: &'a mut Vec<(Vec<u8>, Vec<u8>)>,

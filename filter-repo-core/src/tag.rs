@@ -1,7 +1,8 @@
 //! Protocol handling for annotated tags and deferred lightweight tag resets.
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 
+use crate::commit_policy::EmittedMarks;
 use crate::message::MessagePolicy;
 use crate::object_id::ObjectFormat;
 use crate::plan::RefPolicy;
@@ -16,7 +17,7 @@ pub(crate) struct TagProcessContext<'a, 'io, 'dump> {
     pub policy: &'a RefPolicy,
     pub annotated_tag_refs: &'a mut BTreeSet<Vec<u8>>,
     pub ref_renames: &'a mut BTreeSet<(Vec<u8>, Vec<u8>)>,
-    pub emitted_marks: &'a mut HashSet<u32>,
+    pub emitted_marks: &'a mut EmittedMarks,
 }
 
 fn short_name(line: &[u8]) -> Option<&[u8]> {

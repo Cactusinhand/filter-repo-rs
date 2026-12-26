@@ -7,6 +7,33 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::plan::{CommitPolicy, CommitRecords, ImportLinks, RefPolicy};
 
+/// Most fast-export streams allocate consecutive positive marks. Keep the
+/// initial run in one counter. Omitted blobs, delayed tags and arbitrary marks
+/// must leave gaps, so store exceptions without allocating up to the largest ID.
+#[derive(Default)]
+pub(crate) struct EmittedMarks {
+    through: u32,
+    sparse: HashSet<u32>,
+}
+
+impl EmittedMarks {
+    pub(crate) fn insert(&mut self, mark: u32) {
+        if self.through.checked_add(1) == Some(mark) {
+            self.through = mark;
+        } else {
+            self.sparse.insert(mark);
+        }
+    }
+
+    fn contains(&self, mark: u32) -> bool {
+        (1..=self.through).contains(&mark) || self.sparse.contains(&mark)
+    }
+
+    pub(crate) fn highest(&self) -> u32 {
+        self.sparse.iter().copied().fold(self.through, u32::max)
+    }
+}
+
 pub fn rename_header(
     line: &[u8],
     policy: &RefPolicy,
@@ -115,7 +142,7 @@ impl Commit {
     pub(crate) fn finish(
         mut self,
         policy: CommitPolicy,
-        emitted: &HashSet<u32>,
+        emitted: &EmittedMarks,
         links: &mut ImportLinks,
         pairs: &mut CommitRecords,
         ancestry: &mut Option<Ancestry>,
@@ -262,7 +289,7 @@ pub fn build_alias(old_mark: u32, first_parent_mark: u32) -> Vec<u8> {
 fn resolve_parents(
     header: &mut Vec<u8>,
     lines: &[ParentLine],
-    emitted: &HashSet<u32>,
+    emitted: &EmittedMarks,
     aliases: &HashMap<u32, u32>,
     edges: &mut Vec<u32>,
 ) -> Parents {
@@ -276,7 +303,7 @@ fn resolve_parents(
         if line.kind == ParentKind::From
             && line
                 .mark
-                .is_none_or(|m| emitted.contains(&m) && !aliases.contains_key(&m))
+                .is_none_or(|m| emitted.contains(m) && !aliases.contains_key(&m))
         {
             edges.push(line.mark.unwrap_or(0));
             return Parents {
@@ -293,7 +320,7 @@ fn resolve_parents(
         cursor = line.end;
         if let Some(mark) = line.mark {
             let canonical = resolve_canonical_mark(mark, aliases);
-            if !emitted.contains(&canonical) || !seen.insert(canonical) {
+            if !emitted.contains(canonical) || !seen.insert(canonical) {
                 continue;
             }
             let kind = if parents.count == 0 {
@@ -356,13 +383,9 @@ mod tests {
             ParentLine::new(split, header.len(), Some(2), ParentKind::Merge),
         ];
         let mut edges = Vec::new();
-        let parents = resolve_parents(
-            &mut header,
-            &lines,
-            &HashSet::from([2]),
-            &HashMap::new(),
-            &mut edges,
-        );
+        let mut emitted = EmittedMarks::default();
+        emitted.insert(2);
+        let parents = resolve_parents(&mut header, &lines, &emitted, &HashMap::new(), &mut edges);
         assert_eq!(edges, [2]);
         assert_eq!(parents.count, 1);
         assert_eq!(header, b"from :2\n");
@@ -377,7 +400,7 @@ mod tests {
         let parents = resolve_parents(
             &mut header,
             &lines,
-            &HashSet::new(),
+            &EmittedMarks::default(),
             &HashMap::new(),
             &mut edges,
         );
@@ -398,7 +421,8 @@ mod tests {
             aliases: HashMap::from([(3, 2), (2, 1)]),
             ..Default::default()
         };
-        let emitted = HashSet::from([1]);
+        let mut emitted = EmittedMarks::default();
+        emitted.insert(1);
         let mut pairs = CommitRecords::default();
         let kept = commit.clone().finish(
             CommitPolicy {

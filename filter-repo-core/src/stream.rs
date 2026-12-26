@@ -713,7 +713,7 @@ pub(crate) fn process(
         }
     }
     let mut state = ParseState::Idle;
-    let mut emitted_marks = HashSet::new();
+    let mut emitted_marks = commit::EmittedMarks::default();
     // A pure rename never needs a second graph. Only selectors and skipped
     // updates can empty an entire side of a merge under automatic pruning.
     let mut ancestry = (!plan.commit_policy.keep_degenerate
@@ -1067,7 +1067,7 @@ pub(crate) fn process(
             policy: &plan.blob_policy,
             refs: &plan.ref_policy,
             output: &mut output,
-            marks: &mut emitted_marks,
+            marks: &emitted_marks,
             modified: &mut context.blobs.modified_marks,
             renames: &mut ref_renames,
             resets: &mut branch_reset_targets,

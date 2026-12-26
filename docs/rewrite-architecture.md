@@ -305,6 +305,9 @@ only to the current import. The original file-based constructors live in
   email rewriting precedes author or committer rewriting. Dates apply last.
 - `Commit` resolves parent aliases and drops duplicate marks before
   `CommitPolicy` decides whether an empty or degenerate merge survives.
+  The stream represents consecutive emitted marks starting at 1 with one
+  counter. Marks beyond a gap use a sparse set, so skipped objects stay
+  absent and a single large mark does not size the index.
   Automatic pruning preserves originally empty commits. A tag reset without
   a parent clears importer state before the next independent root.
   Path selection and skipped oversized updates can leave a side pointing

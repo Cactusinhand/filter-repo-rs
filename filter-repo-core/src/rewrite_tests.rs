@@ -758,6 +758,27 @@ fn partial_and_sensitive_preserve_origin_even_with_explicit_cleanup() {
 }
 
 #[test]
+fn sparse_and_reordered_marks_do_not_fill_gaps_in_merge_parents() {
+    let memory = Memory {
+        input: b"commit refs/heads/base\nmark :1\ndata 0\n\n\
+commit refs/heads/other\nmark :4294967295\ndata 0\n\n\
+commit refs/heads/middle\nmark :3\ndata 0\nfrom :1\n\n\
+commit refs/heads/main\nmark :4\ndata 0\nfrom :3\nmerge :2\nmerge :4294967295\nmerge :3\n\ndone\n",
+        ..Default::default()
+    };
+    let mut plan = plan();
+    plan.safety_policy.dry_run = true;
+    plan.output_policy.dump_streams = true;
+    plan.commit_policy.keep_empty = true;
+    execute(&plan, memory.ports(), None).unwrap();
+    let stream = memory.filtered.0.borrow();
+    assert!(
+        stream.ends_with(b"from :3\nmerge :4294967295\n\ndone\n"),
+        "{stream:?}"
+    );
+}
+
+#[test]
 fn existing_history_ports_can_reject_metadata_before_publication() {
     let memory = Memory {
         input: b"commit refs/heads/main\nmark :1\noriginal-oid aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ndata 0\n\n\

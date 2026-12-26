@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Share source commit ID storage across message lookups, metadata validation and the final commit map to reduce peak memory on long histories. Custom core adapters can borrow the same records through `HistorySource::validate_commit_records`.
+- Track consecutive Git marks without one hash table entry per object. Missing marks remain distinct from emitted ones.
 - Require the Linux release executable to pass the million-commit and upstream Git history checks before publishing a GitHub Release.
 
 ### Fixed
