@@ -83,11 +83,9 @@ impl PathPolicy {
     }
 
     pub fn rewrite(&self, mut path: Vec<u8>) -> Vec<u8> {
-        for (old, new_) in &self.path_renames {
+        for (old, new) in &self.path_renames {
             if path.starts_with(old) {
-                let mut rewritten = new_.clone();
-                rewritten.extend_from_slice(&path[old.len()..]);
-                path = rewritten;
+                path.splice(..old.len(), new.iter().copied());
             }
         }
         path

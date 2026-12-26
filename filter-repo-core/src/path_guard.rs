@@ -447,7 +447,7 @@ impl PathGuard {
         {
             match parse_file_change_line(line).ok_or_else(invalid)? {
                 FileChange::Modify { path, .. } | FileChange::Delete { path } => {
-                    self.touched.insert(path);
+                    self.touched.insert(path.into_owned());
                 }
                 FileChange::DeleteAll => self.boundary = None,
                 // Real range exports use only M/D. Replaying R/C would
@@ -463,10 +463,14 @@ impl PathGuard {
     pub(crate) fn retain_previous(&mut self, source: &[u8], change: &[u8]) -> io::Result<()> {
         if self.boundary.is_some() {
             let path = crate::file_changes::final_path(source).ok_or_else(invalid)?;
-            self.touched.remove(path.as_slice());
+            self.touched.remove(path.as_ref());
         }
         let (_, _, dest) = modify_fields(change).ok_or_else(invalid)?;
-        if crate::file_changes::final_path(dest).ok_or_else(invalid)? == b".gitmodules" {
+        if crate::file_changes::final_path(dest)
+            .ok_or_else(invalid)?
+            .as_ref()
+            == b".gitmodules"
+        {
             // Never silently keep stale configuration for active submodules.
             self.modules.dropped_config = true;
         }

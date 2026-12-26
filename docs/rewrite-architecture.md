@@ -277,6 +277,11 @@ only to the current import. The original file-based constructors live in
   pass. Arbitrary ordered rules keep their cascading behavior. Regex and
   glob replacements, inline data and messages retain the 500 MiB buffer
   limit. Dropped blobs are fully consumed.
+- Path selection runs once for both filtering and preview counts. The stream
+  borrows unquoted source paths and can reuse unchanged records after selection.
+  Quoted paths, CRLF records, explicit renames and Windows paths still go through
+  encoding. Samples use decoded source names before renaming. A copy or rename
+  counts once even if both paths match.
 - `path_guard.rs` in core checks ownership on the actual first-parent tree.
   A reversible log and a bounded set of recent tips avoid copying all paths
   per commit. The Git adapter supplies paths, modes and IDs of external

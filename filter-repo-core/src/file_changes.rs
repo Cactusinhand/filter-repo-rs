@@ -1,46 +1,41 @@
+use std::borrow::Cow;
+
 use crate::pathutil::{
-    dequote_c_style_bytes, encode_path_for_fi_with_policy, needs_c_style_quote,
-    quote_fast_import_path, PathCompatEvent,
+    dequote_c_style_bytes, encode_path_for_fi_with_policy, enquote_c_style_bytes,
+    needs_c_style_quote, PathCompatEvent,
 };
 use crate::plan::PathPolicy;
 
 #[derive(Debug)]
-pub(crate) enum FileChange {
+pub(crate) enum FileChange<'a> {
     DeleteAll,
     Modify {
-        mode: Vec<u8>,
-        id: Vec<u8>,
-        path: Vec<u8>,
+        mode: &'a [u8],
+        id: &'a [u8],
+        path: Cow<'a, [u8]>,
     },
     Delete {
-        path: Vec<u8>,
+        path: Cow<'a, [u8]>,
     },
     Copy {
-        src: Vec<u8>,
-        dst: Vec<u8>,
+        src: Cow<'a, [u8]>,
+        dst: Cow<'a, [u8]>,
     },
     Rename {
-        src: Vec<u8>,
-        dst: Vec<u8>,
+        src: Cow<'a, [u8]>,
+        dst: Cow<'a, [u8]>,
     },
 }
 
-impl FileChange {
-    fn selected(&self, policy: &PathPolicy) -> bool {
+impl FileChange<'_> {
+    fn selected(&self, policy: &PathPolicy) -> Option<bool> {
         match self {
-            Self::DeleteAll => true,
-            Self::Modify { path, .. } | Self::Delete { path } => policy.should_keep(&[path]),
-            Self::Copy { src, dst } | Self::Rename { src, dst } => policy.should_keep(&[src, dst]),
+            Self::DeleteAll => None,
+            Self::Modify { path, .. } | Self::Delete { path } => Some(policy.should_keep(&[path])),
+            Self::Copy { src, dst } | Self::Rename { src, dst } => {
+                Some(policy.should_keep(&[src, dst]))
+            }
         }
-    }
-}
-
-/// Observe the original change, before blob limits can turn a modification
-/// into a deletion. One copy or rename is one change even if both paths match.
-pub(crate) fn selected_change(line: &[u8], policy: &PathPolicy) -> Option<bool> {
-    match parse_file_change_line(line)? {
-        FileChange::DeleteAll => None,
-        change => Some(change.selected(policy)),
     }
 }
 
@@ -51,14 +46,14 @@ pub(crate) fn modify_fields(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     Some((fields.next()?, fields.next()?, fields.next()?))
 }
 
-pub(crate) fn final_path(input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn final_path(input: &[u8]) -> Option<Cow<'_, [u8]>> {
     if input.starts_with(b"\"") {
         let (path, tail) = parse_path(input)?;
         return is_line_end(tail).then_some(path);
     }
     let path = input.strip_suffix(b"\n").unwrap_or(input);
     let path = path.strip_suffix(b"\r").unwrap_or(path);
-    (!path.is_empty()).then(|| path.to_vec())
+    (!path.is_empty()).then_some(Cow::Borrowed(path))
 }
 
 pub(crate) fn submodule_error() -> std::io::Error {
@@ -81,7 +76,7 @@ pub(crate) fn compatible_gitlink(path: &[u8], target: Option<&[u8]>, policy: &Pa
 
 // Parse a fast-export filechange line we care about. Returns None if the line
 // is not recognized as a supported filechange directive.
-pub(crate) fn parse_file_change_line(line: &[u8]) -> Option<FileChange> {
+pub(crate) fn parse_file_change_line(line: &[u8]) -> Option<FileChange<'_>> {
     if line == b"deleteall\n" || line == b"deleteall\r\n" || line == b"deleteall" {
         return Some(FileChange::DeleteAll);
     }
@@ -92,39 +87,28 @@ pub(crate) fn parse_file_change_line(line: &[u8]) -> Option<FileChange> {
         b'M' => {
             let (mode, id, path) = modify_fields(line)?;
             Some(FileChange::Modify {
-                mode: mode.to_vec(),
-                id: id.to_vec(),
+                mode,
+                id,
                 path: final_path(path)?,
             })
         }
         b'D' => Some(FileChange::Delete {
             path: final_path(line.strip_prefix(b"D ")?)?,
         }),
-        b'C' => {
-            if line.get(1).copied() != Some(b' ') {
-                return None;
-            }
-            let rest = &line[2..];
-            let (src, tail) = parse_path(rest)?;
-            let tail = tail.strip_prefix(b" ")?;
-            let dst = final_path(tail)?;
-            Some(FileChange::Copy { src, dst })
-        }
-        b'R' => {
-            if line.get(1).copied() != Some(b' ') {
-                return None;
-            }
-            let rest = &line[2..];
-            let (src, tail) = parse_path(rest)?;
-            let tail = tail.strip_prefix(b" ")?;
-            let dst = final_path(tail)?;
-            Some(FileChange::Rename { src, dst })
+        b'C' | b'R' => {
+            let (src, tail) = parse_path(line[1..].strip_prefix(b" ")?)?;
+            let dst = final_path(tail.strip_prefix(b" ")?)?;
+            Some(if line[0] == b'C' {
+                FileChange::Copy { src, dst }
+            } else {
+                FileChange::Rename { src, dst }
+            })
         }
         _ => None,
     }
 }
 
-fn parse_path(input: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+fn parse_path(input: &[u8]) -> Option<(Cow<'_, [u8]>, &[u8])> {
     if input.is_empty() {
         return None;
     }
@@ -144,7 +128,7 @@ fn parse_path(input: &[u8]) -> Option<(Vec<u8>, &[u8])> {
                 }
                 let decoded = dequote_c_style_bytes(&input[1..idx]);
                 let rest = &input[idx + 1..];
-                return Some((decoded, rest));
+                return Some((Cow::Owned(decoded), rest));
             }
             idx += 1;
         }
@@ -154,11 +138,11 @@ fn parse_path(input: &[u8]) -> Option<(Vec<u8>, &[u8])> {
         while idx < input.len() {
             let b = input[idx];
             if b == b' ' || b == b'\n' || b == b'\r' {
-                return Some((input[..idx].to_vec(), &input[idx..]));
+                return Some((Cow::Borrowed(&input[..idx]), &input[idx..]));
             }
             idx += 1;
         }
-        Some((input.to_vec(), &input[input.len()..]))
+        Some((Cow::Borrowed(input), &input[input.len()..]))
     }
 }
 
@@ -169,7 +153,6 @@ fn is_line_end(rest: &[u8]) -> bool {
     matches!(rest, b"\n" | b"\r\n" | b"\r")
 }
 
-// Return Some(new_line) if the filechange should be kept (possibly rebuilt), None to drop.
 pub struct HandleFileChangeOutcome {
     pub line: Option<Vec<u8>>,
     pub path_compat_events: Vec<PathCompatEvent>,
@@ -182,8 +165,13 @@ pub(crate) fn project_path(
     policy: &PathPolicy,
 ) -> Result<(Option<Vec<u8>>, Option<PathCompatEvent>), String> {
     let rewritten = policy.rewrite(path.to_vec());
-    if !cfg!(windows) && rewritten == path && !path.contains(&0) {
-        return Ok((Some(quote_fast_import_path(rewritten)), None));
+    if !cfg!(windows) {
+        if !needs_c_style_quote(&rewritten) {
+            return Ok((Some(rewritten), None));
+        }
+        if rewritten == path && !path.contains(&0) {
+            return Ok((Some(enquote_c_style_bytes(path)), None));
+        }
     }
     encode_path_for_fi_with_policy(&rewritten, policy.path_compat_policy)
 }
@@ -200,206 +188,98 @@ fn encode_path_with_policy(
     Ok(encoded)
 }
 
-fn is_plain_fast_import_path(path: &[u8]) -> bool {
-    !path.is_empty() && path.first() != Some(&b'"') && !needs_c_style_quote(path)
-}
-
-fn can_passthrough_file_change_line(line: &[u8], policy: &PathPolicy) -> bool {
-    if cfg!(windows) || !policy.can_passthrough() {
+/// An unquoted path can be reused only if fast-import accepts it unchanged.
+/// Quoted input may require normalization even when the decoded name is plain.
+fn reusable_encoding(change: &FileChange<'_>, line: &[u8], policy: &PathPolicy) -> bool {
+    if cfg!(windows)
+        || !policy.path_renames.is_empty()
+        || !line.ends_with(b"\n")
+        || line.ends_with(b"\r\n")
+    {
         return false;
     }
-
-    let Some(body) = line.strip_suffix(b"\n") else {
-        return false;
-    };
-    if body.ends_with(b"\r") {
-        return false;
-    }
-    if body == b"deleteall" {
-        return true;
-    }
-
-    let mut parts = body.split(|b| *b == b' ');
-    match parts.next() {
-        Some(b"M") => {
-            let Some(mode) = parts.next() else {
-                return false;
-            };
-            let Some(id) = parts.next() else {
-                return false;
-            };
-            let Some(path) = parts.next() else {
-                return false;
-            };
-            !mode.is_empty()
-                && !id.is_empty()
-                && is_plain_fast_import_path(path)
-                && parts.next().is_none()
-        }
-        Some(b"D") => {
-            let Some(path) = parts.next() else {
-                return false;
-            };
-            is_plain_fast_import_path(path) && parts.next().is_none()
-        }
-        Some(b"C" | b"R") => {
-            let Some(src) = parts.next() else {
-                return false;
-            };
-            let Some(dst) = parts.next() else {
-                return false;
-            };
-            is_plain_fast_import_path(src)
-                && is_plain_fast_import_path(dst)
-                && parts.next().is_none()
-        }
-        _ => false,
+    let plain =
+        |path: &Cow<'_, [u8]>| matches!(path, Cow::Borrowed(bytes) if !needs_c_style_quote(bytes));
+    match change {
+        FileChange::Modify { path, .. } | FileChange::Delete { path } => plain(path),
+        FileChange::Copy { src, dst } | FileChange::Rename { src, dst } => plain(src) && plain(dst),
+        FileChange::DeleteAll => true,
     }
 }
 
-// Return Some(new_line) if the filechange should be kept (possibly rebuilt), None to drop.
+/// Public compatibility helpers return an owned line. The stream can borrow
+/// unchanged input until it appends that line to the commit.
 pub fn handle_file_change_with_policy(
     line: &[u8],
     policy: &PathPolicy,
 ) -> Result<HandleFileChangeOutcome, String> {
-    if can_passthrough_file_change_line(line, policy) {
-        return Ok(HandleFileChangeOutcome {
-            line: Some(line.to_vec()),
-            path_compat_events: Vec::new(),
-        });
-    }
+    let change = filter_change(line, policy)?;
+    Ok(HandleFileChangeOutcome {
+        line: change.line.map(Cow::into_owned),
+        path_compat_events: change.path_compat_events,
+    })
+}
 
-    let parsed = match parse_file_change_line(line) {
-        Some(p) => p,
-        None => {
-            return Ok(HandleFileChangeOutcome {
-                line: Some(line.to_vec()),
-                path_compat_events: Vec::new(),
-            });
-        }
+pub(crate) struct FilteredChange<'a> {
+    pub line: Option<Cow<'a, [u8]>>,
+    pub path_compat_events: Vec<PathCompatEvent>,
+    /// Selection of the original change, before compatibility or blob rules.
+    /// A copy or rename counts once. A deleteall directive has no pathname.
+    pub selected: Option<bool>,
+}
+
+pub(crate) fn filter_change<'a>(
+    line: &'a [u8],
+    policy: &PathPolicy,
+) -> Result<FilteredChange<'a>, String> {
+    let mut result = FilteredChange {
+        line: Some(Cow::Borrowed(line)),
+        path_compat_events: Vec::new(),
+        selected: None,
     };
-
-    if !parsed.selected(policy) {
-        return Ok(HandleFileChangeOutcome {
-            line: None,
-            path_compat_events: Vec::new(),
-        });
+    let Some(change) = parse_file_change_line(line) else {
+        return Ok(result);
+    };
+    result.selected = change.selected(policy);
+    if result.selected == Some(false) {
+        result.line = None;
+        return Ok(result);
     }
-
-    let mut path_compat_events = Vec::new();
-    match parsed {
-        FileChange::DeleteAll => Ok(HandleFileChangeOutcome {
-            line: Some(line.to_vec()),
-            path_compat_events,
-        }),
+    if reusable_encoding(&change, line, policy) {
+        return Ok(result);
+    }
+    let mut encode =
+        |path: &[u8]| encode_path_with_policy(path, policy, &mut result.path_compat_events);
+    let rebuilt = match change {
+        FileChange::DeleteAll => return Ok(result),
         FileChange::Modify { mode, id, path } => {
-            let enc = match encode_path_with_policy(&path, policy, &mut path_compat_events)? {
-                Some(enc) => enc,
-                None => {
-                    return Ok(HandleFileChangeOutcome {
-                        line: None,
-                        path_compat_events,
-                    });
-                }
-            };
-            let mut rebuilt = Vec::with_capacity(line.len() + enc.len());
-            rebuilt.extend_from_slice(b"M ");
-            rebuilt.extend_from_slice(&mode);
-            rebuilt.push(b' ');
-            rebuilt.extend_from_slice(&id);
-            rebuilt.push(b' ');
-            rebuilt.extend_from_slice(&enc);
-            rebuilt.push(b'\n');
-            Ok(HandleFileChangeOutcome {
-                line: Some(rebuilt),
-                path_compat_events,
-            })
+            encode(&path)?.map(|p| [b"M ".as_slice(), mode, b" ", id, b" ", &p, b"\n"].concat())
         }
         FileChange::Delete { path } => {
-            let enc = match encode_path_with_policy(&path, policy, &mut path_compat_events)? {
-                Some(enc) => enc,
-                None => {
-                    return Ok(HandleFileChangeOutcome {
-                        line: None,
-                        path_compat_events,
-                    });
-                }
-            };
-            let mut rebuilt = Vec::with_capacity(2 + enc.len() + 2);
-            rebuilt.extend_from_slice(b"D ");
-            rebuilt.extend_from_slice(&enc);
-            rebuilt.push(b'\n');
-            Ok(HandleFileChangeOutcome {
-                line: Some(rebuilt),
-                path_compat_events,
-            })
+            encode(&path)?.map(|p| [b"D ".as_slice(), &p, b"\n"].concat())
         }
-        FileChange::Copy { src, dst } => {
-            let enc_src = match encode_path_with_policy(&src, policy, &mut path_compat_events)? {
-                Some(enc) => enc,
-                None => {
-                    return Ok(HandleFileChangeOutcome {
-                        line: None,
-                        path_compat_events,
-                    });
-                }
-            };
-            let enc_dst = match encode_path_with_policy(&dst, policy, &mut path_compat_events)? {
-                Some(enc) => enc,
-                None => {
-                    return Ok(HandleFileChangeOutcome {
-                        line: None,
-                        path_compat_events,
-                    });
-                }
-            };
-            let mut rebuilt = Vec::with_capacity(line.len() + enc_src.len() + enc_dst.len());
-            rebuilt.extend_from_slice(b"C ");
-            rebuilt.extend_from_slice(&enc_src);
-            rebuilt.push(b' ');
-            rebuilt.extend_from_slice(&enc_dst);
-            rebuilt.push(b'\n');
-            Ok(HandleFileChangeOutcome {
-                line: Some(rebuilt),
-                path_compat_events,
-            })
+        FileChange::Copy { src, dst } | FileChange::Rename { src, dst } => {
+            if let Some(src) = encode(&src)? {
+                encode(&dst)?.map(|dst| [&line[..2], &src, b" ", &dst, b"\n"].concat())
+            } else {
+                None
+            }
         }
-        FileChange::Rename { src, dst } => {
-            let enc_src = match encode_path_with_policy(&src, policy, &mut path_compat_events)? {
-                Some(enc) => enc,
-                None => {
-                    return Ok(HandleFileChangeOutcome {
-                        line: None,
-                        path_compat_events,
-                    });
-                }
-            };
-            let enc_dst = match encode_path_with_policy(&dst, policy, &mut path_compat_events)? {
-                Some(enc) => enc,
-                None => {
-                    return Ok(HandleFileChangeOutcome {
-                        line: None,
-                        path_compat_events,
-                    });
-                }
-            };
-            let mut rebuilt = Vec::with_capacity(line.len() + enc_src.len() + enc_dst.len());
-            rebuilt.extend_from_slice(b"R ");
-            rebuilt.extend_from_slice(&enc_src);
-            rebuilt.push(b' ');
-            rebuilt.extend_from_slice(&enc_dst);
-            rebuilt.push(b'\n');
-            Ok(HandleFileChangeOutcome {
-                line: Some(rebuilt),
-                path_compat_events,
-            })
-        }
-    }
+    };
+    result.line = rebuilt.map(Cow::Owned);
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn can_passthrough_file_change_line(line: &[u8], policy: &PathPolicy) -> bool {
+        matches!(
+            filter_change(line, policy).unwrap().line,
+            Some(Cow::Borrowed(_))
+        )
+    }
 
     // Passthrough is intentionally disabled on Windows (paths always require
     // sanitization), so this acceptance case only holds on other platforms.
@@ -442,14 +322,27 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_rejects_when_path_rules_are_configured() {
-        let policy = PathPolicy {
+    fn a_plain_path_still_requires_selection_and_renaming() {
+        let mut policy = PathPolicy {
             paths: vec![b"src/".to_vec()],
             ..PathPolicy::default()
         };
-        assert!(!can_passthrough_file_change_line(
-            b"M 100644 :42 src/main.rs\n",
-            &policy
-        ));
+        assert!(filter_change(b"D docs/readme\n", &policy)
+            .unwrap()
+            .line
+            .is_none());
+        let line = b"M 100644 :42 src/main.rs\n";
+        assert_eq!(
+            can_passthrough_file_change_line(line, &policy),
+            !cfg!(windows)
+        );
+        policy
+            .path_renames
+            .push((b"src/".to_vec(), b"lib/".to_vec()));
+        let out = filter_change(line, &policy).unwrap();
+        assert_eq!(
+            out.line.as_deref(),
+            Some(b"M 100644 :42 lib/main.rs\n".as_slice())
+        );
     }
 }

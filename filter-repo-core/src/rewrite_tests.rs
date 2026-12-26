@@ -516,6 +516,35 @@ M 100644 :1 app/a\n\nreset refs/tags/v1\nfrom :2\ndone\n";
 }
 
 #[test]
+fn preview_counts_original_changes_once_even_for_two_matching_paths() {
+    let memory = Memory {
+        input: b"blob\nmark :1\ndata 1\nx\n\
+commit refs/heads/main\nmark :2\ndata 0\n\
+M 100644 :1 src/plain\nC src/plain \"src/with spaces\"\n\
+R \"src/with spaces\" src/new\nD src/new\nM 100644 :1 docs/drop\n\
+deleteall\nM 100644 :1 src/restored\n\ndone\n",
+        ..Default::default()
+    };
+    let mut plan = plan();
+    plan.safety_policy.dry_run = true;
+    plan.output_policy.preview_json = true;
+    plan.output_policy.dump_streams = true;
+    let preview = execute(&plan, memory.ports(), None)
+        .unwrap()
+        .preview
+        .unwrap();
+    assert_eq!(
+        (preview.total, preview.matched, preview.selected),
+        (6, 5, 5)
+    );
+    let filtered = memory.filtered.0.borrow();
+    let text = std::str::from_utf8(&filtered).unwrap();
+    assert!(text.contains("C app/plain \"app/with spaces\"\nR \"app/with spaces\" app/new\n"));
+    assert!(!text.contains("docs/drop"));
+    assert!(text.contains("deleteall\nM 100644 :1 app/restored\n"));
+}
+
+#[test]
 fn preview_counts_before_rename_without_import_or_dumps() {
     let memory = Memory {
         input: HISTORY,

@@ -5,13 +5,13 @@ use std::io::{self, Write};
 use crate::blob::{BlobPolicy, BlobRewrite, Suppression};
 use crate::commit_policy::{self as commit, Commit};
 use crate::file_changes::{
-    compatible_gitlink, final_path, handle_file_change_with_policy, modify_fields, submodule_error,
+    compatible_gitlink, filter_change, final_path, modify_fields, submodule_error,
 };
 use crate::message::{MessagePolicy, ShortHashMapper};
 use crate::object_id::{ObjectFormat, ObjectIdSet};
 use crate::plan::{
-    PathCompatStats, PathPolicy, Preview, RefChanges, RewritePlan, RewriteResult,
-    RewriteStatistics, RewriteWarning, StreamSummary,
+    PathCompatStats, Preview, RefChanges, RewritePlan, RewriteResult, RewriteStatistics,
+    RewriteWarning, StreamSummary,
 };
 use crate::ports::{BlobSizes, PreviousMap, RewriteStreams, StreamDumps, StripIds};
 use crate::stream_io::{write_data, StreamInput, StreamOutput};
@@ -24,8 +24,8 @@ fn add_sample(samples: &mut Vec<Vec<u8>>, path: &[u8]) {
         return;
     }
     if let Some(path) = final_path(path) {
-        if !samples.contains(&path) {
-            samples.push(path);
+        if !samples.iter().any(|p| p.as_slice() == path.as_ref()) {
+            samples.push(path.into_owned());
         }
     }
 }
@@ -182,13 +182,6 @@ impl Preview {
         } else if let Some(name) = line.strip_prefix(b"tag ") {
             self.refs
                 .insert(format!("refs/tags/{}", String::from_utf8_lossy(name)));
-        }
-    }
-
-    fn observe_change(&mut self, line: &[u8], policy: &PathPolicy) {
-        if let Some(selected) = crate::file_changes::selected_change(line, policy) {
-            self.total += 1;
-            self.selected += usize::from(selected);
         }
     }
 }
@@ -382,9 +375,6 @@ impl CommitContext<'_> {
         output: &mut StreamOutput<'_, '_>,
     ) -> io::Result<()> {
         let paths = &self.plan.path_policy;
-        if let Some(preview) = &mut self.preview {
-            preview.observe_change(line, paths);
-        }
 
         if line.starts_with(b"data ") {
             let payload = input.read_data(line)?;
@@ -422,7 +412,11 @@ impl CommitContext<'_> {
 
         commit.had_file_changes = true;
         self.paths.observe_source(line)?;
-        let outcome = handle_file_change_with_policy(line, paths).map_err(io::Error::other)?;
+        let outcome = filter_change(line, paths).map_err(io::Error::other)?;
+        if let (Some(preview), Some(selected)) = (&mut self.preview, outcome.selected) {
+            preview.total += 1;
+            preview.selected += usize::from(selected);
+        }
         for event in outcome.path_compat_events {
             record_path_compat_event(&mut self.blobs.summary.path_compat, &event);
         }
