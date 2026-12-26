@@ -24,17 +24,19 @@ impl BlobTags {
     ) -> io::Result<Self> {
         let mut tags = Self::default();
         for tag in history.tagged_blobs() {
-            if policy.exceeds_limit(tag.size) {
+            let oversized = policy.exceeds_limit(tag.size);
+            let excluded = ids.contains_hex(&tag.oid)?;
+            if oversized {
                 tags.by_size.insert(tag.oid.clone());
-            } else if ids.contains_hex(&tag.oid)? {
-                tags.by_id.insert(tag.oid.clone());
-            } else {
-                if !tag.annotated {
-                    tags.targets.insert(tag.oid.clone(), None);
-                }
-                continue;
             }
-            tags.dropped.insert(tag.name.clone());
+            if excluded {
+                tags.by_id.insert(tag.oid.clone());
+            }
+            if oversized || excluded {
+                tags.dropped.insert(tag.name.clone());
+            } else if !tag.annotated {
+                tags.targets.insert(tag.oid.clone(), None);
+            }
         }
         Ok(tags)
     }

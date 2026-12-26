@@ -54,6 +54,32 @@ fn assert_gone(p: &Path, id: &str) {
 }
 
 #[test]
+fn blob_reachable_only_through_tags_counts_once_per_matching_rule() {
+    let (repo, oid) = fixture(false);
+    let p = repo.path();
+    let ids = tempfile::NamedTempFile::new().unwrap();
+    fs::write(ids.path(), format!("{oid}\n")).unwrap();
+    let output = run(
+        p,
+        &[
+            "--max-blob-size",
+            "8",
+            "--strip-blobs-with-ids",
+            ids.path().to_str().unwrap(),
+            "--write-report-json",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(p.join(".git/filter-repo/report.json")).unwrap()).unwrap();
+    assert_eq!(report["summary"]["blobs_stripped_by_size"], 1);
+    assert_eq!(report["summary"]["blobs_stripped_by_sha"], 1);
+    assert_eq!(report["summary"]["blob_tags_removed"], 3);
+    assert_eq!(report["samples"], serde_json::json!({}));
+    assert_gone(p, &oid);
+}
+
+#[test]
 fn dropping_a_blob_also_retires_its_direct_and_nested_tags() {
     for in_tree in [false, true] {
         for by_size in [false, true] {
