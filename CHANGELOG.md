@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.3.0] - Pending release
+## [1.3.0] - 2026-12-26
 
 Rust callers can validate a rewrite, inspect its scope and execute it once without parsing terminal output. The CLI keeps its interactive workflow.
 
@@ -18,7 +18,7 @@ Rust callers can validate a rewrite, inspect its scope and execute it once witho
 - `detect::generate_report` returns structured findings without creating a detection draft. Treat the returned values as sensitive.
 - `FilterRepoError::application_stage()` identifies the failed operation when available, including after a partial rewrite.
 - Use `--keep-last-small-blob` with `--max-blob-size` to skip oversized updates and keep the rewritten first parent's version. Default deletion and explicit ID exclusions are unchanged. Sensitive rewrites and previews reject the fallback.
-- Reports include `summary.oversize_updates_skipped` when applicable. Rust callers can opt in per plan with `Options::validated_rewrite_plan_with_oversize_policy(OversizePolicy::KeepLastSmallBlob)`.
+- Reports include `summary.oversize_updates_skipped` when applicable. Rust callers can opt in per plan with `opts.validated_rewrite_plan_with_oversize_policy(OversizePolicy::KeepLastSmallBlob)`.
 
 ### Changed
 

@@ -4,7 +4,7 @@ Rewrite Git history to remove files, replace sensitive text, or move a directory
 
 ## Install
 
-Use stable Rust and have Git on PATH. For an unpublished checkout, run `cargo install --path filter-repo-rs --locked` from the workspace root. For the registry package, use the following commands.
+Use stable Rust and have Git on PATH. For a local checkout, run `cargo install --path filter-repo-rs --locked` from the workspace root. To install from [crates.io](https://crates.io/crates/filter-repo-rs/1.3.0), run the following commands.
 
 ```sh
 cargo install filter-repo-rs --version '=1.3.0' --locked

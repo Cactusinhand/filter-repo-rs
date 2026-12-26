@@ -243,7 +243,7 @@ fn main() -> FilterRepoResult<()> {
 
 The CLI requires Git on PATH. Download the archive for Linux x64 GNU, macOS Apple Silicon or Windows x64 MSVC and `SHA256SUMS` from the [v1.3.0 release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.0). [Verify the checksum](docs/CROSS-COMPILE-GUIDE.md#verify-downloads) before extracting.
 
-Once 1.3.0 is available on crates.io, install it with stable Rust. For a local checkout, [build from source](#build-from-source).
+Install [filter-repo-rs 1.3.0 from crates.io](https://crates.io/crates/filter-repo-rs/1.3.0) with stable Rust. For a local checkout, [build from source](#build-from-source).
 
 ```sh
 cargo install filter-repo-rs --version '=1.3.0' --locked

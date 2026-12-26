@@ -240,7 +240,7 @@ fn main() -> FilterRepoResult<()> {
 
 运行 CLI 需要 Git。预编译包支持 Linux x64 GNU、macOS Apple Silicon 和 Windows x64 MSVC。请在 [v1.3.0 发布页](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.0) 下载对应的压缩包及 `SHA256SUMS`，解压前先[核对校验和](docs/CROSS-COMPILE-GUIDE.md#verify-downloads)。
 
-1.3.0 在 crates.io 上可用后，可使用稳定版 Rust 安装。本地检出代码可直接[从源码构建](#从源码构建)。
+使用稳定版 Rust 从 [crates.io 安装 filter-repo-rs 1.3.0](https://crates.io/crates/filter-repo-rs/1.3.0)。本地检出代码可直接[从源码构建](#从源码构建)。
 
 ```sh
 cargo install filter-repo-rs --version '=1.3.0' --locked
