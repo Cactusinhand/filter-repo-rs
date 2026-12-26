@@ -1,0 +1,72 @@
+name: Large history verification
+
+on:
+  workflow_call:
+    inputs:
+      release_binary:
+        description: Verify the Linux archive built in this release run
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  large:
+    name: Verify ${{ matrix.fixture }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [dag1m, git]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !inputs.release_binary }}
+      - run: cargo build --locked --release -p filter-repo-rs
+        if: ${{ !inputs.release_binary }}
+      - uses: actions/download-artifact@v4
+        if: inputs.release_binary
+        with:
+          name: binary-x86_64-unknown-linux-gnu
+          path: release-assets
+      - name: Use the exact release executable
+        if: inputs.release_binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=release-assets/filter-repo-rs-x86_64-unknown-linux-gnu.tar.gz
+          test "$(tar -tzf "$archive")" = filter-repo-rs
+          mkdir -p target/release
+          tar -xOzf "$archive" filter-repo-rs > target/release/filter-repo-rs
+          chmod +x target/release/filter-repo-rs
+          test "$(target/release/filter-repo-rs --version)" = "filter-repo-rs ${GITHUB_REF_NAME#v}"
+      - name: Time and verify an independent copy
+        shell: bash
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          if [[ "$FIXTURE" == git ]]; then
+            # Only read objects from this fixed upstream, never check out or run its files.
+            seed="$(mktemp -d "$RUNNER_TEMP/seed.XXXXXXXX")/git.git"
+            git -c credential.helper= -c core.hooksPath=/dev/null -c fetch.fsckObjects=true \
+              clone --bare --quiet https://github.com/git/git.git "$seed"
+            args=(--seed "$seed")
+          else
+            args=(--case dag1m)
+          fi
+          python3 -B scripts/history_benchmark.py target/release/filter-repo-rs \
+            "${args[@]}" --repeat 3 | tee "$RUNNER_TEMP/history.json"
+      - name: Save aggregate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-${{ matrix.fixture }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/history.json
+          if-no-files-found: warn
+          retention-days: 30

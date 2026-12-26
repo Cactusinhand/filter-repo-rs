@@ -70,9 +70,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  history:
+    name: Verify release history
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/large-history.yml
+    with:
+      release_binary: true
+
   create-release:
     name: Publish verified archives
-    needs: build
+    needs: [build, history]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

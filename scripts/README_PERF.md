@@ -95,12 +95,21 @@ median or `--max-rss-mib` for the highest sampled process-tree peak on a
 controlled runner. Configured limits fail the command on overrun or unavailable
 memory data.
 
-[History CI](../.github/workflows/history-integrity.yml) runs the verifier unit
-tests, smoke case and 10k case on pull requests and pushes to main. Manual
-dispatch on main additionally runs three independent repetitions each for the
-million-commit fixture and the current upstream git/git bare clone. Check the
-recorded HEAD and ref counts because upstream changes. Only JSON results are
-uploaded. The workflow uses read-only repository permissions.
+## CI and release checks
+
+[History CI](../.github/workflows/history-integrity.yml) runs the verifier tests,
+smoke case and 10k case on pull requests and pushes to main. The large job is
+skipped on those events. Manually running that workflow on main also checks a
+million-commit fixture and the current upstream git/git bare clone, three times
+each. Check the recorded HEAD and ref counts because upstream changes.
+
+On a version tag, [Release Binaries](../.github/workflows/cross-compile.yml)
+passes the built Linux x64 archive to the same
+[large history checks](../.github/workflows/large-history.yml). Both jobs must
+succeed before GitHub Release publication. The checks use read-only repository
+permissions and upload aggregate JSON. Compare `binary_sha256` with the SHA-256
+of the extracted executable. Publishing to crates.io is a separate
+step. Wait for the tag checks to pass before uploading either crate.
 
 ## Legacy local experiments
 
