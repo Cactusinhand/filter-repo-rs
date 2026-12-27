@@ -46,7 +46,7 @@ After a successful exit, check `schema_version` and the requested and effective 
 
 ### Keep only the latest data snapshot on main
 
-Build the 1.3.0 executable from this checkout, then run the [POSIX shell example](filter-repo-rs/examples/keep-latest-data.sh) with Git 2.23+ and a trusted repository containing a tracked `data/` tree.
+Build the 1.3.1 executable from this checkout, then run the [POSIX shell example](filter-repo-rs/examples/keep-latest-data.sh) with Git 2.23+ and a trusted repository containing a tracked `data/` tree.
 
 ```sh
 cargo build --release --locked
@@ -55,7 +55,7 @@ sh filter-repo-rs/examples/keep-latest-data.sh "$PWD/target/release/filter-repo-
 
 The script creates a full disposable clone, previews and rewrites local `main`, then restores the entire tracked directory in one commit. It verifies the root tree ID and a single remaining `data/` change. Stdout contains the preview. Check the script's final exit status and inspect the clone printed on stderr. Other refs, including `origin/main`, retain the old history. Nothing is pushed.
 
-The 1.3.0 example passes `--config /dev/null` to both calls. It ignores `FILTER_REPO_RS_CONFIG` and any tracked `.filter-repo-rs.toml` while preserving the file in the final tree. Normal CLI configuration lookup is unchanged. The example keeps empty commits so that even a history containing only `data/` can be restored.
+The 1.3.1 example passes `--config /dev/null` to both calls. It ignores `FILTER_REPO_RS_CONFIG` and any tracked `.filter-repo-rs.toml` while preserving the file in the final tree. Normal CLI configuration lookup is unchanged. The example keeps empty commits so that even a history containing only `data/` can be restored.
 
 ## Quick Examples
 
@@ -84,7 +84,7 @@ Choose **one** scan. Even with `--dry-run`, a successful scan creates a private 
 
 Library callers that need structured findings can use
 `filter_repo_rs::detect::generate_report(&Options)`. It scans without creating
-the draft or printing progress. In 1.3.0, `filter_repo_rs::run(&Options)`
+the draft or printing progress. In 1.3.1, `filter_repo_rs::run(&Options)`
 still writes the draft in detection mode and leaves terminal output to the CLI.
 
 ```sh
@@ -207,9 +207,9 @@ To reduce peak memory, filter-repo-rs passes temporary defaults to Git. Export, 
 See [the architecture and failure boundaries](docs/rewrite-architecture.md) and [the history verifier](scripts/README_PERF.md) for the checks used on large repositories.
 To [compare two builds](scripts/README_PERF.md#compare-two-builds), pass the earlier binary to the verifier with `--baseline`. It checks both histories before reporting changes in time and peak memory.
 
-## Rust library in 1.3.0
+## Rust library in 1.3.1
 
-Version 1.3.0 adds `run_plan` and uses `filter-repo-core` 0.2.0. This example previews the local repository without changing history. Only the example prints the counts and warnings.
+Version 1.3.1 uses `filter-repo-core` 0.2.1. The `run_plan` API was introduced in 1.3.0. This example previews the local repository without changing history. Only the example prints the counts and warnings.
 
 ```rust
 use filter_repo_rs::{run_plan, FilterRepoResult, Options};
@@ -242,12 +242,12 @@ fn main() -> FilterRepoResult<()> {
 
 ## Installation
 
-The CLI requires Git on PATH. Download the archive for Linux x64 GNU, macOS Apple Silicon or Windows x64 MSVC and `SHA256SUMS` from the [v1.3.0 release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.0). [Verify the checksum](docs/CROSS-COMPILE-GUIDE.md#verify-downloads) before extracting.
+The CLI requires Git on PATH. Download the archive for Linux x64 GNU, macOS Apple Silicon or Windows x64 MSVC and `SHA256SUMS` from the [v1.3.1 release](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.1). [Verify the checksum](docs/CROSS-COMPILE-GUIDE.md#verify-downloads) before extracting.
 
-Install [filter-repo-rs 1.3.0 from crates.io](https://crates.io/crates/filter-repo-rs/1.3.0) with stable Rust. For a local checkout, [build from source](#build-from-source).
+Install [filter-repo-rs 1.3.1 from crates.io](https://crates.io/crates/filter-repo-rs/1.3.1) with stable Rust. For a local checkout, [build from source](#build-from-source).
 
 ```sh
-cargo install filter-repo-rs --version '=1.3.0' --locked
+cargo install filter-repo-rs --version '=1.3.1' --locked
 git --version
 filter-repo-rs --version
 ```
@@ -491,7 +491,7 @@ Real runs use `.git/filter-repo/`. Filter previews write optional reports under 
 - `statistics.blobs_processed` counts exported blobs before path filtering.
   In-place reports can count distinct original IDs without exporting file contents.
   Explicit `--no-data` and ID-only size or strip filters still report zero payloads.
-- In 1.3.0, the optional `warnings` array in a filter's `report.json` uses stable codes.
+- In 1.3.1, the optional `warnings` array in a filter's `report.json` uses stable codes.
   `partial_sensitive` applies to scoped sensitive previews and rewrites.
   `missing_origin` appears only when a real sensitive rewrite would fetch but has no origin.
   `path_blob_tags` flags data still reachable through tags after path filtering.

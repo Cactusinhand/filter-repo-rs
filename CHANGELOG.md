@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-27
+
+This patch reduces peak memory on large histories, fixes file samples in rewrite reports and avoids stalls on complex path globs. It pairs `filter-repo-rs` 1.3.1 with `filter-repo-core` 0.2.1.
+
 ### Changed
 
 - Share source commit ID storage across message lookups, metadata validation and the final commit map to reduce peak memory on long histories. Custom core adapters can borrow the same records through `HistorySource::validate_commit_records`.
@@ -19,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Report original filenames without fast-export quoting or record terminators. Text reports escape control characters. Size and ID exclusions now produce consistent counts and samples with or without exported blob contents.
 - Avoid exponential retries and stack exhaustion in `--path-glob` while preserving byte matching and the optional slash after `**`.
+
+### Verification and installation
+
+- The [history verifier](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.1/scripts/README_PERF.md#compare-two-builds) accepts `--baseline` to compare two builds in alternating order and check their output fingerprints.
+- Install with `cargo install filter-repo-rs --version '=1.3.1' --locked` or verify the downloaded archive against `SHA256SUMS`. Use the matching snapshot script.
+
+[English guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.1/README.md) · [中文指南](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.1/README.zh-CN.md) · [Compare changes](https://github.com/Cactusinhand/filter-repo-rs/compare/v1.3.0...v1.3.1)
 
 ## [1.3.0] - 2026-12-26
 

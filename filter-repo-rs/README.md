@@ -4,10 +4,10 @@ Rewrite Git history to remove files, replace sensitive text, or move a directory
 
 ## Install
 
-Use stable Rust and have Git on PATH. For a local checkout, run `cargo install --path filter-repo-rs --locked` from the workspace root. To install from [crates.io](https://crates.io/crates/filter-repo-rs/1.3.0), run the following commands.
+Use stable Rust and have Git on PATH. For a local checkout, run `cargo install --path filter-repo-rs --locked` from the workspace root. To install from [crates.io](https://crates.io/crates/filter-repo-rs/1.3.1), run the following commands.
 
 ```sh
-cargo install filter-repo-rs --version '=1.3.0' --locked
+cargo install filter-repo-rs --version '=1.3.1' --locked
 git --version
 filter-repo-rs --version
 ```
@@ -26,9 +26,9 @@ Repeat `--refs` for each revision. Omitting the flag selects all refs. Path matc
 
 In `--path-glob`, `*` and `?` stay within one directory component and `?` matches one byte. `**` can cross directories. The slash in `**/` is optional, so `**/main.rs` also matches `src/not-main.rs`. To select only files named `main.rs`, use `--path-regex '(^|/)main\.rs$'`.
 
-## Rust library in 1.3.0
+## Rust library in 1.3.1
 
-Version 1.3.0 adds `run_plan` and uses `filter-repo-core` 0.2.0. The library returns selector counts in memory. The example prints the counts and warnings.
+Version 1.3.1 uses `filter-repo-core` 0.2.1. The `run_plan` API was introduced in 1.3.0. The library returns selector counts in memory. The example prints the counts and warnings.
 
 ```rust
 use filter_repo_rs::{run_plan, FilterRepoResult, Options};
@@ -93,7 +93,7 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 
 `--path-glob` 中，`*` 和 `?` 不跨目录，`?` 匹配一个字节，`**` 可以跨目录。`**/` 中的斜杠可省略，因此 `**/main.rs` 也会匹配 `src/not-main.rs`。要精确选择各目录下名为 `main.rs` 的文件，请用 `--path-regex '(^|/)main\.rs$'`。
 
-上面的 Rust 示例使用 1.3.0 新增的 `run_plan`。此版本依赖 `filter-repo-core` 0.2.0。`Options::validated_rewrite_plan()` 固定仓库路径，读取替换、身份、mailmap 和文件对象 ID 规则。可通过 `source()` 和 `target()` 查看路径，通过 `as_plan()` 查看归一化后的策略。使用 `into_inner()` 取出策略会消耗可执行计划。
+上面的 Rust 示例使用 1.3.0 新增的 `run_plan`。1.3.1 依赖 `filter-repo-core` 0.2.1。`Options::validated_rewrite_plan()` 固定仓库路径，读取替换、身份、mailmap 和文件对象 ID 规则。可通过 `source()` 和 `target()` 查看路径，通过 `as_plan()` 查看归一化后的策略。使用 `into_inner()` 取出策略会消耗可执行计划。
 
 每份计划只能执行一次。仓库现状、已有的提交映射和可选调试流的内容在执行时读取。返回结果包括映射、统计、摘要、警告和实际备份路径。被裁剪的提交对应 `None`，预演时映射为空。
 
@@ -123,15 +123,15 @@ Version 1.2.0 introduced a configurable detection limit and a recovery record. C
 - 检出后、清理前和报告成功前都会复核引用与 HEAD。引用事务中止后，只有确认原状态已恢复，才会还原旧的 `already_ran` 标记。
 - 失败后请停止后续任务。检出失败时，仅当引用和 HEAD 仍与预期结果相符，工具才尝试恢复。后续步骤仍可能留下部分结果。请检查 Git 目录下的 `filter-repo/recovery.json`，在独立克隆中重试。旧的可选报告和引用映射会在不再生成时归档到 `previous-*/`。
 
-The [1.3.0 POSIX snapshot example](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.0/filter-repo-rs/examples/keep-latest-data.sh) uses an empty configuration for both preview and rewrite. It preserves tracked configuration files and supports histories containing only `data/`.
+The [1.3.1 POSIX snapshot example](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.1/filter-repo-rs/examples/keep-latest-data.sh) uses an empty configuration for both preview and rewrite. It preserves tracked configuration files and supports histories containing only `data/`.
 
-1.3.0 的 POSIX 快照示例在预演和正式改写时使用同一份空配置，保留受跟踪的配置文件，也支持历史中只有 `data/` 的仓库。
+1.3.1 的 POSIX 快照示例在预演和正式改写时使用同一份空配置，保留受跟踪的配置文件，也支持历史中只有 `data/` 的仓库。
 
 [Source guide](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.md) · [源码版中文指南](https://github.com/Cactusinhand/filter-repo-rs/blob/main/README.zh-CN.md)
 
-## Version 1.3.0
+## Version 1.3.1
 
-[Full guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.0/README.md) · [中文文档](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.0/README.zh-CN.md) · [Keep the latest data snapshot](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.0/filter-repo-rs/examples/keep-latest-data.sh) · [Release notes](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.0)
+[Full guide](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.1/README.md) · [中文文档](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.1/README.zh-CN.md) · [Keep the latest data snapshot](https://github.com/Cactusinhand/filter-repo-rs/blob/v1.3.1/filter-repo-rs/examples/keep-latest-data.sh) · [Release notes](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.1)
 
 ## License
 

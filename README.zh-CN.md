@@ -45,7 +45,7 @@ filter-repo-rs --preview-json --refs refs/heads/main --path data/ --invert-paths
 
 ### 在 main 上只保留最新的数据快照
 
-在项目根目录构建脚本指定的 1.3.0 版本，再运行 [POSIX shell 示例](filter-repo-rs/examples/keep-latest-data.sh)。需要 Git 2.23 或更高版本，源仓库应可信，且 main 包含已跟踪的 `data/` 目录。
+在项目根目录构建脚本指定的 1.3.1 版本，再运行 [POSIX shell 示例](filter-repo-rs/examples/keep-latest-data.sh)。需要 Git 2.23 或更高版本，源仓库应可信，且 main 包含已跟踪的 `data/` 目录。
 
 ```sh
 cargo build --release --locked
@@ -54,7 +54,7 @@ sh filter-repo-rs/examples/keep-latest-data.sh "$PWD/target/release/filter-repo-
 
 脚本创建一次性完整克隆，预演并改写本地 `main`，再通过一次提交恢复整个受跟踪目录。它会检查根文件树哈希是否一致，以及 `data/` 是否只剩一次变更。stdout 给出预演结果，最终成败以脚本退出码为准。克隆路径在 stderr 中，可供检查。包括 `origin/main` 在内的其他引用仍保留旧历史。脚本不会推送。
 
-1.3.0 的示例在预演和正式改写时都用 `--config /dev/null` 指定空配置，忽略 `FILTER_REPO_RS_CONFIG` 和仓库中的 `.filter-repo-rs.toml`，受跟踪的配置文件仍原样保留。普通 CLI 的配置查找方式不变。脚本会保留空提交，因此历史中只有 `data/` 的仓库也能恢复最新快照。
+1.3.1 的示例在预演和正式改写时都用 `--config /dev/null` 指定空配置，忽略 `FILTER_REPO_RS_CONFIG` 和仓库中的 `.filter-repo-rs.toml`，受跟踪的配置文件仍原样保留。普通 CLI 的配置查找方式不变。脚本会保留空提交，因此历史中只有 `data/` 的仓库也能恢复最新快照。
 
 ## 快速示例
 
@@ -82,7 +82,7 @@ filter-repo-rs --backup --replace-text ../secrets.txt --sensitive --write-report
 以下两种扫描方式**任选一种**。即使带上 `--dry-run`，扫描成功后也会在源仓库创建私有草稿 `detected-secrets.txt`。工具会拒绝覆盖已有草稿或写入 Git 已跟踪的路径。
 
 需要结构化结果的库调用可以使用
-`filter_repo_rs::detect::generate_report(&Options)`。它只扫描，不创建草稿也不输出进度。1.3.0 的 `filter_repo_rs::run(&Options)` 在检测模式下仍会写入草稿，终端输出由 CLI 负责。
+`filter_repo_rs::detect::generate_report(&Options)`。它只扫描，不创建草稿也不输出进度。1.3.1 的 `filter_repo_rs::run(&Options)` 在检测模式下仍会写入草稿，终端输出由 CLI 负责。
 
 ```sh
 # 使用内置规则
@@ -204,9 +204,9 @@ filter-repo-rs --author-rewrite author.txt \
 有关大仓库的校验方法，见[架构与失败边界](docs/rewrite-architecture.md)和[历史校验脚本](scripts/README_PERF.md)。
 如需[对比两个版本](scripts/README_PERF.md#compare-two-builds)，给校验脚本传入 `--baseline` 和旧版可执行文件路径。脚本会先核对两边的历史，再报告耗时和峰值内存变化。
 
-## 使用 1.3.0 的 Rust 库
+## 使用 1.3.1 的 Rust 库
 
-1.3.0 新增 `run_plan`，使用 `filter-repo-core` 0.2.0。示例只预演本地仓库，不改写历史。计数和警告由示例代码自行打印。
+1.3.1 使用 `filter-repo-core` 0.2.1，沿用 1.3.0 新增的 `run_plan`。示例只预演本地仓库，不改写历史。计数和警告由示例代码自行打印。
 
 ```rust
 use filter_repo_rs::{run_plan, FilterRepoResult, Options};
@@ -239,12 +239,12 @@ fn main() -> FilterRepoResult<()> {
 
 ## 安装
 
-运行 CLI 需要 Git。预编译包支持 Linux x64 GNU、macOS Apple Silicon 和 Windows x64 MSVC。请在 [v1.3.0 发布页](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.0) 下载对应的压缩包及 `SHA256SUMS`，解压前先[核对校验和](docs/CROSS-COMPILE-GUIDE.md#verify-downloads)。
+运行 CLI 需要 Git。预编译包支持 Linux x64 GNU、macOS Apple Silicon 和 Windows x64 MSVC。请在 [v1.3.1 发布页](https://github.com/Cactusinhand/filter-repo-rs/releases/tag/v1.3.1) 下载对应的压缩包及 `SHA256SUMS`，解压前先[核对校验和](docs/CROSS-COMPILE-GUIDE.md#verify-downloads)。
 
-使用稳定版 Rust 从 [crates.io 安装 filter-repo-rs 1.3.0](https://crates.io/crates/filter-repo-rs/1.3.0)。本地检出代码可直接[从源码构建](#从源码构建)。
+使用稳定版 Rust 从 [crates.io 安装 filter-repo-rs 1.3.1](https://crates.io/crates/filter-repo-rs/1.3.1)。本地检出代码可直接[从源码构建](#从源码构建)。
 
 ```sh
-cargo install filter-repo-rs --version '=1.3.0' --locked
+cargo install filter-repo-rs --version '=1.3.1' --locked
 git --version
 filter-repo-rs --version
 ```
@@ -487,7 +487,7 @@ git -C restored-repo.git fsck --full
 - `statistics.blobs_processed` 表示路径筛选前导出的文件对象数。
   原地改写生成报告时，可以直接对原始对象 ID 去重计数，无需导出文件内容。
   显式使用 `--no-data` 或仅按 ID 处理大小和排除列表时，导出内容数仍记为零。
-- 1.3.0 的过滤报告 `report.json` 中，可选的 `warnings` 数组使用稳定代码。
+- 1.3.1 的过滤报告 `report.json` 中，可选的 `warnings` 数组使用稳定代码。
   部分范围的敏感预演和正式改写都会记录 `partial_sensitive`。
   只有正式敏感改写需要拉取远端却找不到 origin 时，才会记录 `missing_origin`。
   `path_blob_tags` 提示按路径过滤后仍可通过标签访问原始数据。
